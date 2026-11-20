@@ -98,10 +98,15 @@ SpatioTemporalPartitionLayer::onInitialize()
   auto node = node_.lock();
   declareParameter("enabled", rclcpp::ParameterValue(true));
   node->get_parameter(name_ + "." + "enabled", enabled_);
-  costmap_sub_ = node->create_subscription<nav2_msgs::msg::Costmap>("plan/costmap", 10, 
+  auto qos = rclcpp::QoS(rclcpp::KeepLast(10)).transient_local().reliable();
+  costmap_sub_ = node->create_subscription<nav2_msgs::msg::Costmap>("plan/costmap", qos, 
     std::bind(&SpatioTemporalPartitionLayer::costmap_cb, this, std::placeholders::_1));
+  costmap_updated_pub_ = node->create_publisher<std_msgs::msg::Header>("plan/costmap_updated", qos);
   
   need_recalculation_ = false;
+  recalculating_ = false;
+  pending_ack_ = false;
+  prepared_costmap_msg_.reset();
   current_ = true;
   RCLCPP_ERROR(logger_, "Initializing grid");
   current_robot_ = node->get_namespace();
@@ -116,6 +121,7 @@ SpatioTemporalPartitionLayer::updateBounds(
   double robot_x, double robot_y, double /*robot_yaw*/, double * min_x,
   double * min_y, double * max_x, double * max_y)
 {
+  std::lock_guard<std::mutex> lock(mutex_);
   robot_x_ = robot_x;
   robot_y_ = robot_y;
   pose_recvd_ = true;
@@ -127,11 +133,13 @@ SpatioTemporalPartitionLayer::updateBounds(
     // For some reason when I make these -<double>::max() it does not
     // work with Costmap2D::worldToMapEnforceBounds(), so I'm using
     // -<float>::max() instead.
-    *min_x = -std::numeric_limits<float>::max();
-    *min_y = -std::numeric_limits<float>::max();
-    *max_x = std::numeric_limits<float>::max();
-    *max_y = std::numeric_limits<float>::max();
+    *min_x = std::min(static_cast<double>(-std::numeric_limits<float>::max()), *min_x);
+    *min_y = std::min(static_cast<double>(-std::numeric_limits<float>::max()), *min_y);
+    *max_x = std::max(static_cast<double>(std::numeric_limits<float>::max()), *max_x);
+    *max_y = std::max(static_cast<double>(std::numeric_limits<float>::max()), *max_y);
     need_recalculation_ = false;
+    recalculating_ = true;
+    prepared_costmap_msg_ = costmap_msg_;
   } else {
     double tmp_min_x = last_min_x_;
     double tmp_min_y = last_min_y_;
@@ -151,6 +159,9 @@ SpatioTemporalPartitionLayer::updateBounds(
 void SpatioTemporalPartitionLayer::costmap_cb(nav2_msgs::msg::Costmap::SharedPtr msg) {
   std::lock_guard<std::mutex> lock(mutex_);
   costmap_msg_ = msg;
+  need_recalculation_ = true;
+  pending_ack_ = true;
+  current_ = false;
 }
 
 // Callback function to write curl response to a string
@@ -164,6 +175,7 @@ size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::string* use
 void
 SpatioTemporalPartitionLayer::onFootprintChanged()
 {
+  std::lock_guard<std::mutex> lock(mutex_);
   need_recalculation_ = true;
 
   RCLCPP_DEBUG(rclcpp::get_logger(
@@ -189,47 +201,70 @@ SpatioTemporalPartitionLayer::updateCosts(
     return;
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!costmap_msg_) {
-    RCLCPP_WARN(logger_, "No costmap message received yet");
-    return;
-  }
+  std_msgs::msg::Header ack_header;
+  bool should_publish_ack = false;
 
-  if (costmap_msg_->data.empty()) {
-    RCLCPP_WARN(logger_, "Costmap data is empty");
-    return;
-  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!costmap_msg_) {
+      RCLCPP_WARN(logger_, "No costmap message received yet");
+      return;
+    }
 
-  // NOTE(@xiyuoh) may need transformation if robot TF is different from server
-  const auto & costmap = costmap_msg_->metadata;
-  for (int j = min_j; j < max_j; ++j) {
-    for (int i = min_i; i < max_i; ++i) {
+    if (costmap_msg_->data.empty()) {
+      RCLCPP_WARN(logger_, "Costmap data is empty");
+      return;
+    }
 
-      double world_x, world_y;
-      master_grid.mapToWorld(i, j, world_x, world_y);
-      int costmap_i = std::floor((world_x - costmap.origin.position.x) / costmap.resolution);
-      int costmap_j = std::floor((world_y - costmap.origin.position.y) / costmap.resolution);
+    // NOTE(@xiyuoh) may need transformation if robot TF is different from server
+    const auto & costmap = costmap_msg_->metadata;
+    for (int j = min_j; j < max_j; ++j) {
+      for (int i = min_i; i < max_i; ++i) {
 
-      if (costmap_i >= 0 && costmap_i < static_cast<int>(costmap.size_x) &&
-          costmap_j >= 0 && costmap_j < static_cast<int>(costmap.size_y)) 
-      {
-        unsigned int costmap_idx = costmap_j * costmap.size_x + costmap_i;
-        if (costmap_idx >= costmap_msg_->data.size()) {
-          RCLCPP_WARN(logger_, "Costmap index %u out of bounds (data size: %zu)", 
-                     costmap_idx, costmap_msg_->data.size());
-          continue;
-        }
+        double world_x, world_y;
+        master_grid.mapToWorld(i, j, world_x, world_y);
+        int costmap_i = std::floor((world_x - costmap.origin.position.x) / costmap.resolution);
+        int costmap_j = std::floor((world_y - costmap.origin.position.y) / costmap.resolution);
 
-        uint8_t costmap_cost = costmap_msg_->data[costmap_idx];
-        if (costmap_cost == nav2_costmap_2d::NO_INFORMATION) {
-          continue;
-        }
-        uint8_t old_cost = master_grid.getCost(i, j);
-        if (old_cost == nav2_costmap_2d::NO_INFORMATION || old_cost < costmap_cost) {
-          master_grid.setCost(i, j, costmap_cost);
+        if (costmap_i >= 0 && costmap_i < static_cast<int>(costmap.size_x) &&
+            costmap_j >= 0 && costmap_j < static_cast<int>(costmap.size_y)) 
+        {
+          unsigned int costmap_idx = costmap_j * costmap.size_x + costmap_i;
+          if (costmap_idx >= costmap_msg_->data.size()) {
+            RCLCPP_WARN(logger_, "Costmap index %u out of bounds (data size: %zu)", 
+                       costmap_idx, costmap_msg_->data.size());
+            continue;
+          }
+
+          uint8_t costmap_cost = costmap_msg_->data[costmap_idx];
+          if (costmap_cost == nav2_costmap_2d::NO_INFORMATION) {
+            continue;
+          }
+          uint8_t old_cost = master_grid.getCost(i, j);
+          if (old_cost == nav2_costmap_2d::NO_INFORMATION || old_cost < costmap_cost) {
+            master_grid.setCost(i, j, costmap_cost);
+          }
         }
       }
     }
+
+    if (recalculating_) {
+      recalculating_ = false;
+      // Only ack if costmap_cb() did not swap costmap_msg_ since updateBounds()
+      if (costmap_msg_ == prepared_costmap_msg_) {
+        need_recalculation_ = false;
+        current_ = true;
+        if (pending_ack_) {
+          pending_ack_ = false;
+          ack_header = costmap_msg_->header;
+          should_publish_ack = true;
+        }
+      }
+    }
+  }
+
+  if (should_publish_ack) {
+    costmap_updated_pub_->publish(ack_header);
   }
 }
 
