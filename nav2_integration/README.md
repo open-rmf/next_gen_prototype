@@ -4,57 +4,38 @@
 
 This folder contains the various packages required for Nav2 integration and demonstrates how Next Gen prototype messages and traffic management design is used for multi-robot coordination. The core `rmf_nav2_traffic` plugin manages incoming navigation requests and plans produced by the path server, and publishes action goals to the Nav2 server accordingly. We also incorporate [spatio_temporal_partition_layer](https://github.com/arjo129/spatio_temporal_partitioning) into the `rmf_nav2_traffic` plugin, where safe zone data is used to update the Nav2 costmap and provide partitions to facilitate path-planning.
 
-## InnerNavigationServices Workflow Diagram
+## InnerNavigationServices Workflow Diagrams
 
-This document describes the workflow in `InnerNavigationServices`, specifically the `await_and_send_goal` workflow, implemented using Crossflow.
+This document describes the two one-shot Crossflow workflows in `InnerNavigationServices`: `dispatch_target` (goal dispatch) and `cancel_agent` (external cancellation). Active ROS 2 goal handles are tracked generically via the `NavActionStrategy` trait (`GoalClient<A>`).
 
-### Workflow Diagram
+### `dispatch_target` Workflow Diagram
 
 ```mermaid
 graph TD
-    Start([scope.start]) --> ForkClone{Fork Clone}
-    
-    ForkClone --> AwaitReq[Await Requests]
-    ForkClone --> AwaitExtCancel[Await External Cancellation]
-    
-    AwaitExtCancel -->|stream| CancelGoal[Cancel Goal]
-    AwaitReq -->|stream| CheckGoal[Check Goal]
-    
-    CheckGoal -->|Ok| HandleExisting[Handle Existing Goal Result]
-    CheckGoal -->|Err| Drop[Drop Outdated Request]
-    
-    HandleExisting -->|Ok| CancelGoal
-    CancelGoal -->|Ok| RequestGoal[Request Goal]
-    
-    HandleExisting -->|Err| RequestGoal
-    
-    RequestGoal -->|Ok| UpdateGoal[Update Goal Client]
-    UpdateGoal --> MonitorGoal[Monitor Navigation]
-    MonitorGoal --> ProcessNav[Process Navigation Result]
+    Start(["scope.start (InnerNavigationTarget)"]) --> Prepare[preempt_and_prepare_goal]
+    Prepare -->|None| Dispose([dispose_on_none])
+    Prepare -->|Some| ExecNav[execute_navigate_to_pose]
+    ExecNav --> Reconcile[reconcile_goal_outcome]
+    Reconcile --> Terminate([scope.terminate])
+```
 
-    ProcessNav -->|Err| CleanupGoal[Cleanup Goal Client]
-    
-    CancelGoal -->|Err| LogError[Log Error]
-    RequestGoal -->|Err| LogError
+### `cancel_agent` Workflow Diagram
 
-    AwaitReq -->|output| Terminate([scope.terminate])
+```mermaid
+graph TD
+    CancelStart(["scope.start (Entity)"]) --> PrepCancel[prepare_external_cancellation]
+    PrepCancel -->|None| CancelDispose([dispose_on_none])
+    PrepCancel -->|Some| ExecCancel[execute_external_cancellation]
+    ExecCancel --> FinishCancel[finish_external_cancellation]
+    FinishCancel --> CancelTerminate([scope.terminate])
 ```
 
 ### Node Descriptions
 
-- **`await_new_requests`**: A continuous service that listens for `InnerNavigationTarget` events and streams `InnerNavigationRequest` objects.
-- **`await_external_cancellation`**: A continuous service that listens for `CancelInnerForAgent` events and streams cancellation requests.
-- **`check_existing_goal`**: Checks if the agent already has an active goal. If the incoming request is outdated/duplicate, it returns an error and gets dropped. Otherwise it returns ok.
-- **`handle_existing_goal_result`**: Routes the valid checked result into either a cancellation of the current goal or a direct request for a new goal.
-- **`async_cancel_goal`**: An asynchronous service that cancels the existing Nav2 goal.
-- **`async_request_new_goal`**: An asynchronous service that sends a new `NavigateToPose` goal to Nav2.
-- **`update_goal_client`**: Updates the `InnerNavigationClient` component with the new goal handle.
-- **`async_monitor_ongoing_navigation`**: Monitors the progress of the navigation goal, handling feedback and final results (Succeeded, Aborted, Cancelled).
-- **`process_navigation_result`**: Publishes `CODE_PATH_BLOCKED` for an aborted current goal and ignores results from superseded goals.
-- **`cleanup_goal_client`**: Cleans up the goal client state in the component upon completion or failure.
-- **`log_inner_navigation_error`**: Logs any errors encountered during goal cancellation or request.
-
-An unchanged incremental target is resent when it belongs to a new plan, while cancellation or abort results from an older goal cannot trigger another replan.
+- **`preempt_and_prepare_goal`**: Blocking service that checks whether the incoming `InnerNavigationTarget` supersedes the active goal (newer `SafeZoneId` or action change on the same `SafeZoneId`), allocates a monotonic sequence number, captures any prior `NavActionStrategy` handle to cancel when switching action types, and prepares the `NavigateToPose` goal payload.
+- **`execute_navigate_to_pose`**: Async service that cancels any prior goal if required, sends `NavigateToPose` to `/<robot>/inner/navigate_to_pose`, registers (or immediately cancels if superseded) the `NavActionStrategy` handle, streams `InnerNavigationFeedback` events back into Bevy, and returns `GoalOutcomeStatus::{Succeeded, Cancelled, Aborted}`.
+- **`reconcile_goal_outcome`**: Blocking service that ignores outcomes from superseded goals, retries `NavigateToPose` if target pose/orientation is not yet satisfied, marks target reached in `ProgressTracker` on success, and publishes `PlanError` with `CODE_PATH_BLOCKED` on navigation abort.
+- **`prepare_external_cancellation` / `execute_external_cancellation` / `finish_external_cancellation`**: One-shot workflow triggered by `CancelInnerForAgent` events that advances `cancelled_up_to_seq`, cancels the active `NavActionStrategy` handle (or falls back to `cancel_all_goals`), clears stale active-goal state, and marks `CancellingInnerNavigation.success = true`.
 
 ## NavigationServices Workflow Diagram
 
