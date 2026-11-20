@@ -6,16 +6,27 @@ This folder contains the various packages required for Nav2 integration and demo
 
 ## InnerNavigationServices Workflow Diagrams
 
-This document describes the two one-shot Crossflow workflows in `InnerNavigationServices`: `dispatch_target` (goal dispatch) and `cancel_agent` (external cancellation). Active ROS 2 goal handles are tracked generically via the `NavActionStrategy` trait (`GoalClient<A>`).
+This document describes the two one-shot Crossflow workflows in `InnerNavigationServices`: `dispatch_target` (goal dispatch with `opennav_docking` and `NavigateToPose` branches) and `cancel_agent` (external cancellation). Active ROS 2 goal handles are tracked generically via the `NavActionStrategy` trait (`GoalClient<A>`).
 
 ### `dispatch_target` Workflow Diagram
 
 ```mermaid
 graph TD
     Start(["scope.start (InnerNavigationTarget)"]) --> Prepare[preempt_and_prepare_goal]
+
     Prepare -->|None| Dispose([dispose_on_none])
-    Prepare -->|Some| ExecNav[execute_navigate_to_pose]
-    ExecNav --> Reconcile[reconcile_goal_outcome]
+    Prepare -->|Some| ForkDock{fork_result}
+
+    ForkDock -->|Ok: Dock| ExecDock[execute_dock_robot]
+    ForkDock -->|Err| ForkUndock{fork_result}
+
+    ForkUndock -->|Ok: Undock| ExecUndock[execute_undock_robot]
+    ForkUndock -->|Err: Navigate| ExecNav[execute_navigate_to_pose]
+
+    ExecDock --> Reconcile[reconcile_goal_outcome]
+    ExecUndock --> Reconcile
+    ExecNav --> Reconcile
+
     Reconcile --> Terminate([scope.terminate])
 ```
 
@@ -32,9 +43,11 @@ graph TD
 
 ### Node Descriptions
 
-- **`preempt_and_prepare_goal`**: Blocking service that checks whether the incoming `InnerNavigationTarget` supersedes the active goal (newer `SafeZoneId` or action change on the same `SafeZoneId`), allocates a monotonic sequence number, captures any prior `NavActionStrategy` handle to cancel when switching action types, and prepares the `NavigateToPose` goal payload.
-- **`execute_navigate_to_pose`**: Async service that cancels any prior goal if required, sends `NavigateToPose` to `/<robot>/inner/navigate_to_pose`, registers (or immediately cancels if superseded) the `NavActionStrategy` handle, streams `InnerNavigationFeedback` events back into Bevy, and returns `GoalOutcomeStatus::{Succeeded, Cancelled, Aborted}`.
-- **`reconcile_goal_outcome`**: Blocking service that ignores outcomes from superseded goals, retries `NavigateToPose` if target pose/orientation is not yet satisfied, marks target reached in `ProgressTracker` on success, and publishes `PlanError` with `CODE_PATH_BLOCKED` on navigation abort.
+- **`preempt_and_prepare_goal`**: Blocking service that checks whether the incoming `InnerNavigationTarget` supersedes the active goal (newer `SafeZoneId` or action upgrade on the same `SafeZoneId`), allocates a monotonic sequence number, captures any prior `NavActionStrategy` handle to cancel when switching action types, and routes into a `Dock`, `Undock`, or `NavigateToPose` payload.
+- **`execute_dock_robot`**: Async service that cancels any prior goal if required, sends `DockRobot` to `/<robot>/inner/dock_robot`, registers (or immediately cancels if superseded) the `NavActionStrategy` handle, and returns `GoalOutcomeStatus::{Succeeded, Cancelled, DockingFailed}`.
+- **`execute_undock_robot`**: Async service that cancels any prior goal if required, sends `UndockRobot` to `/<robot>/inner/undock_robot`, registers (or cancels if superseded) the handle, and returns `GoalOutcomeStatus::{Succeeded, Cancelled, UndockingFailed}`.
+- **`execute_navigate_to_pose`**: Async service that cancels any prior goal if required, sends `NavigateToPose` to `/<robot>/inner/navigate_to_pose`, streams `InnerNavigationFeedback` events back into Bevy, and returns `GoalOutcomeStatus::{Succeeded, Cancelled, Aborted}`.
+- **`reconcile_goal_outcome`**: Blocking service that ignores outcomes from superseded goals, retries `NavigateToPose` if target pose/orientation is not yet satisfied, marks target reached in `ProgressTracker` on success, publishes `PlanError` with `CODE_PATH_BLOCKED` on navigation abort, and releases holds / cancels the session / publishes `PlanError` with `CODE_UNSPECIFIED_ERROR` (without triggering a replan) on docking or undocking failure.
 - **`prepare_external_cancellation` / `execute_external_cancellation` / `finish_external_cancellation`**: One-shot workflow triggered by `CancelInnerForAgent` events that advances `cancelled_up_to_seq`, cancels the active `NavActionStrategy` handle (or falls back to `cancel_all_goals`), clears stale active-goal state, and marks `CancellingInnerNavigation.success = true`.
 
 ## NavigationServices Workflow Diagram
