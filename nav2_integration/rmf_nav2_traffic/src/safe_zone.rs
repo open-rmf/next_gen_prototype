@@ -803,10 +803,10 @@ fn update_local_plans(
     )>,
 ) {
     for (plan_sub, mut local_plans, mut progress_tracker) in agents.iter_mut() {
-        if let Some(plan) = plan_sub.subscriber.data_callback() {
+        if let Some(plan) = plan_sub.subscriber.take_data() {
             if local_plans.get(&plan.plan_id).is_none() {
-                local_plans.insert(plan.clone());
                 progress_tracker.set_plan(&plan);
+                local_plans.insert(plan);
             } else if progress_tracker.plan_waypoints.is_empty() {
                 progress_tracker.set_plan(&plan);
             }
