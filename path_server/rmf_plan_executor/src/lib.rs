@@ -500,18 +500,32 @@ impl PlanExecutor {
         }
     }
 
-    pub fn handle_progress(&mut self, robot_id: &str, msg: Progress) -> ExecutionStepOutput {
+    pub fn handle_progress(
+        &mut self,
+        robot_id: &str,
+        msg: Progress,
+    ) -> Result<ExecutionStepOutput, String> {
         let current_x = msg.pose.pose.position.x as f32;
         let current_y = msg.pose.pose.position.y as f32;
-        let position = Isometry2::new(Vector2::new(current_x, current_y), 0.0);
+        if !current_x.is_finite() || !current_y.is_finite() {
+            return Err(format!(
+                "Non-finite progress pose ({current_x}, {current_y}) for robot '{robot_id}'"
+            ));
+        }
 
+        if !self.active_robots.contains_key(robot_id) {
+            return Ok(ExecutionStepOutput::default());
+        }
+
+        let position = Isometry2::new(Vector2::new(current_x, current_y), 0.0);
         self.plan_registry
             .update_stationary_position(robot_id, position);
 
         {
-            let Some(state) = self.active_robots.get_mut(robot_id) else {
-                return ExecutionStepOutput::default();
-            };
+            let state = self
+                .active_robots
+                .get_mut(robot_id)
+                .ok_or_else(|| format!("Robot '{robot_id}' missing from active_robots"))?;
 
             state.latest_progress = Some(msg.clone());
 
@@ -549,11 +563,11 @@ impl PlanExecutor {
         let plan_error = self.update_route_blockage(robot_id);
 
         if !self.ready_to_execute(robot_id) {
-            return ExecutionStepOutput {
+            return Ok(ExecutionStepOutput {
                 plan_release: None,
                 safe_zone: None,
                 plan_error,
-            };
+            });
         }
 
         let mut semantic_waypoints = HashMap::new();
@@ -570,8 +584,19 @@ impl PlanExecutor {
         }
 
         // 1. Calculate PlanRelease
-        let robot_state = &self.active_robots[robot_id];
-        let plan = robot_state.plan.as_ref().unwrap();
+        let robot_state = self
+            .active_robots
+            .get(robot_id)
+            .ok_or_else(|| format!("Robot '{robot_id}' missing from active_robots"))?;
+        let plan = robot_state
+            .plan
+            .as_ref()
+            .ok_or_else(|| format!("Robot '{robot_id}' has no active plan"))?;
+        if plan.waypoints.is_empty() {
+            return Err(format!(
+                "Active plan for robot '{robot_id}' has no waypoints"
+            ));
+        }
         let curr_wp_idx = semantic_waypoints
             .get(robot_id)
             .map(|w| w.trajectory_index)
@@ -742,17 +767,21 @@ impl PlanExecutor {
             .allocate_trajectory(&snapshot.mapf_result, &current_positions);
 
         let Some(snapshot_agent_idx) = snapshot.get_agent_index(robot_id) else {
-            return ExecutionStepOutput {
+            return Ok(ExecutionStepOutput {
                 plan_release: Some(plan_release),
                 safe_zone: None,
                 plan_error,
-            };
+            });
         };
         let mut positions = allocation_field
             .get_alloc_for_agent(snapshot_agent_idx)
             .unwrap_or_default();
 
-        let plan = self.active_robots[robot_id].plan.as_ref().unwrap();
+        let plan = self
+            .active_robots
+            .get(robot_id)
+            .and_then(|s| s.plan.as_ref())
+            .ok_or_else(|| format!("Robot '{robot_id}' has no active plan"))?;
         let target_wp = &plan.waypoints[released_wp_idx];
         let target_x = target_wp.position[0];
         let target_y = target_wp.position[1];
@@ -793,14 +822,20 @@ impl PlanExecutor {
             self.grid_resolution,
             costmap_origin,
             msg.pose.header.stamp.clone(),
-        );
+        )?;
 
         let plan_id = plan.plan_id.clone();
+        let target_waypoint = vec![released_wp_idx as u64]
+            .try_into()
+            .map_err(|e| format!("Failed to encode target_waypoint: {e:?}"))?;
 
         // We need to update safezones all the time.
         // TODO(arjoc) see if we can update safezones only when there are changes in the
         // shape of the safe zone or target to limit network traffic.
-        let state = self.active_robots.get_mut(robot_id).unwrap();
+        let state = self
+            .active_robots
+            .get_mut(robot_id)
+            .ok_or_else(|| format!("Robot '{robot_id}' missing from active_robots"))?;
         state.safe_zone_version += 1;
 
         let safe_zone = SafeZone {
@@ -816,7 +851,7 @@ impl PlanExecutor {
                 nodes: target_nodes,
             },
             costmap,
-            target_waypoint: vec![released_wp_idx as u64].try_into().unwrap(),
+            target_waypoint,
             last_waypoint: curr_wp_idx as u64,
             target_progress,
             id: SafeZoneId {
@@ -825,11 +860,11 @@ impl PlanExecutor {
             },
         };
 
-        ExecutionStepOutput {
+        Ok(ExecutionStepOutput {
             plan_release: Some(plan_release),
             safe_zone: Some(safe_zone),
             plan_error,
-        }
+        })
     }
 
     fn update_route_blockage(&mut self, robot_id: &str) -> Option<PlanError> {
@@ -888,20 +923,38 @@ impl PlanExecutor {
         resolution: f32,
         origin: Pose,
         stamp: builtin_interfaces::msg::Time,
-    ) -> Costmap {
-        let total_cells = (width as usize).checked_mul(height as usize).unwrap_or(0);
+    ) -> Result<Costmap, String> {
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "Costmap dimensions must be non-zero, got {width}x{height}"
+            ));
+        }
+        if !resolution.is_finite() || resolution <= 0.0 {
+            return Err(format!(
+                "Costmap resolution must be finite and positive, got {resolution}"
+            ));
+        }
+        let total_cells = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| format!("Costmap dimensions overflow usize: {width}x{height}"))?;
+        if total_cells > MAX_GRID_CELLS {
+            return Err(format!(
+                "Costmap cell count {total_cells} ({width}x{height}) exceeds maximum {MAX_GRID_CELLS}"
+            ));
+        }
+
         let mut data = vec![254u8; total_cells];
         for &(x, y) in positions {
             if x < width as usize && y < height as usize {
                 // Grid2D from mapf_post returns y with top-left origin (i.e. flipped)
                 // We need to invert y back for ROS Costmap which expects bottom-left origin
-                let inverted_y = (height - 1) as usize - y;
+                let inverted_y = (height as usize - 1) - y;
                 let index = inverted_y * (width as usize) + x;
                 data[index] = 0;
             }
         }
 
-        Costmap {
+        Ok(Costmap {
             header: std_msgs::msg::Header {
                 stamp: stamp.clone(),
                 frame_id: "map".to_string(),
@@ -916,7 +969,7 @@ impl PlanExecutor {
                 origin,
             },
             data,
-        }
+        })
     }
 }
 
@@ -1043,11 +1096,17 @@ mod tests {
         executor.handle_plan("robot_2", plan_2);
 
         // Localize all three robots (robot_3 has no plan and remains stationary)
-        executor.handle_progress("robot_1", progress_at(1.0, 1.0));
-        executor.handle_progress("robot_3", progress_at(10.0, 10.0));
+        executor
+            .handle_progress("robot_1", progress_at(1.0, 1.0))
+            .unwrap();
+        executor
+            .handle_progress("robot_3", progress_at(10.0, 10.0))
+            .unwrap();
 
         // robot_2 is blocked at wp 0 until robot_1 reaches progress 2.0
-        let out_blocked = executor.handle_progress("robot_2", progress_at(5.0, 5.0));
+        let out_blocked = executor
+            .handle_progress("robot_2", progress_at(5.0, 5.0))
+            .unwrap();
         assert_eq!(out_blocked.plan_release.unwrap().waypoint_id, 0);
         assert!(out_blocked.safe_zone.is_some());
 
@@ -1057,9 +1116,13 @@ mod tests {
         prog_r1_progressed.progress = 2.0;
         prog_r1_progressed.reached_waypoint = 2;
         prog_r1_progressed.target_waypoint = 2;
-        executor.handle_progress("robot_1", prog_r1_progressed);
+        executor
+            .handle_progress("robot_1", prog_r1_progressed)
+            .unwrap();
 
-        let out_released = executor.handle_progress("robot_2", progress_at(5.0, 5.0));
+        let out_released = executor
+            .handle_progress("robot_2", progress_at(5.0, 5.0))
+            .unwrap();
         assert_eq!(out_released.plan_release.unwrap().waypoint_id, 1);
         assert!(out_released.safe_zone.is_some());
     }
@@ -1075,7 +1138,9 @@ mod tests {
         let plan_1_id = plan_1.plan_id.clone();
 
         executor.handle_plan("robot_1", plan_1);
-        executor.handle_progress("robot_2", progress_at(5.0, 5.0));
+        executor
+            .handle_progress("robot_2", progress_at(5.0, 5.0))
+            .unwrap();
 
         // Advance robot_1 to waypoint 2 via Progress (MODE_ACTION + Progress) while pose is off-path
         let mut action_progress = progress_at(0.0, 0.0);
@@ -1084,7 +1149,9 @@ mod tests {
         action_progress.progress = 2.0;
         action_progress.reached_waypoint = 2;
         action_progress.target_waypoint = 2;
-        executor.handle_progress("robot_1", action_progress.clone());
+        executor
+            .handle_progress("robot_1", action_progress.clone())
+            .unwrap();
         assert_eq!(
             executor
                 .active_robots
@@ -1095,7 +1162,9 @@ mod tests {
         );
 
         // Now send a new plan for robot_2 while robot_1 is still in MODE_ACTION at (0.0, 0.0)
-        executor.handle_progress("robot_1", action_progress);
+        executor
+            .handle_progress("robot_1", action_progress)
+            .unwrap();
         let plan_2 = plan_with_positions(&[[5.0, 5.0], [6.0, 5.0]]);
         executor.handle_plan("robot_2", plan_2);
 
@@ -1218,14 +1287,18 @@ mod tests {
         let mut progress1 = Progress::default();
         progress1.pose.pose.position.x = 0.0;
         progress1.pose.pose.position.y = 0.0;
-        let out1 = plan_executor.handle_progress("robot_1", progress1.clone());
+        let out1 = plan_executor
+            .handle_progress("robot_1", progress1.clone())
+            .unwrap();
         assert!(out1.plan_release.is_none());
         assert!(out1.safe_zone.is_none());
 
         let mut progress2 = Progress::default();
         progress2.pose.pose.position.x = 5.0;
         progress2.pose.pose.position.y = 5.0;
-        let out2 = plan_executor.handle_progress("robot_2", progress2.clone());
+        let out2 = plan_executor
+            .handle_progress("robot_2", progress2.clone())
+            .unwrap();
         assert!(out2.plan_release.is_none());
         assert!(out2.safe_zone.is_none());
 
@@ -1240,13 +1313,13 @@ mod tests {
         assert!(plan_executor.handle_plan("robot_1", plan1));
 
         // robot_1 progress arrives: it should execute without error even though robot_2 has no plan!
-        let out1 = plan_executor.handle_progress("robot_1", progress1);
+        let out1 = plan_executor.handle_progress("robot_1", progress1).unwrap();
         assert!(out1.plan_release.is_some());
         assert_eq!(out1.plan_release.unwrap().waypoint_id, 1);
         assert!(out1.safe_zone.is_some());
 
         // robot_2 has no plan, so its progress produces no release or safe zone
-        let out2 = plan_executor.handle_progress("robot_2", progress2);
+        let out2 = plan_executor.handle_progress("robot_2", progress2).unwrap();
         assert!(out2.plan_release.is_none());
         assert!(out2.safe_zone.is_none());
     }
@@ -1280,21 +1353,25 @@ mod tests {
         plan_executor.handle_plan("robot_2", plan2);
 
         let progress2 = progress_with_progress(0.0, 5.0, &plan2_id, 0, 0.0);
-        plan_executor.handle_progress("robot_2", progress2);
+        plan_executor.handle_progress("robot_2", progress2).unwrap();
 
         let mut progress1 = Progress::default();
         progress1.pose.pose.position.x = 0.0;
         progress1.pose.pose.position.y = 0.0;
-        let out1 = plan_executor.handle_progress("robot_1", progress1.clone());
+        let out1 = plan_executor
+            .handle_progress("robot_1", progress1.clone())
+            .unwrap();
         // Held at waypoint 1 because robot_2 is still at waypoint 0
         assert_eq!(out1.plan_release.unwrap().waypoint_id, 1);
 
         // Advance robot_2 to waypoint 1 (2.0, 5.0)
         let progress2_reached = progress_with_progress(2.0, 5.0, &plan2_id, 1, 1.0);
-        plan_executor.handle_progress("robot_2", progress2_reached);
+        plan_executor
+            .handle_progress("robot_2", progress2_reached)
+            .unwrap();
 
         // Now robot_1 should be released up to waypoint 2
-        let out1_released = plan_executor.handle_progress("robot_1", progress1);
+        let out1_released = plan_executor.handle_progress("robot_1", progress1).unwrap();
         assert_eq!(out1_released.plan_release.unwrap().waypoint_id, 2);
     }
 
@@ -1336,7 +1413,7 @@ mod tests {
         let mut progress1 = Progress::default();
         progress1.pose.pose.position.x = 0.0;
         progress1.pose.pose.position.y = 0.0;
-        let out = plan_executor.handle_progress("robot_1", progress1);
+        let out = plan_executor.handle_progress("robot_1", progress1).unwrap();
         let sz = out.safe_zone.expect("SafeZone should be emitted");
         assert_eq!(sz.incremental_target.regions.len(), 1);
         assert!((sz.incremental_target.regions[0].tolerance - 0.42).abs() < 1e-5);
@@ -1395,7 +1472,9 @@ mod tests {
         assert!(plan_executor.handle_plan("robot_1", plan));
 
         // 1. At start (0, 0), execution gates at wp[1] and forwards its node + orientation (-pi/2)
-        let out1 = plan_executor.handle_progress("robot_1", progress_at(0.0, 0.0));
+        let out1 = plan_executor
+            .handle_progress("robot_1", progress_at(0.0, 0.0))
+            .unwrap();
         assert_eq!(out1.plan_release.unwrap().waypoint_id, 1);
         let sz1 = out1.safe_zone.expect("SafeZone should be emitted at start");
         assert_eq!(sz1.target_waypoint.as_slice(), &[1]);
@@ -1413,10 +1492,12 @@ mod tests {
         assert_eq!(sz1.incremental_target.nodes[0].key.key.as_slice(), &[13]);
 
         // 2. At wp[1] (2, 0), execution gates at wp[2] and forwards its region orientation (pi) and tolerance (0.35)
-        let out2 = plan_executor.handle_progress(
-            "robot_1",
-            progress_with_progress(2.0, 0.0, &plan_id, 1, 1.0),
-        );
+        let out2 = plan_executor
+            .handle_progress(
+                "robot_1",
+                progress_with_progress(2.0, 0.0, &plan_id, 1, 1.0),
+            )
+            .unwrap();
         assert_eq!(out2.plan_release.unwrap().waypoint_id, 2);
         let sz2 = out2.safe_zone.expect("SafeZone should be emitted at wp[1]");
         assert_eq!(sz2.target_waypoint.as_slice(), &[2]);
@@ -1433,10 +1514,12 @@ mod tests {
         );
 
         // 3. At wp[2] (4, 0), execution releases to final wp[3]
-        let out3 = plan_executor.handle_progress(
-            "robot_1",
-            progress_with_progress(4.0, 0.0, &plan_id, 2, 2.0),
-        );
+        let out3 = plan_executor
+            .handle_progress(
+                "robot_1",
+                progress_with_progress(4.0, 0.0, &plan_id, 2, 2.0),
+            )
+            .unwrap();
         assert_eq!(out3.plan_release.unwrap().waypoint_id, 3);
     }
 
@@ -1484,7 +1567,7 @@ mod tests {
         let mut progress = Progress::default();
         progress.pose.pose.position.x = 0.0;
         progress.pose.pose.position.y = 0.0;
-        let out = plan_executor.handle_progress("robot_1", progress);
+        let out = plan_executor.handle_progress("robot_1", progress).unwrap();
         let sz = out.safe_zone.expect("SafeZone should be emitted");
 
         // The resolved target orientation on the SafeZone region should come from Node 2 (pi / 3)
@@ -1533,10 +1616,14 @@ mod tests {
 
         plan_executor.handle_plan("robot_1", plan_r1_v1);
         plan_executor.handle_plan("robot_2", plan_r2_v1);
-        plan_executor.handle_progress("robot_2", progress_at(5.0, 0.0));
+        plan_executor
+            .handle_progress("robot_2", progress_at(5.0, 0.0))
+            .unwrap();
 
         // robot_1 is held at wp 1 while robot_2 is on plan_version = 1 at wp 0
-        let out1 = plan_executor.handle_progress("robot_1", progress_at(-2.0, 0.0));
+        let out1 = plan_executor
+            .handle_progress("robot_1", progress_at(-2.0, 0.0))
+            .unwrap();
         assert_eq!(out1.plan_release.unwrap().waypoint_id, 1);
 
         // Now robot_2 receives replan (plan_version = 2) of the SAME destination session
@@ -1547,7 +1634,9 @@ mod tests {
         plan_executor.handle_plan("robot_2", plan_r2_v2);
 
         // robot_1 must STILL be held at wp 1 (not prematurely released!)
-        let out1_still_held = plan_executor.handle_progress("robot_1", progress_at(-2.0, 0.0));
+        let out1_still_held = plan_executor
+            .handle_progress("robot_1", progress_at(-2.0, 0.0))
+            .unwrap();
         assert_eq!(out1_still_held.plan_release.unwrap().waypoint_id, 1);
 
         // If robot_2 moves on to a DIFFERENT destination session before robot_1 receives
@@ -1557,7 +1646,9 @@ mod tests {
         plan_r2_new_session.plan_id.plan_version = 0;
         plan_executor.handle_plan("robot_2", plan_r2_new_session);
 
-        let out1_new_session = plan_executor.handle_progress("robot_1", progress_at(-2.0, 0.0));
+        let out1_new_session = plan_executor
+            .handle_progress("robot_1", progress_at(-2.0, 0.0))
+            .unwrap();
         assert_eq!(out1_new_session.plan_release.unwrap().waypoint_id, 1);
     }
 
@@ -1591,7 +1682,9 @@ mod tests {
         plan.plan_id.destination_session.uuid = [7; 16];
         executor.handle_plan("robot_1", plan);
 
-        let out = executor.handle_progress("robot_1", progress_at(0.5, 0.5));
+        let out = executor
+            .handle_progress("robot_1", progress_at(0.5, 0.5))
+            .unwrap();
         let sz = out.safe_zone.expect("SafeZone should be generated");
         assert!((executor.grid.blur_radius() - 4.0).abs() < 1e-6);
 
@@ -1697,7 +1790,7 @@ mod tests {
         // Pre-existing progress for the SAME plan_id with out-of-range reached_waypoint clamps to len - 1
         let mut pre_prog = progress_with_progress(2.0, 0.0, &plan_1_id, 99, 2.0);
         pre_prog.mode = Progress::MODE_NAVIGATING;
-        executor.handle_progress("robot_1", pre_prog);
+        executor.handle_progress("robot_1", pre_prog).unwrap();
         executor.handle_plan("robot_1", plan_1.clone());
         assert_eq!(executor.active_robots["robot_1"].reached_waypoint, 2);
 
@@ -1710,11 +1803,13 @@ mod tests {
 
         let mut nav_prog_1 = progress_with_progress(1.0, 0.0, &plan_1_v2_id, 1, 1.0);
         nav_prog_1.mode = Progress::MODE_NAVIGATING;
-        executor.handle_progress("robot_1", nav_prog_1);
+        executor.handle_progress("robot_1", nav_prog_1).unwrap();
         // Regressing reached_waypoint in subsequent message does not decrease tracked reached_waypoint
         let mut nav_prog_regress = progress_with_progress(0.8, 0.0, &plan_1_v2_id, 0, 0.8);
         nav_prog_regress.mode = Progress::MODE_NAVIGATING;
-        executor.handle_progress("robot_1", nav_prog_regress);
+        executor
+            .handle_progress("robot_1", nav_prog_regress)
+            .unwrap();
         assert_eq!(executor.active_robots["robot_1"].reached_waypoint, 1);
 
         // Completing the final waypoint with MODE_IDLE retires robot_1's active plan in PlanRegistry
@@ -1727,7 +1822,7 @@ mod tests {
             .is_some());
         let mut idle_done = progress_with_progress(2.0, 0.0, &plan_1_v2_id, 2, 2.0);
         idle_done.mode = Progress::MODE_IDLE;
-        executor.handle_progress("robot_1", idle_done);
+        executor.handle_progress("robot_1", idle_done).unwrap();
         let retired_snap = executor.plan_registry.get_mapf_snapshot();
         assert!(retired_snap
             .get_global_waypoint_index("robot_1", 0)
@@ -1743,7 +1838,9 @@ mod tests {
         let mut plan_2 = plan_with_positions(&[[0.0, 2.0], [2.0, 2.0]]);
         plan_2.plan_id.destination_session.uuid = [22; 16];
         executor.handle_plan("robot_2", plan_2);
-        let out_r2 = executor.handle_progress("robot_2", progress_at(0.0, 2.0));
+        let out_r2 = executor
+            .handle_progress("robot_2", progress_at(0.0, 2.0))
+            .unwrap();
         assert!(out_r2.safe_zone.is_some());
         let snap = executor.plan_registry.get_mapf_snapshot();
         assert!(snap.included_robots.contains(&"robot_1".to_string()));
@@ -1771,7 +1868,9 @@ mod tests {
                 ..Default::default()
             });
         executor.handle_plan("robot_1", plan_half_plane);
-        let out_gated = executor.handle_progress("robot_1", progress_at(0.0, 0.0));
+        let out_gated = executor
+            .handle_progress("robot_1", progress_at(0.0, 0.0))
+            .unwrap();
         assert_eq!(out_gated.plan_release.unwrap().waypoint_id, 1);
 
         // Case B: spread_radians = PI (full circle +/- PI) at wp[1] is unconstrained -> releases to wp[2]
@@ -1789,7 +1888,125 @@ mod tests {
                 ..Default::default()
             });
         executor.handle_plan("robot_1", plan_full_circle);
-        let out_unconstrained = executor.handle_progress("robot_1", progress_at(0.0, 0.0));
+        let out_unconstrained = executor
+            .handle_progress("robot_1", progress_at(0.0, 0.0))
+            .unwrap();
         assert_eq!(out_unconstrained.plan_release.unwrap().waypoint_id, 2);
+    }
+
+    #[test]
+    fn test_to_costmap_msg_validates_inputs_and_bounds() {
+        use ros_env::builtin_interfaces::msg::Time;
+
+        let origin = Pose::default();
+        let stamp = Time::default();
+
+        // Zero width or height is rejected
+        assert!(
+            PlanExecutor::to_costmap_msg(&[(0, 0)], 0, 10, 1.0, origin.clone(), stamp.clone())
+                .is_err()
+        );
+        assert!(
+            PlanExecutor::to_costmap_msg(&[(0, 0)], 10, 0, 1.0, origin.clone(), stamp.clone())
+                .is_err()
+        );
+
+        // Non-positive or non-finite resolution is rejected
+        assert!(
+            PlanExecutor::to_costmap_msg(&[], 10, 10, 0.0, origin.clone(), stamp.clone()).is_err()
+        );
+        assert!(
+            PlanExecutor::to_costmap_msg(&[], 10, 10, -0.5, origin.clone(), stamp.clone()).is_err()
+        );
+        assert!(
+            PlanExecutor::to_costmap_msg(&[], 10, 10, f32::NAN, origin.clone(), stamp.clone())
+                .is_err()
+        );
+        assert!(PlanExecutor::to_costmap_msg(
+            &[],
+            10,
+            10,
+            f32::INFINITY,
+            origin.clone(),
+            stamp.clone()
+        )
+        .is_err());
+
+        // Dimensions exceeding MAX_GRID_CELLS or overflowing u32*u32 return Err without panicking or OOM
+        assert!(PlanExecutor::to_costmap_msg(
+            &[(0, 0)],
+            3000,
+            3000,
+            1.0,
+            origin.clone(),
+            stamp.clone()
+        )
+        .is_err());
+        assert!(PlanExecutor::to_costmap_msg(
+            &[(0, 0)],
+            u32::MAX,
+            u32::MAX,
+            1.0,
+            origin.clone(),
+            stamp.clone()
+        )
+        .is_err());
+
+        // Valid grid flips top-left y into ROS bottom-left y and ignores out-of-bounds positions
+        let costmap = PlanExecutor::to_costmap_msg(&[(1, 0), (99, 99)], 4, 3, 0.5, origin, stamp)
+            .expect("Valid costmap should succeed");
+        assert_eq!(costmap.data.len(), 12);
+        // (x=1, top-left y=0) -> bottom-left inverted_y = 2 -> index = 2 * 4 + 1 = 9
+        assert_eq!(costmap.data[9], 0);
+        assert_eq!(costmap.data.iter().filter(|&&c| c == 0).count(), 1);
+    }
+
+    #[test]
+    fn test_handle_progress_propagates_costmap_and_pose_errors() {
+        use super::ExecutionStepOutput;
+
+        let mut executor = PlanExecutor::new();
+
+        // Unregistered robot is a clean no-op and does not pollute plan_registry
+        let unregistered_out = executor
+            .handle_progress("ghost_robot", progress_at(1.0, 2.0))
+            .expect("Unregistered robot should return default output");
+        assert_eq!(unregistered_out, ExecutionStepOutput::default());
+        assert!(executor
+            .plan_registry
+            .get_mapf_snapshot()
+            .included_robots
+            .is_empty());
+
+        executor.handle_robot_added("robot_1", 0.5);
+        let plan = plan_with_positions(&[[1.0, 1.0], [2.0, 1.0]]);
+        executor.handle_plan("robot_1", plan);
+
+        // Non-finite pose in Progress is rejected with Err
+        assert!(executor
+            .handle_progress("robot_1", progress_at(f64::NAN, 1.0))
+            .is_err());
+        assert!(executor
+            .handle_progress("robot_1", progress_at(1.0, f64::INFINITY))
+            .is_err());
+        assert!(executor.active_robots["robot_1"].latest_progress.is_none());
+
+        // Corrupting grid_resolution or exceeding MAX_GRID_CELLS propagates to_costmap_msg Err
+        // without incrementing safe_zone_version
+        executor.grid_resolution = 0.0;
+        let res_err = executor
+            .handle_progress("robot_1", progress_at(1.0, 1.0))
+            .expect_err("Zero grid_resolution should propagate costmap error");
+        assert!(res_err.contains("resolution"));
+        assert_eq!(executor.active_robots["robot_1"].safe_zone_version, 0);
+
+        executor.grid_resolution = 1.0;
+        executor.grid_width = 3000;
+        executor.grid_height = 3000;
+        let bounds_err = executor
+            .handle_progress("robot_1", progress_at(1.0, 1.0))
+            .expect_err("Oversized grid should propagate costmap error");
+        assert!(bounds_err.contains("exceeds maximum"));
+        assert_eq!(executor.active_robots["robot_1"].safe_zone_version, 0);
     }
 }

@@ -120,7 +120,16 @@ impl PlanExecutorRosNode {
     }
 
     pub fn handle_progress(&mut self, robot_id: &str, msg: Progress) {
-        let output = self.executor.handle_progress(robot_id, msg);
+        let output = match self.executor.handle_progress(robot_id, msg) {
+            Ok(output) => output,
+            Err(err) => {
+                rclrs::log_error!(
+                    self.node.logger(),
+                    "Failed to handle progress for {robot_id}: {err}"
+                );
+                return;
+            }
+        };
 
         if let Some(error) = output.plan_error {
             self.publish_plan_error(robot_id, error);
@@ -313,5 +322,12 @@ mod tests {
         ros_node.handle_robot_removed("robot_1");
         assert!(!ros_node.plan_release_publishers.contains_key("robot_1"));
         assert!(!ros_node.safezone_publishers.contains_key("robot_1"));
+
+        // Propagated executor error logs and skips publishing without panicking
+        let mut nan_progress = Progress::default();
+        nan_progress.pose.pose.position.x = f64::NAN;
+        ros_node.handle_progress("robot_2", nan_progress);
+        assert!(!ros_node.plan_release_publishers.contains_key("robot_2"));
+        assert!(!ros_node.safezone_publishers.contains_key("robot_2"));
     }
 }
