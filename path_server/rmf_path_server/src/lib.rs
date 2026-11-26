@@ -324,6 +324,7 @@ impl<P: MapfPlanner> PlanServer<P> {
 
         // We can now safely drain/clear the replan queue since we are proceeding with the planning.
         self.replan_queue.clear();
+        self.active_destinations = goals.clone();
 
         // Perform MAPF plan in background thread
         rclrs::log!(self.node.logger(), "Triggering new plan in background");
