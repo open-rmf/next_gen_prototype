@@ -275,6 +275,43 @@ class RobotSpawnerNode(Node):
         # Start the HTTP server
         self.start_http_server(port=self.port)
 
+        # Auto-spawn robots defined in .site.json when running in destination server mode
+        self.spawn_robots_from_site_file()
+
+    def spawn_robots_from_site_file(self):
+        if (
+            not self.use_destination_server
+            or not self.config_file
+            or not self.config_file.endswith('.site.json')
+            or not os.path.exists(self.config_file)
+        ):
+            return
+
+        try:
+            with open(self.config_file, 'r', encoding='utf-8') as f:
+                site_data = json.load(f)
+
+            robot_desc_ids = {
+                str(k) for k in site_data.get('robots', {}).keys()
+            }
+            spawned_any = False
+
+            for inst in site_data.get('model_instances', {}).values():
+                if str(inst.get('description')) not in robot_desc_ids:
+                    continue
+                name = inst.get('name')
+                trans = inst.get('pose', {}).get('trans', [])
+                if name and len(trans) >= 2:
+                    self.spawn_robot(name, float(trans[0]), float(trans[1]))
+                    spawned_any = True
+
+            if spawned_any:
+                self.send_scenario()
+        except Exception as e:
+            self.get_logger().error(
+                f'Failed to auto-spawn robots from site file: {e}'
+            )
+
     def start_http_server(self, port):
         def serve():
             def handler(*args, **kwargs):
