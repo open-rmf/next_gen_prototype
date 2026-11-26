@@ -101,6 +101,23 @@ def generate_launch_description():
         parameters=[{'use_sim_time': True}]
     )
 
+    robot_spawner = Node(
+        package='rmf_path_server_demo',
+        executable='robot_spawner',
+        name='robot_spawner',
+        output='both',
+        parameters=[{
+            'config_file': config_file
+        }]
+    )
+
+    rosbridge_server = Node(
+        package='rosbridge_server',
+        executable='rosbridge_websocket',
+        name='rosbridge_websocket',
+        output='both'
+    )
+
     return LaunchDescription([
         declare_destination_server,
         declare_config_file,
@@ -110,4 +127,6 @@ def generate_launch_description():
         reservation_destination_server,
         plan_executor,
         nav2_traffic,
+        robot_spawner,
+        rosbridge_server,
     ])
