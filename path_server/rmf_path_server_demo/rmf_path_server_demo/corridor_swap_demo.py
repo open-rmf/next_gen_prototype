@@ -557,7 +557,10 @@ class CorridorSwapDemo(Node):
                 dep_act = target[5] if len(target) >= 6 else ''
                 if arr_act and (r_name, Action.PHASE_ARRIVAL) not in self.completed_round_actions:
                     all_expected_actions_done = False
-                if dep_act and (r_name, Action.PHASE_DEPARTURE) not in self.completed_round_actions:
+                if (
+                    dep_act
+                    and (r_name, Action.PHASE_DEPARTURE) not in self.completed_round_actions
+                ):
                     all_expected_actions_done = False
 
             if (
