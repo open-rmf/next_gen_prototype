@@ -340,7 +340,7 @@ fn test_action_progress_status_running_blocks_replan_until_succeeded(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use ros_env::rmf_prototype_msgs::msg::{Action, ActionProgress, PlanId};
 
-    let context = common::isolated_context();
+    let context = common::isolated_context()?;
     let executor = context.create_basic_executor();
     let server_node = executor.create_node("path_server_action_progress")?;
 
@@ -411,7 +411,7 @@ fn test_action_progress_status_failed_halts_replan_until_new_destination(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use ros_env::rmf_prototype_msgs::msg::{Action, ActionProgress, PlanId};
 
-    let context = Context::default_from_env().unwrap();
+    let context = common::isolated_context()?;
     let executor = context.create_basic_executor();
     let server_node = executor.create_node("path_server_action_failed")?;
 
