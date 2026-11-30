@@ -13,14 +13,17 @@
 # limitations under the License.
 
 import os
+import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
-    ExecuteProcess,
+    IncludeLaunchDescription,
+    OpaqueFunction,
 )
 from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -267,24 +270,39 @@ def generate_launch_description():
         for robot_name in robots_list
     ]
 
-    # 1. Start Gazebo + multi-robot TurtleBot3 Nav2 simulation
-    nav2_simulation = ExecuteProcess(
-        cmd=[
-            'ros2',
-            'launch',
-            'sp_demo_nav2_bringup',
-            'cloned_multi_tb3_simulation_launch.py',
-            ['robots:=', robots],
-            ['map:=', map_file],
-            ['world:=', world_file],
-            ['robot_sdf:=', robot_sdf_file],
-            ['params_file:=', rewritten_params],
-            ['use_rviz:=', use_rviz],
-            'use_navigation:=True',
-            ['staged_startup:=', staged_startup],
-        ],
-        output='screen',
-    )
+    # 1. Start Gazebo + multi-robot TurtleBot3 Nav2 simulation.
+    # ParseMultiRobotPose in cloned_multi_tb3_simulation_launch.py reads sys.argv
+    # directly during generate_launch_description(), so propagate the resolved
+    # 'robots' launch argument into sys.argv before including it.
+    def _launch_nav2_sim(context):
+        robots_val = LaunchConfiguration('robots').perform(context)
+        sys.argv = [a for a in sys.argv if not a.startswith('robots:=')]
+        while len(sys.argv) < 4:
+            sys.argv.append('')
+        sys.argv.append(f'robots:={robots_val}')
+        return [
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(
+                    os.path.join(
+                        nav2_share,
+                        'launch',
+                        'cloned_multi_tb3_simulation_launch.py',
+                    )
+                ),
+                launch_arguments={
+                    'robots': robots,
+                    'map': map_file,
+                    'world': world_file,
+                    'robot_sdf': robot_sdf_file,
+                    'params_file': rewritten_params,
+                    'use_rviz': use_rviz,
+                    'use_navigation': 'True',
+                    'staged_startup': staged_startup,
+                }.items(),
+            )
+        ]
+
+    nav2_simulation = OpaqueFunction(function=_launch_nav2_sim)
 
     # 2. Start root map_server publishing the 1.0m planning grid on /map
     map_server = Node(
