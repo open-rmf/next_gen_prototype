@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import time
 import unittest
 
 from launch import LaunchDescription
+from launch.actions import SetEnvironmentVariable
 import launch_ros.actions
 import launch_testing.actions
 from nav_msgs.msg import Odometry
@@ -27,6 +29,9 @@ from rmf_path_server_demo.test_client import SpawnerTestClient
 
 @pytest.mark.launch_test
 def generate_test_description():
+    domain_id = str(10 + (os.getpid() % 80))
+    os.environ['ROS_DOMAIN_ID'] = domain_id
+
     path_server = launch_ros.actions.Node(
         package='rmf_path_server',
         executable='rmf_path_server',
@@ -49,6 +54,7 @@ def generate_test_description():
     )
 
     return LaunchDescription([
+        SetEnvironmentVariable('ROS_DOMAIN_ID', domain_id),
         path_server,
         plan_executor,
         robot_spawner,

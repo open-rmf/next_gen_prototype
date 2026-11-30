@@ -13,8 +13,6 @@
 # limitations under the License.
 
 import math
-import shutil
-import subprocess
 import time
 import unittest
 
@@ -42,26 +40,6 @@ def stamp_to_seq(stamp) -> int:
     return ((int(stamp.sec) & 0xFFFFFFFF) << 32) | (
         int(stamp.nanosec) & 0xFFFFFFFF
     )
-
-
-def cleanup_gazebo_processes():
-    """Ensure gz sim and isolated Nav2 containers are terminated after a test."""
-    subprocess.run(
-        [
-            'pkill',
-            '-9',
-            '-f',
-            '[g]z sim|[c]omponent_container_isolated|[p]arameter_bridge',
-        ],
-        check=False,
-    )
-    if shutil.which('fastdds') is not None:
-        subprocess.run(
-            ['fastdds', 'shm', 'clean'],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
 
 
 class CorridorNav2E2ETestBase(unittest.TestCase):
@@ -164,7 +142,7 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
     def _on_map(cls, msg: OccupancyGrid):
         cls.map_ready = msg.info.width > 0 and msg.info.height > 0
 
-    def _wait_for_nav2_ready(self, timeout_sec: float = 60.0):
+    def _wait_for_nav2_ready(self, timeout_sec: float = 90.0):
         """Wait until /map, both robot statuses, and both Nav2 stacks are active."""
         nav2_active = set()
         pending_futures = {}

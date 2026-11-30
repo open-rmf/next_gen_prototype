@@ -14,19 +14,15 @@
 
 import math
 import os
-import unittest
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription
+from launch.actions import IncludeLaunchDescription, SetEnvironmentVariable
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 import launch_testing
 import launch_testing.actions
 import pytest
-from rmf_path_server_demo.corridor_e2e_base import (
-    cleanup_gazebo_processes,
-    CorridorNav2E2ETestBase,
-)
+from rmf_path_server_demo.corridor_e2e_base import CorridorNav2E2ETestBase
 
 
 @pytest.mark.launch_test
@@ -49,7 +45,12 @@ def generate_test_description():
         }.items(),
     )
 
+    domain_id = str(10 + (os.getpid() % 80))
+    os.environ['ROS_DOMAIN_ID'] = domain_id
+    os.environ['GZ_PARTITION'] = f'test_corridor_{domain_id}'
     return LaunchDescription([
+        SetEnvironmentVariable('ROS_DOMAIN_ID', domain_id),
+        SetEnvironmentVariable('GZ_PARTITION', f'test_corridor_{domain_id}'),
         corridor_nav2,
         launch_testing.actions.ReadyToTest(),
     ]), {
@@ -121,12 +122,3 @@ class TestCorridorFollowE2E(CorridorNav2E2ETestBase):
         )
 
         self._assert_no_blocked_errors()
-
-
-@launch_testing.post_shutdown_test()
-class TestCorridorFollowShutdown(unittest.TestCase):
-    """Clean up any residual simulator processes after launch shutdown."""
-
-    def test_cleanup_gazebo(self):
-        """Ensure gz sim and isolated Nav2 containers are terminated after the test."""
-        cleanup_gazebo_processes()

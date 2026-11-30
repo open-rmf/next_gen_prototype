@@ -25,6 +25,14 @@
   <exec_depend>rmf_plan_executor</exec_depend>
   <exec_depend>rmf_simple_destination_server</exec_depend>
   <exec_depend>rmf_reservation_destination_server</exec_depend>
+  <exec_depend>lifecycle_msgs</exec_depend>
+  <exec_depend>nav2_common</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>rmf_nav2_traffic</exec_depend>
+  <exec_depend>sp_demo_nav2_bringup</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>unique_identifier_msgs</exec_depend>
 
   <test_depend>launch_testing</test_depend>
   <test_depend>launch_testing_ros</test_depend>
