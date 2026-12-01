@@ -23,6 +23,7 @@ from nav2_msgs.msg import Costmap
 from nav_msgs.msg import OccupancyGrid
 import rclpy
 from rclpy.action import ActionClient
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rmf_path_server_demo.corridor_swap_demo import make_destination_goal
 from rmf_prototype_msgs.msg import (
@@ -47,9 +48,15 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        """Initialize rclpy and subscribe to status, plan, safe zone, and costmap topics."""
-        rclpy.init()
-        cls.node = rclpy.create_node(f'{cls.__name__.lower()}_observer')
+        """Initialize an isolated rclpy context and subscribe to topics."""
+        cls.rclpy_ctx = rclpy.Context()
+        cls.rclpy_ctx.init()
+        cls.node = rclpy.create_node(
+            f'{cls.__name__.lower()}_observer',
+            context=cls.rclpy_ctx,
+        )
+        cls.executor = SingleThreadedExecutor(context=cls.rclpy_ctx)
+        cls.executor.add_node(cls.node)
 
         latched_qos = QoSProfile(
             depth=10,
@@ -134,9 +141,10 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        """Destroy the observer node and shut down rclpy."""
+        """Destroy the observer node and shut down the isolated rclpy context."""
+        cls.executor.shutdown()
         cls.node.destroy_node()
-        rclpy.try_shutdown()
+        cls.rclpy_ctx.try_shutdown()
 
     @classmethod
     def _on_map(cls, msg: OccupancyGrid):
@@ -149,7 +157,7 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
         start = time.monotonic()
 
         while time.monotonic() - start < timeout_sec:
-            rclpy.spin_once(self.node, timeout_sec=0.1)
+            self.executor.spin_once(timeout_sec=0.1)
             now = time.monotonic()
 
             for robot, client in self.lifecycle_clients.items():
@@ -192,7 +200,7 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
                 # Allow 1.0s for Nav2 costmaps and TF to settle after activation
                 settle_until = time.monotonic() + 1.0
                 while time.monotonic() < settle_until:
-                    rclpy.spin_once(self.node, timeout_sec=0.1)
+                    self.executor.spin_once(timeout_sec=0.1)
                 return
 
         self.fail(
@@ -242,7 +250,7 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
         """Spin until all robots in `targets` reach their (x, y[, yaw]) within tolerance."""
         start = time.monotonic()
         while time.monotonic() - start < timeout_sec:
-            rclpy.spin_once(self.node, timeout_sec=0.1)
+            self.executor.spin_once(timeout_sec=0.1)
             if step_hook is not None:
                 step_hook()
 
