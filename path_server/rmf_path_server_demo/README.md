@@ -87,8 +87,8 @@ ros2 launch rmf_path_server_demo demo_corridor_nav2.launch.py scenario:=dock_rot
 ```
 
 Available `scenario` values:
-- `none`: Bring up the simulation and Nav2 stacks without auto-dispatching goals (default for `demo_corridor_nav2.launch.py`).
-- `swap`: Swap `robot0` from `(-2, 0)` to `(5, 0)` and `robot1` from `(5, 0)` to `(-2, 0)` across the corridor.
+- `none`: Bring up the simulation and Nav2 stacks without auto-dispatching goals.
+- `swap`: Swap `robot0` from `(-2, 0)` to `(5, 0)` and `robot1` from `(5, 0)` to `(-2, 0)` across the corridor (default for `demo_corridor_nav2.launch.py`).
 - `swap_then_new_goals`: Perform the initial corridor swap, then immediately dispatch follow-up goals (`robot0 -> (-1, 1)`, `robot1 -> (4, 0)`).
 - `mid_swap_retarget`: Start a corridor swap and inject a new goal mid-swap redirecting `robot0` to `(3, -1)` once it crosses `x >= 0.0`.
 - `dock_pass`: Spawn `robot0` at `(-1, 1, pi/2)` and `robot1` at `(-2, 1, 0)` and dispatch both up-front so `robot0` docks into `dock_north_1` at `(-1, 2, pi/2)` while `robot1` passes to `(1, 1, 0)`.

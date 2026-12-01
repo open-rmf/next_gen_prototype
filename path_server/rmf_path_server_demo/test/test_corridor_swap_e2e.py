@@ -57,6 +57,16 @@ def generate_test_description():
 class TestCorridorSwapNav2(CorridorNav2E2ETestBase):
     """End-to-end Nav2 regression tests for docking, swapping, post-swap, and mid-swap goals."""
 
+    def setUp(self):
+        """Ensure Nav2 is active and clear per-test topic buffers before each test."""
+        self._wait_for_nav2_ready()
+        for r in ('robot0', 'robot1'):
+            self.plans[r].clear()
+            self.safe_zones[r].clear()
+            self.plan_errors[r].clear()
+            self.costmap_seqs[r].clear()
+            self.acked_seqs[r].clear()
+
     def test_01_corridor_swap_and_new_goals_after_swap(self):
         """
         Verify a full corridor swap followed immediately by new post-swap goals.
@@ -65,10 +75,6 @@ class TestCorridorSwapNav2(CorridorNav2E2ETestBase):
         2. Once that swap finishes, immediately send new goals after the swap:
            robot0 -> (-1, 1) and robot1 -> (4, 0).
         """
-        self._wait_for_nav2_ready()
-        for r in ('robot0', 'robot1'):
-            self.plan_errors[r].clear()
-
         # Leg A: Initial corridor swap
         self._publish_goal('robot0', 5.0, 0.0, 0.0)
         self._publish_goal('robot1', -2.0, 0.0, math.pi)
@@ -102,9 +108,6 @@ class TestCorridorSwapNav2(CorridorNav2E2ETestBase):
            DestinationGoal redirecting robot0 to (3, -1) on the south corridor
            lane while robot1 continues to (-2, 0).
         """
-        for r in ('robot0', 'robot1'):
-            self.plan_errors[r].clear()
-
         self._publish_goal('robot0', 5.0, 0.0, 0.0)
         self._publish_goal('robot1', -2.0, 0.0, math.pi)
 
@@ -141,9 +144,6 @@ class TestCorridorSwapNav2(CorridorNav2E2ETestBase):
            traffic management deconflict the robots and verify both reach
            their targets.
         """
-        for r in ('robot0', 'robot1'):
-            self.plan_errors[r].clear()
-
         # Stage both robots to the online web demo start poses
         self._publish_goal('robot0', -1.0, 1.0, math.pi / 2.0)
         self._publish_goal('robot1', -2.0, 1.0, 0.0)
@@ -181,9 +181,6 @@ class TestCorridorSwapNav2(CorridorNav2E2ETestBase):
         3. Once robot0 achieves (-1.0, 1.0, pi/2), dispatch robot0 into the dock
            at (-1.0, 2.0, pi/2) and verify both robots reach their targets.
         """
-        for r in ('robot0', 'robot1'):
-            self.plan_errors[r].clear()
-
         # First undock robot0 straight South out of dock_north_1 to (-1.0, 1.0)
         # before staging at another cell.
         self._publish_goal('robot0', -1.0, 1.0, -math.pi / 2.0)
