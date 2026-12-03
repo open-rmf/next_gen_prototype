@@ -12,21 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import time
 import unittest
 
 from launch import LaunchDescription
+from launch.actions import SetEnvironmentVariable
 import launch_ros.actions
 import launch_testing.actions
 from nav_msgs.msg import Odometry
 import pytest
 import rclpy
+from rclpy.executors import SingleThreadedExecutor
 
 from rmf_path_server_demo.test_client import SpawnerTestClient
 
 
 @pytest.mark.launch_test
 def generate_test_description():
+    domain_id = str(10 + (os.getpid() % 80))
+    os.environ['ROS_DOMAIN_ID'] = domain_id
+
     path_server = launch_ros.actions.Node(
         package='rmf_path_server',
         executable='rmf_path_server',
@@ -49,6 +55,7 @@ def generate_test_description():
     )
 
     return LaunchDescription([
+        SetEnvironmentVariable('ROS_DOMAIN_ID', domain_id),
         path_server,
         plan_executor,
         robot_spawner,
@@ -63,14 +70,20 @@ def generate_test_description():
 class TestRobotSpawnerE2E(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        rclpy.init()
+        cls.rclpy_ctx = rclpy.Context()
+        cls.rclpy_ctx.init()
 
     @classmethod
     def tearDownClass(cls):
-        rclpy.shutdown()
+        cls.rclpy_ctx.try_shutdown()
 
     def setUp(self):
-        self.node = rclpy.create_node('test_robot_spawner_e2e_node')
+        self.node = rclpy.create_node(
+            'test_robot_spawner_e2e_node',
+            context=self.rclpy_ctx,
+        )
+        self.executor = SingleThreadedExecutor(context=self.rclpy_ctx)
+        self.executor.add_node(self.node)
         self.client = SpawnerTestClient(host='http://localhost:8088')
 
     def tearDown(self):
@@ -78,6 +91,7 @@ class TestRobotSpawnerE2E(unittest.TestCase):
             self.client.reset()
         except Exception:
             pass
+        self.executor.shutdown()
         self.node.destroy_node()
 
     def test_spawner_two_robot_scenario(self):
@@ -133,7 +147,7 @@ class TestRobotSpawnerE2E(unittest.TestCase):
         r2_reached = False
 
         while time.time() - start_time < timeout:
-            rclpy.spin_once(self.node, timeout_sec=0.1)
+            self.executor.spin_once(timeout_sec=0.1)
 
             if r1_odoms:
                 last_pos1 = r1_odoms[-1]
