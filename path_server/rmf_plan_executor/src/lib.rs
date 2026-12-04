@@ -54,6 +54,7 @@ pub struct RobotState {
     pub active_action_last_feedback: Option<Instant>,
     pub active_action_timeout: Option<Duration>,
     pub failed_action: Option<(u64, u8)>,
+    failed_action_had_details: bool,
     pub plan: Option<Plan>,
     pub reached_waypoint: usize,
     pub safe_zone_version: u64,
@@ -318,6 +319,7 @@ impl PlanExecutor {
                     active_action_last_feedback: None,
                     active_action_timeout: None,
                     failed_action: None,
+                    failed_action_had_details: false,
                     plan: None,
                     reached_waypoint: 0,
                     safe_zone_version: 0,
@@ -387,6 +389,7 @@ impl PlanExecutor {
             state.active_action_last_feedback = None;
             state.active_action_timeout = None;
             state.failed_action = preserved_failed;
+            state.failed_action_had_details = preserved_failed.is_some();
         }
         state.plan = Some(msg);
         state.reached_waypoint = initial_reached;
@@ -576,7 +579,7 @@ impl PlanExecutor {
                 error: error.clone(),
                 action_id: action_id.clone(),
             };
-            let mut output = self.apply_action_failure(&robot_id, action_id, error);
+            let mut output = self.apply_action_failure(&robot_id, action_id, error, true);
             output.action_error = Some(action_error);
             results.push((robot_id, output));
         }
@@ -584,7 +587,7 @@ impl PlanExecutor {
     }
 
     pub fn handle_action_error(&mut self, robot_id: &str, msg: ActionError) -> ExecutionStepOutput {
-        self.apply_action_failure(robot_id, msg.action_id, msg.error)
+        self.apply_action_failure(robot_id, msg.action_id, msg.error, true)
     }
 
     pub fn handle_action_progress(
@@ -632,6 +635,7 @@ impl PlanExecutor {
                             message: "Process action failed".to_string(),
                             parameters: String::new(),
                         },
+                        false,
                     );
                 }
                 _ => return ExecutionStepOutput::default(),
@@ -649,6 +653,7 @@ impl PlanExecutor {
         robot_id: &str,
         action_id: ActionId,
         error: RmfError,
+        has_details: bool,
     ) -> ExecutionStepOutput {
         let key = (action_id.waypoint_id, action_id.phase);
         let (policy, nav_progress) = {
@@ -661,8 +666,23 @@ impl PlanExecutor {
             if plan.plan_id != action_id.plan_id {
                 return ExecutionStepOutput::default();
             }
-            if state.failed_action == Some(key) || state.completed_actions.contains(&key) {
+            if state.completed_actions.contains(&key) {
                 return ExecutionStepOutput::default();
+            }
+            if state.failed_action == Some(key) {
+                if !has_details || state.failed_action_had_details {
+                    return ExecutionStepOutput::default();
+                }
+                // A generic STATUS_FAILED arrived before the detailed ActionError;
+                // upgrade the latched PlanError with the structured error details.
+                state.failed_action_had_details = true;
+                return ExecutionStepOutput {
+                    plan_error: Some(PlanError {
+                        error,
+                        plan_id: action_id.plan_id,
+                    }),
+                    ..Default::default()
+                };
             }
             let policy = plan
                 .waypoints
@@ -688,6 +708,7 @@ impl PlanExecutor {
                 (policy, state.latest_progress.clone())
             } else {
                 state.failed_action = Some(key);
+                state.failed_action_had_details = has_details;
                 (policy, None)
             }
         };
@@ -2466,9 +2487,7 @@ mod tests {
 
     #[test]
     fn test_process_on_error_recovery_policies() {
-        use ros_env::rmf_prototype_msgs::msg::{
-            ActionError, ActionId, Error as RmfError, PlanError, Process,
-        };
+        use ros_env::rmf_prototype_msgs::msg::{ActionError, ActionId, Error as RmfError, Process};
         let make_err = |plan_id: &PlanId, wp: u64, phase: u8| ActionError {
             error: RmfError {
                 code: ActionError::CODE_EXECUTION_FAILED,
@@ -2587,5 +2606,221 @@ mod tests {
             .expect("Expected PlanError per ON_ERROR_CANCEL_TRAJECTORY");
         assert_eq!(plan_err.error.code, ActionError::CODE_PROGRESS_TIMEOUT);
         assert_eq!(act.action_id.phase, ActionId::PHASE_ARRIVAL);
+    }
+
+    #[test]
+    fn test_status_failed_before_action_error_upgrades_plan_error_and_respects_continue() {
+        use ros_env::rmf_prototype_msgs::msg::{
+            ActionError, ActionId, ActionProgress, Error as RmfError, Process,
+        };
+
+        // 1. ON_ERROR_CANCEL_TRAJECTORY: generic STATUS_FAILED arrives first, then specific ActionError
+        let mut exec = PlanExecutor::new();
+        exec.handle_robot_added("r1", 0.5);
+        let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan.plan_id.destination_session.uuid = [31; 16];
+        plan.waypoints[1].arrival_action = Process {
+            body: "bad_action".to_string(),
+            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+            ..Default::default()
+        };
+        let pid = plan.plan_id.clone();
+        exec.handle_plan("r1", plan);
+        exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+
+        let aid = ActionId {
+            plan_id: pid.clone(),
+            waypoint_id: 1,
+            phase: ActionId::PHASE_ARRIVAL,
+            action_version: 0,
+        };
+        let out_failed = exec.handle_action_progress(
+            "r1",
+            ActionProgress {
+                action_id: aid.clone(),
+                status: ActionProgress::STATUS_FAILED,
+            },
+        );
+        assert_eq!(
+            out_failed.plan_error.unwrap().error.code,
+            ActionError::CODE_EXECUTION_FAILED
+        );
+
+        let out_detailed = exec.handle_action_error(
+            "r1",
+            ActionError {
+                error: RmfError {
+                    code: ActionError::CODE_PARSE_ERROR,
+                    message: "invalid json".to_string(),
+                    parameters: String::new(),
+                },
+                action_id: aid.clone(),
+            },
+        );
+        let detailed_pe = out_detailed
+            .plan_error
+            .expect("Expected detailed ActionError to upgrade PlanError");
+        assert_eq!(detailed_pe.error.code, ActionError::CODE_PARSE_ERROR);
+        assert_eq!(detailed_pe.error.message, "invalid json");
+
+        // Duplicate ActionError does not re-emit PlanError
+        let out_dup = exec.handle_action_error(
+            "r1",
+            ActionError {
+                error: RmfError {
+                    code: ActionError::CODE_PARSE_ERROR,
+                    message: "invalid json".to_string(),
+                    parameters: String::new(),
+                },
+                action_id: aid,
+            },
+        );
+        assert!(out_dup.plan_error.is_none());
+
+        // 2. ON_ERROR_CONTINUE: neither STATUS_FAILED nor subsequent ActionError emits PlanError
+        let mut exec = PlanExecutor::new();
+        exec.handle_robot_added("r1", 0.5);
+        let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan.plan_id.destination_session.uuid = [32; 16];
+        plan.waypoints[1].arrival_action = Process {
+            body: "optional_chime".to_string(),
+            on_error: Process::ON_ERROR_CONTINUE,
+            ..Default::default()
+        };
+        let pid = plan.plan_id.clone();
+        exec.handle_plan("r1", plan);
+        exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+
+        let aid = ActionId {
+            plan_id: pid.clone(),
+            waypoint_id: 1,
+            phase: ActionId::PHASE_ARRIVAL,
+            action_version: 0,
+        };
+        let out_failed = exec.handle_action_progress(
+            "r1",
+            ActionProgress {
+                action_id: aid.clone(),
+                status: ActionProgress::STATUS_FAILED,
+            },
+        );
+        assert!(out_failed.plan_error.is_none());
+        assert_eq!(out_failed.plan_release.unwrap().waypoint_id, 2);
+
+        let out_err = exec.handle_action_error(
+            "r1",
+            ActionError {
+                error: RmfError {
+                    code: ActionError::CODE_PARSE_ERROR,
+                    message: "invalid json".to_string(),
+                    parameters: String::new(),
+                },
+                action_id: aid,
+            },
+        );
+        assert!(out_err.plan_error.is_none());
+    }
+
+    #[test]
+    fn test_missing_executor_times_out_for_cancel_and_continue_policies() {
+        use ros_env::builtin_interfaces::msg::Duration as RosDuration;
+        use ros_env::rmf_prototype_msgs::msg::{ActionError, ActionId, Process};
+        use std::time::{Duration, Instant};
+
+        // 1. Missing/unmatched executor with ON_ERROR_CANCEL_TRAJECTORY (zero ActionProgress ever sent)
+        let mut exec = PlanExecutor::new();
+        exec.handle_robot_added("r1", 0.5);
+        let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan.plan_id.destination_session.uuid = [41; 16];
+        plan.waypoints[1].arrival_action = Process {
+            executor_type: "bt_cpp".to_string(),
+            body: "missing_executor_action".to_string(),
+            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+            progress_timeout: RosDuration { sec: 2, nanosec: 0 },
+            ..Default::default()
+        };
+        let pid = plan.plan_id.clone();
+        exec.handle_plan("r1", plan);
+
+        let out = exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        let act = out
+            .action
+            .expect("Expected arrival action to be dispatched");
+        assert_eq!(act.action_id.phase, ActionId::PHASE_ARRIVAL);
+
+        // No STATUS_RUNNING ever arrives; once 2s elapses, timeout fires
+        let timeouts = exec.check_action_timeouts_at(Instant::now() + Duration::from_secs(3));
+        assert_eq!(timeouts.len(), 1);
+        let (rid, timeout_out) = &timeouts[0];
+        assert_eq!(rid, "r1");
+        assert_eq!(
+            timeout_out
+                .action_error
+                .as_ref()
+                .expect("Expected ActionError on missing executor timeout")
+                .error
+                .code,
+            ActionError::CODE_PROGRESS_TIMEOUT
+        );
+        assert_eq!(
+            timeout_out
+                .plan_error
+                .as_ref()
+                .expect("Expected PlanError for ON_ERROR_CANCEL_TRAJECTORY")
+                .error
+                .code,
+            ActionError::CODE_PROGRESS_TIMEOUT
+        );
+
+        // No duplicate timeout, PlanRelease remains held at wp 1, and action is not re-dispatched
+        assert!(exec
+            .check_action_timeouts_at(Instant::now() + Duration::from_secs(6))
+            .is_empty());
+        let after = exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        assert_eq!(after.plan_release.unwrap().waypoint_id, 1);
+        assert!(after.action.is_none());
+
+        // 2. Missing/unmatched executor with ON_ERROR_CONTINUE emits ActionError, NO PlanError, and advances
+        let mut exec = PlanExecutor::new();
+        exec.handle_robot_added("r1", 0.5);
+        let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan.plan_id.destination_session.uuid = [42; 16];
+        plan.waypoints[1].arrival_action = Process {
+            executor_type: "bt_cpp".to_string(),
+            body: "optional_missing_action".to_string(),
+            on_error: Process::ON_ERROR_CONTINUE,
+            progress_timeout: RosDuration { sec: 2, nanosec: 0 },
+            ..Default::default()
+        };
+        let pid = plan.plan_id.clone();
+        exec.handle_plan("r1", plan);
+
+        let out = exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        assert!(out.action.is_some());
+
+        let timeouts = exec.check_action_timeouts_at(Instant::now() + Duration::from_secs(3));
+        assert_eq!(timeouts.len(), 1);
+        let (_, timeout_out) = &timeouts[0];
+        assert_eq!(
+            timeout_out
+                .action_error
+                .as_ref()
+                .expect("Expected ActionError on missing executor timeout")
+                .error
+                .code,
+            ActionError::CODE_PROGRESS_TIMEOUT
+        );
+        assert!(
+            timeout_out.plan_error.is_none(),
+            "ON_ERROR_CONTINUE must not publish PlanError on timeout"
+        );
+        assert_eq!(
+            timeout_out
+                .plan_release
+                .as_ref()
+                .expect("Expected PlanRelease to advance on ON_ERROR_CONTINUE")
+                .waypoint_id,
+            2
+        );
     }
 }

@@ -132,7 +132,11 @@ impl DockRegistry {
         let extract_process = |val: &serde_json::Value| -> Process {
             if let Some(s) = val.as_str() {
                 Process {
-                    executor_type: String::new(),
+                    executor_type: if s.trim().is_empty() {
+                        String::new()
+                    } else {
+                        "crossflow".to_string()
+                    },
                     body: s.to_string(),
                     interruptible: false,
                     ..Default::default()
@@ -142,7 +146,7 @@ impl DockRegistry {
                     let executor_type = obj
                         .get("executor_type")
                         .and_then(|v| v.as_str())
-                        .unwrap_or_default()
+                        .unwrap_or("crossflow")
                         .to_string();
                     let body = match obj.get("body") {
                         Some(serde_json::Value::String(s)) => s.clone(),
@@ -182,7 +186,7 @@ impl DockRegistry {
                     }
                 } else {
                     Process {
-                        executor_type: String::new(),
+                        executor_type: "crossflow".to_string(),
                         body: serde_json::to_string(val).unwrap_or_default(),
                         interruptible: false,
                         ..Default::default()

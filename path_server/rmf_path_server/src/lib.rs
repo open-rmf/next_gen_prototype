@@ -18,7 +18,8 @@ use ros_env::{
     rmf_prototype_msgs::{
         self,
         msg::{
-            ActionError, ActionId, ActionProgress, Destination, Plan, PlanError, PlanId, Progress,
+            ActionError, ActionId, ActionProgress, Destination, Plan, PlanError, PlanId, Process,
+            Progress,
         },
     },
 };
@@ -207,14 +208,33 @@ impl<P: MapfPlanner> PlanServer<P> {
         }
     }
 
+    fn action_on_error_policy(&self, robot_id: &str, action_id: &ActionId) -> u8 {
+        self.plan_registry
+            .get_plan(robot_id)
+            .filter(|p| p.plan_id == action_id.plan_id)
+            .and_then(|p| p.waypoints.get(action_id.waypoint_id as usize))
+            .map(|wp| {
+                if action_id.phase == ActionId::PHASE_ARRIVAL {
+                    wp.arrival_action.on_error
+                } else {
+                    wp.departure_action.on_error
+                }
+            })
+            .unwrap_or(Process::ON_ERROR_CANCEL_TRAJECTORY)
+    }
+
     pub fn is_executing_action(&self, robot_id: &str) -> bool {
         if let Some(ap) = self.latest_action_progress.get(robot_id) {
             if ap.status == ActionProgress::STATUS_RUNNING {
                 return true;
             }
+            let arrival_bypassed = ap.status == ActionProgress::STATUS_FAILED
+                && self.action_on_error_policy(robot_id, &ap.action_id)
+                    == Process::ON_ERROR_CONTINUE;
             // Also keep replans blocked in the brief handoff between PHASE_ARRIVAL
-            // succeeding and PHASE_DEPARTURE starting on the same waypoint.
-            if ap.status == ActionProgress::STATUS_SUCCEEDED
+            // completing (or being bypassed via ON_ERROR_CONTINUE) and PHASE_DEPARTURE
+            // starting on the same waypoint.
+            if (ap.status == ActionProgress::STATUS_SUCCEEDED || arrival_bypassed)
                 && ap.action_id.phase == ActionId::PHASE_ARRIVAL
                 && self
                     .plan_registry
@@ -234,10 +254,11 @@ impl<P: MapfPlanner> PlanServer<P> {
 
     pub fn has_failed_action(&self, robot_id: &str) -> bool {
         self.halted_robots.contains(robot_id)
-            || self
-                .latest_action_progress
-                .get(robot_id)
-                .is_some_and(|ap| ap.status == ActionProgress::STATUS_FAILED)
+            || self.latest_action_progress.get(robot_id).is_some_and(|ap| {
+                ap.status == ActionProgress::STATUS_FAILED
+                    && self.action_on_error_policy(robot_id, &ap.action_id)
+                        != Process::ON_ERROR_CONTINUE
+            })
     }
 
     pub fn occupied_path_of(&self, robot_id: &str) -> Vec<[f32; 2]> {
@@ -317,7 +338,9 @@ impl<P: MapfPlanner> PlanServer<P> {
     }
 
     pub fn handle_action_progress(&mut self, robot_id: &str, msg: ActionProgress) {
-        if msg.status == ActionProgress::STATUS_FAILED {
+        if msg.status == ActionProgress::STATUS_FAILED
+            && self.action_on_error_policy(robot_id, &msg.action_id) != Process::ON_ERROR_CONTINUE
+        {
             self.pending_replans.remove(robot_id);
         }
         self.latest_action_progress
