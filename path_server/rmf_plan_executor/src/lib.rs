@@ -34,14 +34,15 @@ use ros_env::nav2_msgs::msg::Costmap;
 use ros_env::nav_msgs::msg::OccupancyGrid;
 use ros_env::rmf_prototype_msgs;
 use ros_env::rmf_prototype_msgs::msg::{
-    Action, ActionProgress, DestinationConstraints, Plan, PlanError, PlanId, PlanRelease, Progress,
-    SafeZone, SafeZoneId, TargetOrientation, TrafficDependency,
+    Action, ActionError, ActionId, ActionProgress, DestinationConstraints, Error as RmfError, Plan,
+    PlanError, PlanId, PlanRelease, Process, Progress, SafeZone, SafeZoneId, TargetOrientation,
+    TrafficDependency,
 };
 use ros_env::std_msgs;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub struct RobotState {
@@ -49,6 +50,9 @@ pub struct RobotState {
     pub latest_progress: Option<Progress>,
     pub completed_actions: HashSet<(u64, u8)>,
     pub active_action: Option<(u64, u8)>,
+    pub active_action_id: Option<ActionId>,
+    pub active_action_last_feedback: Option<Instant>,
+    pub active_action_timeout: Option<Duration>,
     pub failed_action: Option<(u64, u8)>,
     pub plan: Option<Plan>,
     pub reached_waypoint: usize,
@@ -63,6 +67,7 @@ pub struct ExecutionStepOutput {
     pub safe_zone: Option<SafeZone>,
     pub plan_error: Option<PlanError>,
     pub action: Option<Action>,
+    pub action_error: Option<ActionError>,
 }
 
 const MAX_GRID_CELLS: usize = 4_000_000;
@@ -309,6 +314,9 @@ impl PlanExecutor {
                     latest_progress: None,
                     completed_actions: HashSet::new(),
                     active_action: None,
+                    active_action_id: None,
+                    active_action_last_feedback: None,
+                    active_action_timeout: None,
                     failed_action: None,
                     plan: None,
                     reached_waypoint: 0,
@@ -363,7 +371,7 @@ impl PlanExecutor {
                 {
                     let old_last = (prev_plan.waypoints.len() - 1) as u64;
                     let new_last = (msg.waypoints.len() - 1) as u64;
-                    for phase in [Action::PHASE_ARRIVAL, Action::PHASE_DEPARTURE] {
+                    for phase in [ActionId::PHASE_ARRIVAL, ActionId::PHASE_DEPARTURE] {
                         if state.completed_actions.contains(&(old_last, phase)) {
                             preserved_completed.insert((new_last, phase));
                         }
@@ -375,6 +383,9 @@ impl PlanExecutor {
             }
             state.completed_actions = preserved_completed;
             state.active_action = None;
+            state.active_action_id = None;
+            state.active_action_last_feedback = None;
+            state.active_action_timeout = None;
             state.failed_action = preserved_failed;
         }
         state.plan = Some(msg);
@@ -531,6 +542,51 @@ impl PlanExecutor {
         }
     }
 
+    pub fn check_action_timeouts(&mut self) -> Vec<(String, ExecutionStepOutput)> {
+        self.check_action_timeouts_at(Instant::now())
+    }
+
+    pub fn check_action_timeouts_at(&mut self, now: Instant) -> Vec<(String, ExecutionStepOutput)> {
+        let mut timed_out: Vec<(String, ActionId, Duration)> = Vec::new();
+        for (robot_id, state) in &self.active_robots {
+            if let (Some(action_id), Some(last_feedback), Some(timeout)) = (
+                &state.active_action_id,
+                state.active_action_last_feedback,
+                state.active_action_timeout,
+            ) {
+                if now.duration_since(last_feedback) >= timeout {
+                    timed_out.push((robot_id.clone(), action_id.clone(), timeout));
+                }
+            }
+        }
+
+        let mut results = Vec::new();
+        for (robot_id, action_id, timeout) in timed_out {
+            let error = RmfError {
+                code: ActionError::CODE_PROGRESS_TIMEOUT,
+                message: format!(
+                    "No ActionProgress feedback received within {:.2}s for waypoint {} (phase {})",
+                    timeout.as_secs_f64(),
+                    action_id.waypoint_id,
+                    action_id.phase
+                ),
+                parameters: String::new(),
+            };
+            let action_error = ActionError {
+                error: error.clone(),
+                action_id: action_id.clone(),
+            };
+            let mut output = self.apply_action_failure(&robot_id, action_id, error);
+            output.action_error = Some(action_error);
+            results.push((robot_id, output));
+        }
+        results
+    }
+
+    pub fn handle_action_error(&mut self, robot_id: &str, msg: ActionError) -> ExecutionStepOutput {
+        self.apply_action_failure(robot_id, msg.action_id, msg.error)
+    }
+
     pub fn handle_action_progress(
         &mut self,
         robot_id: &str,
@@ -543,34 +599,40 @@ impl PlanExecutor {
             let Some(plan) = &state.plan else {
                 return ExecutionStepOutput::default();
             };
-            if plan.plan_id != msg.plan_id {
+            if plan.plan_id != msg.action_id.plan_id {
                 return ExecutionStepOutput::default();
             }
-            let key = (msg.waypoint_id, msg.phase);
+            let key = (msg.action_id.waypoint_id, msg.action_id.phase);
             match msg.status {
                 ActionProgress::STATUS_RUNNING => {
                     state.active_action = Some(key);
+                    state.active_action_id = Some(msg.action_id);
+                    state.active_action_last_feedback = Some(Instant::now());
                     return ExecutionStepOutput::default();
                 }
                 ActionProgress::STATUS_SUCCEEDED => {
                     state.completed_actions.insert(key);
                     if state.active_action == Some(key) {
                         state.active_action = None;
+                        state.active_action_id = None;
+                        state.active_action_last_feedback = None;
+                        state.active_action_timeout = None;
                     }
                     state.latest_progress.clone()
                 }
                 ActionProgress::STATUS_FAILED => {
-                    state.failed_action = Some(key);
-                    if state.active_action == Some(key) {
-                        state.active_action = None;
+                    if state.failed_action == Some(key) || state.completed_actions.contains(&key) {
+                        return ExecutionStepOutput::default();
                     }
-                    return ExecutionStepOutput {
-                        plan_error: Some(PlanError {
-                            error: msg.error,
-                            plan_id: msg.plan_id,
-                        }),
-                        ..Default::default()
-                    };
+                    return self.apply_action_failure(
+                        robot_id,
+                        msg.action_id,
+                        RmfError {
+                            code: ActionError::CODE_EXECUTION_FAILED,
+                            message: "Process action failed".to_string(),
+                            parameters: String::new(),
+                        },
+                    );
                 }
                 _ => return ExecutionStepOutput::default(),
             }
@@ -579,6 +641,72 @@ impl PlanExecutor {
             self.handle_progress(robot_id, progress)
         } else {
             ExecutionStepOutput::default()
+        }
+    }
+
+    fn apply_action_failure(
+        &mut self,
+        robot_id: &str,
+        action_id: ActionId,
+        error: RmfError,
+    ) -> ExecutionStepOutput {
+        let key = (action_id.waypoint_id, action_id.phase);
+        let (policy, nav_progress) = {
+            let Some(state) = self.active_robots.get_mut(robot_id) else {
+                return ExecutionStepOutput::default();
+            };
+            let Some(plan) = &state.plan else {
+                return ExecutionStepOutput::default();
+            };
+            if plan.plan_id != action_id.plan_id {
+                return ExecutionStepOutput::default();
+            }
+            if state.failed_action == Some(key) || state.completed_actions.contains(&key) {
+                return ExecutionStepOutput::default();
+            }
+            let policy = plan
+                .waypoints
+                .get(action_id.waypoint_id as usize)
+                .map(|wp| {
+                    if action_id.phase == ActionId::PHASE_ARRIVAL {
+                        wp.arrival_action.on_error
+                    } else {
+                        wp.departure_action.on_error
+                    }
+                })
+                .unwrap_or(Process::ON_ERROR_CANCEL_TRAJECTORY);
+
+            if state.active_action == Some(key) {
+                state.active_action = None;
+                state.active_action_id = None;
+                state.active_action_last_feedback = None;
+                state.active_action_timeout = None;
+            }
+
+            if policy == Process::ON_ERROR_CONTINUE {
+                state.completed_actions.insert(key);
+                (policy, state.latest_progress.clone())
+            } else {
+                state.failed_action = Some(key);
+                (policy, None)
+            }
+        };
+
+        if policy == Process::ON_ERROR_CONTINUE {
+            if let Some(progress) = nav_progress {
+                self.handle_progress(robot_id, progress)
+            } else {
+                ExecutionStepOutput::default()
+            }
+        } else {
+            // ON_ERROR_CANCEL_TRAJECTORY (default)
+            ExecutionStepOutput {
+                plan_error: Some(PlanError {
+                    error,
+                    plan_id: action_id.plan_id,
+                }),
+                ..Default::default()
+            }
         }
     }
 
@@ -610,14 +738,14 @@ impl PlanExecutor {
                         && state.reached_waypoint == last_idx
                         && (msg.reached_waypoint as usize) >= last_idx
                         && plan.waypoints.get(last_idx).is_some_and(|wp| {
-                            let arrival_done = wp.arrival_action.is_empty()
+                            let arrival_done = wp.arrival_action.body.is_empty()
                                 || state
                                     .completed_actions
-                                    .contains(&(last_idx as u64, Action::PHASE_ARRIVAL));
-                            let departure_done = wp.departure_action.is_empty()
+                                    .contains(&(last_idx as u64, ActionId::PHASE_ARRIVAL));
+                            let departure_done = wp.departure_action.body.is_empty()
                                 || state
                                     .completed_actions
-                                    .contains(&(last_idx as u64, Action::PHASE_DEPARTURE));
+                                    .contains(&(last_idx as u64, ActionId::PHASE_DEPARTURE));
                             arrival_done
                                 && departure_done
                                 && (last_idx > 0
@@ -645,6 +773,7 @@ impl PlanExecutor {
                 safe_zone: None,
                 plan_error,
                 action: None,
+                action_error: None,
             };
         }
 
@@ -680,26 +809,29 @@ impl PlanExecutor {
                         .regions
                         .iter()
                         .any(|r| r.orientations.iter().any(is_constrained_orientation))
-                    || !wp.arrival_action.is_empty()
-                    || !wp.departure_action.is_empty())
+                    || !wp.arrival_action.body.is_empty()
+                    || !wp.departure_action.body.is_empty())
             {
                 break;
             }
 
-            if !wp.arrival_action.is_empty()
+            if !wp.arrival_action.body.is_empty()
                 && !robot_state
                     .completed_actions
-                    .contains(&(released_wp_idx as u64, Action::PHASE_ARRIVAL))
+                    .contains(&(released_wp_idx as u64, ActionId::PHASE_ARRIVAL))
             {
                 if released_wp_idx == curr_wp_idx
                     && robot_state.failed_action
-                        != Some((released_wp_idx as u64, Action::PHASE_ARRIVAL))
+                        != Some((released_wp_idx as u64, ActionId::PHASE_ARRIVAL))
                 {
                     pending_action = Some(Action {
-                        plan_id: plan.plan_id.clone(),
-                        waypoint_id: released_wp_idx as u64,
-                        phase: Action::PHASE_ARRIVAL,
-                        action: wp.arrival_action.clone(),
+                        action_id: ActionId {
+                            plan_id: plan.plan_id.clone(),
+                            waypoint_id: released_wp_idx as u64,
+                            phase: ActionId::PHASE_ARRIVAL,
+                            action_version: 0,
+                        },
+                        process: wp.arrival_action.clone(),
                     });
                 }
                 break;
@@ -716,20 +848,23 @@ impl PlanExecutor {
                 break;
             }
 
-            if !wp.departure_action.is_empty()
+            if !wp.departure_action.body.is_empty()
                 && !robot_state
                     .completed_actions
-                    .contains(&(released_wp_idx as u64, Action::PHASE_DEPARTURE))
+                    .contains(&(released_wp_idx as u64, ActionId::PHASE_DEPARTURE))
             {
                 if released_wp_idx == curr_wp_idx
                     && robot_state.failed_action
-                        != Some((released_wp_idx as u64, Action::PHASE_DEPARTURE))
+                        != Some((released_wp_idx as u64, ActionId::PHASE_DEPARTURE))
                 {
                     pending_action = Some(Action {
-                        plan_id: plan.plan_id.clone(),
-                        waypoint_id: released_wp_idx as u64,
-                        phase: Action::PHASE_DEPARTURE,
-                        action: wp.departure_action.clone(),
+                        action_id: ActionId {
+                            plan_id: plan.plan_id.clone(),
+                            waypoint_id: released_wp_idx as u64,
+                            phase: ActionId::PHASE_DEPARTURE,
+                            action_version: 0,
+                        },
+                        process: wp.departure_action.clone(),
                     });
                 }
                 break;
@@ -748,10 +883,23 @@ impl PlanExecutor {
         };
 
         let emitted_action = if let Some(act) = pending_action {
-            let key = (act.waypoint_id, act.phase);
+            let key = (act.action_id.waypoint_id, act.action_id.phase);
             let state = self.active_robots.get_mut(robot_id).unwrap();
             if state.active_action != Some(key) {
                 state.active_action = Some(key);
+                state.active_action_id = Some(act.action_id.clone());
+                state.active_action_last_feedback = Some(Instant::now());
+                state.active_action_timeout = if act.process.progress_timeout.sec > 0
+                    || (act.process.progress_timeout.sec == 0
+                        && act.process.progress_timeout.nanosec > 0)
+                {
+                    Some(Duration::new(
+                        act.process.progress_timeout.sec as u64,
+                        act.process.progress_timeout.nanosec,
+                    ))
+                } else {
+                    None
+                };
                 Some(act)
             } else {
                 None
@@ -893,6 +1041,7 @@ impl PlanExecutor {
                 safe_zone: None,
                 plan_error,
                 action: emitted_action,
+                action_error: None,
             };
         };
         let mut positions = allocation_field
@@ -978,6 +1127,7 @@ impl PlanExecutor {
             safe_zone: Some(safe_zone),
             plan_error,
             action: emitted_action,
+            action_error: None,
         }
     }
 
@@ -1944,7 +2094,7 @@ mod tests {
 
     #[test]
     fn test_arrival_and_departure_actions_gated_with_blockers_and_action_progress() {
-        use ros_env::rmf_prototype_msgs::msg::{Action, ActionProgress};
+        use ros_env::rmf_prototype_msgs::msg::{ActionId, ActionProgress, Process};
 
         let mut plan_executor = PlanExecutor::new();
         plan_executor.handle_robot_added("robot_1", 0.5);
@@ -1959,15 +2109,30 @@ mod tests {
         let plan_r1_id = plan_r1.plan_id.clone();
 
         // wp 1 has arrival_action, a departure_blocker on robot_2, and departure_action
-        plan_r1.waypoints[1].arrival_action = "wait:1.0".to_string();
+        plan_r1.waypoints[1].arrival_action = Process {
+            executor_type: "crossflow".to_string(),
+            body: "wait:1.0".to_string(),
+            interruptible: false,
+            ..Default::default()
+        };
         plan_r1.waypoints[1].departure_blockers = vec![TrafficDependency {
             name: "robot_2".to_string(),
             plan_id: plan_r2_id.clone(),
             required_progress: 1.0,
         }];
-        plan_r1.waypoints[1].departure_action = "open_door".to_string();
+        plan_r1.waypoints[1].departure_action = Process {
+            executor_type: "crossflow".to_string(),
+            body: "open_door".to_string(),
+            interruptible: false,
+            ..Default::default()
+        };
         // Final wp 2 also has a departure_action (cleanup)
-        plan_r1.waypoints[2].departure_action = "close_door".to_string();
+        plan_r1.waypoints[2].departure_action = Process {
+            executor_type: "crossflow".to_string(),
+            body: "close_door".to_string(),
+            interruptible: false,
+            ..Default::default()
+        };
 
         plan_executor.handle_plan("robot_1", plan_r1);
         plan_executor.handle_plan("robot_2", plan_r2);
@@ -1994,9 +2159,9 @@ mod tests {
         let arr_action = out_arr
             .action
             .expect("Expected PHASE_ARRIVAL action at wp 1");
-        assert_eq!(arr_action.waypoint_id, 1);
-        assert_eq!(arr_action.phase, Action::PHASE_ARRIVAL);
-        assert_eq!(arr_action.action, "wait:1.0");
+        assert_eq!(arr_action.action_id.waypoint_id, 1);
+        assert_eq!(arr_action.action_id.phase, ActionId::PHASE_ARRIVAL);
+        assert_eq!(arr_action.process.body, "wait:1.0");
 
         // Duplicate progress ticks while PHASE_ARRIVAL is running do not re-emit the Action
         let out_dup = plan_executor.handle_progress(
@@ -2010,11 +2175,13 @@ mod tests {
         let out_arr_done = plan_executor.handle_action_progress(
             "robot_1",
             ActionProgress {
-                plan_id: plan_r1_id.clone(),
-                waypoint_id: 1,
-                phase: Action::PHASE_ARRIVAL,
+                action_id: ActionId {
+                    plan_id: plan_r1_id.clone(),
+                    waypoint_id: 1,
+                    phase: ActionId::PHASE_ARRIVAL,
+                    action_version: 0,
+                },
                 status: ActionProgress::STATUS_SUCCEEDED,
-                ..Default::default()
             },
         );
         assert_eq!(out_arr_done.plan_release.unwrap().waypoint_id, 1);
@@ -2034,19 +2201,21 @@ mod tests {
         let dep_action = out_dep
             .action
             .expect("Expected PHASE_DEPARTURE action at wp 1");
-        assert_eq!(dep_action.waypoint_id, 1);
-        assert_eq!(dep_action.phase, Action::PHASE_DEPARTURE);
-        assert_eq!(dep_action.action, "open_door");
+        assert_eq!(dep_action.action_id.waypoint_id, 1);
+        assert_eq!(dep_action.action_id.phase, ActionId::PHASE_DEPARTURE);
+        assert_eq!(dep_action.process.body, "open_door");
 
         // 5. Process executor finishes PHASE_DEPARTURE at wp 1 -> PlanRelease immediately advances to wp 2!
         let out_dep_done = plan_executor.handle_action_progress(
             "robot_1",
             ActionProgress {
-                plan_id: plan_r1_id.clone(),
-                waypoint_id: 1,
-                phase: Action::PHASE_DEPARTURE,
+                action_id: ActionId {
+                    plan_id: plan_r1_id.clone(),
+                    waypoint_id: 1,
+                    phase: ActionId::PHASE_DEPARTURE,
+                    action_version: 0,
+                },
                 status: ActionProgress::STATUS_SUCCEEDED,
-                ..Default::default()
             },
         );
         assert_eq!(out_dep_done.plan_release.unwrap().waypoint_id, 2);
@@ -2059,8 +2228,127 @@ mod tests {
         let final_action = out_final
             .action
             .expect("Expected PHASE_DEPARTURE action on final wp 2");
-        assert_eq!(final_action.waypoint_id, 2);
-        assert_eq!(final_action.phase, Action::PHASE_DEPARTURE);
-        assert_eq!(final_action.action, "close_door");
+        assert_eq!(final_action.action_id.waypoint_id, 2);
+        assert_eq!(final_action.action_id.phase, ActionId::PHASE_DEPARTURE);
+        assert_eq!(final_action.process.body, "close_door");
+    }
+
+    #[test]
+    fn test_process_on_error_recovery_policies() {
+        use ros_env::rmf_prototype_msgs::msg::{
+            ActionError, ActionId, Error as RmfError, PlanError, Process,
+        };
+        let make_err = |plan_id: &PlanId, wp: u64, phase: u8| ActionError {
+            error: RmfError {
+                code: ActionError::CODE_EXECUTION_FAILED,
+                message: "boom".to_string(),
+                parameters: String::new(),
+            },
+            action_id: ActionId {
+                plan_id: plan_id.clone(),
+                waypoint_id: wp,
+                phase,
+                action_version: 0,
+            },
+        };
+
+        // 1. ON_ERROR_CONTINUE bypasses the failed action and advances PlanRelease without PlanError
+        let mut exec = PlanExecutor::new();
+        exec.handle_robot_added("r1", 0.5);
+        let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan.plan_id.destination_session.uuid = [10; 16];
+        plan.waypoints[1].arrival_action = Process {
+            body: "optional_chime".to_string(),
+            on_error: Process::ON_ERROR_CONTINUE,
+            ..Default::default()
+        };
+        let pid = plan.plan_id.clone();
+        exec.handle_plan("r1", plan);
+        exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        let out = exec.handle_action_error("r1", make_err(&pid, 1, ActionId::PHASE_ARRIVAL));
+        assert!(out.plan_error.is_none());
+        assert_eq!(out.plan_release.unwrap().waypoint_id, 2);
+
+        // 2. ON_ERROR_CANCEL_TRAJECTORY (default) holds PlanRelease at wp 1 and emits PlanError
+        let mut exec = PlanExecutor::new();
+        exec.handle_robot_added("r1", 0.5);
+        let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan.plan_id.destination_session.uuid = [11; 16];
+        plan.waypoints[1].arrival_action = Process {
+            body: "workcell".to_string(),
+            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+            ..Default::default()
+        };
+        let pid = plan.plan_id.clone();
+        exec.handle_plan("r1", plan);
+        exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        let out = exec.handle_action_error("r1", make_err(&pid, 1, ActionId::PHASE_ARRIVAL));
+        assert_eq!(
+            out.plan_error.unwrap().error.code,
+            ActionError::CODE_EXECUTION_FAILED
+        );
+        let out_after = exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        assert_eq!(out_after.plan_release.unwrap().waypoint_id, 1);
+        assert!(out_after.action.is_none());
+    }
+
+    #[test]
+    fn test_action_progress_timeout_triggers_error_and_recovery_policy() {
+        use ros_env::builtin_interfaces::msg::Duration as RosDuration;
+        use ros_env::rmf_prototype_msgs::msg::{ActionError, ActionId, ActionProgress, Process};
+        use std::time::{Duration, Instant};
+
+        let mut exec = PlanExecutor::new();
+        exec.handle_robot_added("r1", 0.5);
+        let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan.plan_id.destination_session.uuid = [21; 16];
+        plan.waypoints[1].arrival_action = Process {
+            body: "conveyor".to_string(),
+            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+            progress_timeout: RosDuration { sec: 2, nanosec: 0 },
+            ..Default::default()
+        };
+        let pid = plan.plan_id.clone();
+        exec.handle_plan("r1", plan);
+
+        // Emit action at wp 1
+        let out = exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        let act = out.action.expect("Expected arrival action");
+        let start = Instant::now();
+
+        // Before 2s: no timeout
+        assert!(exec
+            .check_action_timeouts_at(start + Duration::from_secs(1))
+            .is_empty());
+
+        // STATUS_RUNNING heartbeat refreshes deadline
+        exec.handle_action_progress(
+            "r1",
+            ActionProgress {
+                action_id: act.action_id.clone(),
+                status: ActionProgress::STATUS_RUNNING,
+            },
+        );
+        assert!(exec
+            .check_action_timeouts_at(Instant::now() + Duration::from_secs(1))
+            .is_empty());
+
+        // After 2s with no feedback: triggers CODE_PROGRESS_TIMEOUT on ActionError + PlanError
+        let timeouts = exec.check_action_timeouts_at(Instant::now() + Duration::from_secs(3));
+        assert_eq!(timeouts.len(), 1);
+        let (rid, timeout_out) = &timeouts[0];
+        assert_eq!(rid, "r1");
+        let act_err = timeout_out
+            .action_error
+            .as_ref()
+            .expect("Expected ActionError on timeout");
+        assert_eq!(act_err.error.code, ActionError::CODE_PROGRESS_TIMEOUT);
+        assert_eq!(act_err.action_id, act.action_id);
+        let plan_err = timeout_out
+            .plan_error
+            .as_ref()
+            .expect("Expected PlanError per ON_ERROR_CANCEL_TRAJECTORY");
+        assert_eq!(plan_err.error.code, ActionError::CODE_PROGRESS_TIMEOUT);
+        assert_eq!(act.action_id.phase, ActionId::PHASE_ARRIVAL);
     }
 }

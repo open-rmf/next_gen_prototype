@@ -16,7 +16,7 @@ use crate::{ExecutionStepOutput, PlanExecutor, PlanExecutorConfig};
 use rclrs::{IntoPrimitiveOptions, Node, ToLogParams};
 use ros_env::nav_msgs::msg::OccupancyGrid;
 use ros_env::rmf_prototype_msgs::msg::{
-    Action, ActionProgress, Plan, PlanError, PlanRelease, Progress, SafeZone,
+    Action, ActionError, ActionProgress, Plan, PlanError, PlanRelease, Progress, SafeZone,
 };
 use std::collections::HashMap;
 
@@ -27,6 +27,7 @@ pub struct PlanExecutorRosNode {
     pub safezone_publishers: HashMap<String, rclrs::Publisher<SafeZone>>,
     pub plan_error_publishers: HashMap<String, rclrs::Publisher<PlanError>>,
     pub action_publishers: HashMap<String, rclrs::Publisher<Action>>,
+    pub action_error_publishers: HashMap<String, rclrs::Publisher<ActionError>>,
 }
 
 impl PlanExecutorRosNode {
@@ -46,6 +47,7 @@ impl PlanExecutorRosNode {
             safezone_publishers: HashMap::new(),
             plan_error_publishers: HashMap::new(),
             action_publishers: HashMap::new(),
+            action_error_publishers: HashMap::new(),
         }
     }
 
@@ -71,6 +73,7 @@ impl PlanExecutorRosNode {
             self.safezone_publishers.remove(robot_id);
             self.plan_error_publishers.remove(robot_id);
             self.action_publishers.remove(robot_id);
+            self.action_error_publishers.remove(robot_id);
         }
     }
 
@@ -134,7 +137,23 @@ impl PlanExecutorRosNode {
         self.publish_step_output(robot_id, output);
     }
 
+    pub fn handle_action_error(&mut self, robot_id: &str, msg: ActionError) {
+        let output = self.executor.handle_action_error(robot_id, msg);
+        self.publish_step_output(robot_id, output);
+    }
+
+    pub fn check_action_timeouts(&mut self) {
+        let timed_out = self.executor.check_action_timeouts();
+        for (robot_id, output) in timed_out {
+            self.publish_step_output(&robot_id, output);
+        }
+    }
+
     fn publish_step_output(&mut self, robot_id: &str, output: ExecutionStepOutput) {
+        if let Some(error) = output.action_error {
+            self.publish_action_error(robot_id, error);
+        }
+
         if let Some(error) = output.plan_error {
             self.publish_plan_error(robot_id, error);
         }
@@ -177,6 +196,35 @@ impl PlanExecutorRosNode {
             rclrs::log_warn!(
                 self.node.logger(),
                 "Failed to publish plan action for {robot_id}: {err:?}"
+            );
+        }
+    }
+
+    fn publish_action_error(&mut self, robot_id: &str, error: ActionError) {
+        let publisher = match self.action_error_publishers.entry(robot_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let topic = format!("{robot_id}/plan/action/error");
+                match self
+                    .node
+                    .create_publisher(topic.as_str().transient_local().reliable())
+                {
+                    Ok(publisher) => entry.insert(publisher),
+                    Err(err) => {
+                        rclrs::log_error!(
+                            self.node.logger(),
+                            "Failed to create plan action error publisher for {robot_id}: {err:?}"
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+
+        if let Err(err) = publisher.publish(error) {
+            rclrs::log_warn!(
+                self.node.logger(),
+                "Failed to publish plan action error for {robot_id}: {err:?}"
             );
         }
     }

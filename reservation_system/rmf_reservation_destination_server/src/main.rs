@@ -22,7 +22,7 @@ use ros_env::rmf_next_gen_reservation_msgs::msg::{
     NamedRegion, ReservationConfig as ReservationConfigMsg,
 };
 use ros_env::rmf_prototype_msgs::msg::{
-    Destination, DestinationConstraints, DestinationError, DestinationGoal, Error, Region,
+    Destination, DestinationConstraints, DestinationError, DestinationGoal, Error, Process, Region,
     TargetNode, TargetOrientation, TargetRegion,
 };
 use ros_env::unique_identifier_msgs::msg::UUID;
@@ -114,8 +114,8 @@ impl DomainTargetRegion {
 struct DomainDestinationConstraints {
     pub regions: Vec<DomainTargetRegion>,
     pub nodes: Vec<TargetNode>,
-    pub arrival_action: String,
-    pub departure_action: String,
+    pub arrival_action: Process,
+    pub departure_action: Process,
 }
 
 impl DomainDestinationConstraints {
@@ -852,8 +852,18 @@ mod tests {
                     tolerance_radians: 0.1,
                 }],
             }],
-            arrival_action: "wait:1000".into(),
-            departure_action: "noop".into(),
+            arrival_action: Process {
+                executor_type: "crossflow".into(),
+                body: "wait:1000".into(),
+                interruptible: false,
+                ..Default::default()
+            },
+            departure_action: Process {
+                executor_type: String::new(),
+                body: "noop".into(),
+                interruptible: false,
+                ..Default::default()
+            },
         };
 
         let domain = DomainDestinationConstraints::from_ros(&ros_constraints);

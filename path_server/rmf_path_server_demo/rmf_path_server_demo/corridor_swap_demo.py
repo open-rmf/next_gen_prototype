@@ -25,10 +25,12 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rmf_prototype_msgs.msg import (
     Action,
+    ActionId,
     ActionProgress,
     DestinationConstraints,
     DestinationGoal,
     GraphElementKey,
+    Process,
     Progress,
     Region,
     SafeZone,
@@ -64,8 +66,8 @@ def make_destination_goal(
         target_node.key = GraphElementKey(name=[str(node_name)])
         target_node.orientations = [orientation]
         constraints.nodes = [target_node]
-    constraints.arrival_action = str(arrival_action or '')
-    constraints.departure_action = str(departure_action or '')
+    constraints.arrival_action = Process(body=str(arrival_action or ''))
+    constraints.departure_action = Process(body=str(departure_action or ''))
     goal.one_of = [constraints]
     uuid_bytes = [0] * 16
     uuid_bytes[0] = seed & 0xFF
@@ -185,21 +187,22 @@ class CorridorSwapDemo(Node):
     def _on_action(self, robot_name: str, msg: Action):
         phase_str = (
             'ARRIVAL'
-            if msg.phase == Action.PHASE_ARRIVAL
+            if msg.action_id.phase == ActionId.PHASE_ARRIVAL
             else 'DEPARTURE'
         )
         self.get_logger().info(
-            f'[ACTION] {robot_name} wp={msg.waypoint_id} '
-            f'phase={phase_str} action="{msg.action}"'
+            f'[ACTION] {robot_name} wp={msg.action_id.waypoint_id} '
+            f'phase={phase_str} executor="{msg.process.executor_type}" '
+            f'body="{msg.process.body}"'
         )
 
     def _on_action_progress(self, robot_name: str, msg: ActionProgress):
         self.action_progress[robot_name] = msg
         if msg.status == ActionProgress.STATUS_SUCCEEDED:
-            self.completed_round_actions.add((robot_name, msg.phase))
+            self.completed_round_actions.add((robot_name, msg.action_id.phase))
         phase_str = (
             'ARRIVAL'
-            if msg.phase == Action.PHASE_ARRIVAL
+            if msg.action_id.phase == ActionId.PHASE_ARRIVAL
             else 'DEPARTURE'
         )
         status_map = {
@@ -209,8 +212,8 @@ class CorridorSwapDemo(Node):
         }
         status_str = status_map.get(msg.status, f'UNKNOWN({msg.status})')
         self.get_logger().info(
-            f'[ACTION_PROGRESS] {robot_name} wp={msg.waypoint_id} '
-            f'phase={phase_str} status={status_str} err="{msg.error}"'
+            f'[ACTION_PROGRESS] {robot_name} wp={msg.action_id.waypoint_id} '
+            f'phase={phase_str} status={status_str}'
         )
         if (
             self.scenario == 'action_pass'
@@ -555,11 +558,11 @@ class CorridorSwapDemo(Node):
             for r_name, target in self.active_targets.items():
                 arr_act = target[4] if len(target) >= 5 else ''
                 dep_act = target[5] if len(target) >= 6 else ''
-                if arr_act and (r_name, Action.PHASE_ARRIVAL) not in self.completed_round_actions:
+                if arr_act and (r_name, ActionId.PHASE_ARRIVAL) not in self.completed_round_actions:
                     all_expected_actions_done = False
                 if (
                     dep_act
-                    and (r_name, Action.PHASE_DEPARTURE) not in self.completed_round_actions
+                    and (r_name, ActionId.PHASE_DEPARTURE) not in self.completed_round_actions
                 ):
                     all_expected_actions_done = False
 

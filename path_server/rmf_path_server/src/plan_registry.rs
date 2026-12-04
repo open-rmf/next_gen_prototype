@@ -20,7 +20,7 @@ use mapf_post::{
 use ros_env::{
     builtin_interfaces,
     rmf_prototype_msgs::msg::{
-        Destination, DestinationConstraints, Plan, PlanId, Progress, Region, TargetNode,
+        Destination, DestinationConstraints, Plan, PlanId, Process, Progress, Region, TargetNode,
         TargetOrientation, TargetRegion, TrafficDependency, Waypoint,
     },
 };
@@ -49,8 +49,8 @@ pub struct KnownLocation {
     pub anchor_key: Option<i64>,
     pub x: f32,
     pub y: f32,
-    pub arrival_action: String,
-    pub departure_action: String,
+    pub arrival_action: Process,
+    pub departure_action: Process,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -129,13 +129,67 @@ impl DockRegistry {
         let mut docks: Vec<KnownDock> = Vec::new();
         let mut parsed_locations: Vec<KnownLocation> = Vec::new();
 
-        let extract_action_str = |val: &serde_json::Value| -> String {
+        let extract_process = |val: &serde_json::Value| -> Process {
             if let Some(s) = val.as_str() {
-                s.to_string()
-            } else if val.is_object() {
-                serde_json::to_string(val).unwrap_or_default()
+                Process {
+                    executor_type: String::new(),
+                    body: s.to_string(),
+                    interruptible: false,
+                    ..Default::default()
+                }
+            } else if let Some(obj) = val.as_object() {
+                if obj.contains_key("body") {
+                    let executor_type = obj
+                        .get("executor_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let body = match obj.get("body") {
+                        Some(serde_json::Value::String(s)) => s.clone(),
+                        Some(other) if !other.is_null() => {
+                            serde_json::to_string(other).unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    let interruptible = obj
+                        .get("interruptible")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let on_error = match obj.get("on_error") {
+                        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0) as u8,
+                        Some(serde_json::Value::String(s)) => match s.to_ascii_uppercase().as_str()
+                        {
+                            "CONTINUE" | "ON_ERROR_CONTINUE" => Process::ON_ERROR_CONTINUE,
+                            _ => Process::ON_ERROR_CANCEL_TRAJECTORY,
+                        },
+                        _ => Process::ON_ERROR_CANCEL_TRAJECTORY,
+                    };
+                    let progress_timeout = obj
+                        .get("progress_timeout_sec")
+                        .and_then(|v| v.as_f64())
+                        .filter(|&s| s.is_finite() && s > 0.0)
+                        .map(|s| builtin_interfaces::msg::Duration {
+                            sec: s.trunc() as i32,
+                            nanosec: (s.fract() * 1_000_000_000.0) as u32,
+                        })
+                        .unwrap_or_default();
+                    Process {
+                        executor_type,
+                        body,
+                        interruptible,
+                        on_error,
+                        progress_timeout,
+                    }
+                } else {
+                    Process {
+                        executor_type: String::new(),
+                        body: serde_json::to_string(val).unwrap_or_default(),
+                        interruptible: false,
+                        ..Default::default()
+                    }
+                }
             } else {
-                String::new()
+                Process::default()
             }
         };
 
@@ -193,11 +247,11 @@ impl DockRegistry {
 
                 let arrival_action = loc_data
                     .get("arrival_action")
-                    .map(&extract_action_str)
+                    .map(&extract_process)
                     .unwrap_or_default();
                 let departure_action = loc_data
                     .get("departure_action")
-                    .map(&extract_action_str)
+                    .map(&extract_process)
                     .unwrap_or_default();
 
                 parsed_locations.push(KnownLocation {
@@ -798,8 +852,8 @@ impl PlanRegistry {
                     maps: Vec::new(),
                     departure_blockers: Vec::new(),
                     departure_trajectory: Vec::new(),
-                    departure_action: String::new(),
-                    arrival_action: String::new(),
+                    departure_action: Process::default(),
+                    arrival_action: Process::default(),
                 });
             }
 
@@ -888,18 +942,18 @@ impl PlanRegistry {
                             )
                         });
 
-                    if !dest.constraints.arrival_action.is_empty() {
+                    if !dest.constraints.arrival_action.body.is_empty() {
                         last_wp.arrival_action = dest.constraints.arrival_action.clone();
                     } else if let Some(loc) = &matched_loc {
-                        if !loc.arrival_action.is_empty() {
+                        if !loc.arrival_action.body.is_empty() {
                             last_wp.arrival_action = loc.arrival_action.clone();
                         }
                     }
 
-                    if !dest.constraints.departure_action.is_empty() {
+                    if !dest.constraints.departure_action.body.is_empty() {
                         last_wp.departure_action = dest.constraints.departure_action.clone();
                     } else if let Some(loc) = &matched_loc {
-                        if !loc.departure_action.is_empty() {
+                        if !loc.departure_action.body.is_empty() {
                             last_wp.departure_action = loc.departure_action.clone();
                         }
                     }
@@ -1213,7 +1267,7 @@ mod tests {
             registry.build_session_plans(&basic_plan, &goals, &robot_ids, &footprints, 1.0);
         registry.record_session_plans(&plans);
         let generated_plan = registry.get_plan("robot_1").unwrap().clone();
-        assert!(generated_plan.waypoints[2].arrival_action.is_empty());
+        assert!(generated_plan.waypoints[2].arrival_action.body.is_empty());
         assert_eq!(
             generated_plan.waypoints[2].arrival_constraints.nodes.len(),
             1
@@ -1251,7 +1305,7 @@ mod tests {
         );
         registry.record_session_plans(&plans_undock);
         let undock_plan = registry.get_plan("robot_1").unwrap().clone();
-        assert!(undock_plan.waypoints[0].departure_action.is_empty());
+        assert!(undock_plan.waypoints[0].departure_action.body.is_empty());
 
         // Before robot_1 updates progress.plan_id, wp 0 -> wp 1 undock blocks replans
         assert!(registry.is_executing_action("robot_1", &progress));
@@ -1405,16 +1459,25 @@ mod tests {
         let (plans, _, _) =
             registry.build_session_plans(&basic_plan, &goals, &robot_ids, &footprints, 1.0);
         let plan = plans.get("robot_1").unwrap();
-        assert_eq!(plan.waypoints[2].arrival_action, "wait:2500");
-        assert_eq!(plan.waypoints[2].departure_action, "noop");
+        assert_eq!(plan.waypoints[2].arrival_action.body, "wait:2500");
+        assert_eq!(plan.waypoints[2].departure_action.body, "noop");
 
         // 2. DestinationConstraints overrides site location action when specified
-        dest.constraints.arrival_action = "wait:5000".into();
+        dest.constraints.arrival_action = Process {
+            executor_type: "crossflow".into(),
+            body: "wait:5000".into(),
+            interruptible: false,
+            ..Default::default()
+        };
         goals.insert("robot_1".to_string(), dest);
         let (plans_override, _, _) =
             registry.build_session_plans(&basic_plan, &goals, &robot_ids, &footprints, 1.0);
         let plan_override = plans_override.get("robot_1").unwrap();
-        assert_eq!(plan_override.waypoints[2].arrival_action, "wait:5000");
-        assert_eq!(plan_override.waypoints[2].departure_action, "noop");
+        assert_eq!(plan_override.waypoints[2].arrival_action.body, "wait:5000");
+        assert_eq!(
+            plan_override.waypoints[2].arrival_action.executor_type,
+            "crossflow"
+        );
+        assert_eq!(plan_override.waypoints[2].departure_action.body, "noop");
     }
 }

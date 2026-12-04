@@ -39,6 +39,7 @@ from rmf_prototype_msgs.msg import (
     Participant,
     ParticipantList,
     Plan,
+    Process,
     Progress,
     Region,
     TargetNode,
@@ -574,8 +575,8 @@ class RobotSpawnerNode(Node):
                     'y': float(wp.position[1]),
                     'progress': float(wp.progress),
                     'departure_blockers': blockers,
-                    'arrival_action': str(wp.arrival_action),
-                    'departure_action': str(wp.departure_action),
+                    'arrival_action': str(wp.arrival_action.body),
+                    'departure_action': str(wp.departure_action.body),
                 })
             data = json.dumps({
                 'type': 'plan',
@@ -623,10 +624,12 @@ class RobotSpawnerNode(Node):
             data = json.dumps({
                 'type': 'action',
                 'name': r_name,
-                'plan_version': int(msg.plan_id.plan_version),
-                'waypoint_id': int(msg.waypoint_id),
-                'phase': int(msg.phase),
-                'action': str(msg.action),
+                'plan_version': int(msg.action_id.plan_id.plan_version),
+                'waypoint_id': int(msg.action_id.waypoint_id),
+                'phase': int(msg.action_id.phase),
+                'action': str(msg.process.body),
+                'executor_type': str(msg.process.executor_type),
+                'interruptible': bool(msg.process.interruptible),
             })
             self.broadcast(data)
 
@@ -649,11 +652,11 @@ class RobotSpawnerNode(Node):
             data = json.dumps({
                 'type': 'action_progress',
                 'name': r_name,
-                'plan_version': int(msg.plan_id.plan_version),
-                'waypoint_id': int(msg.waypoint_id),
-                'phase': int(msg.phase),
+                'plan_version': int(msg.action_id.plan_id.plan_version),
+                'waypoint_id': int(msg.action_id.waypoint_id),
+                'phase': int(msg.action_id.phase),
                 'status': int(msg.status),
-                'error': str(msg.error),
+                'error': '',
             })
             self.broadcast(data)
 
@@ -800,8 +803,8 @@ class RobotSpawnerNode(Node):
                     target_node = TargetNode()
                     target_node.key = GraphElementKey(name=[str(dock_name)])
                     constraint.nodes.append(target_node)
-                constraint.arrival_action = arrival_action
-                constraint.departure_action = departure_action
+                constraint.arrival_action = Process(body=arrival_action)
+                constraint.departure_action = Process(body=departure_action)
                 goal_msg.one_of.append(constraint)
 
             goal_msg.cost_bias = [0.0] * len(goals)
@@ -832,8 +835,8 @@ class RobotSpawnerNode(Node):
                 target_node = TargetNode()
                 target_node.key = GraphElementKey(name=[str(dock_name)])
                 constraint.nodes.append(target_node)
-            constraint.arrival_action = arrival_action
-            constraint.departure_action = departure_action
+            constraint.arrival_action = Process(body=arrival_action)
+            constraint.departure_action = Process(body=departure_action)
             dest_msg.constraints = constraint
 
             self.dest_publishers[name].publish(dest_msg)

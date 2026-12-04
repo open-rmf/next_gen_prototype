@@ -93,7 +93,7 @@ Trajectory[] departure_trajectory
 # The departure action must be executed even if this is the last waypoint in a
 # plan, since this action might be doing important cleanup, such as closing a
 # door.
-string departure_action
+Process departure_action
 
 
 # A particular action to be performed as soon as the arrival constraints are
@@ -109,4 +109,4 @@ string departure_action
 # responsibility of the action designer to make sure the robot ends in a location
 # that does not create a traffic conflict. To be safe it is best to only have
 # arrival actions which do not move the robot.
-string arrival_action
+Process arrival_action

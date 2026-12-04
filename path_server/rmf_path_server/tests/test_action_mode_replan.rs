@@ -338,7 +338,7 @@ fn test_cancelled_snapshot_preserves_in_flight_destination(
 #[test]
 fn test_action_progress_status_running_blocks_replan_until_succeeded(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use ros_env::rmf_prototype_msgs::msg::{Action, ActionProgress, PlanId};
+    use ros_env::rmf_prototype_msgs::msg::{ActionId, ActionProgress, PlanId};
 
     let context = common::isolated_context()?;
     let executor = context.create_basic_executor();
@@ -359,11 +359,13 @@ fn test_action_progress_status_running_blocks_replan_until_succeeded(
     server.handle_action_progress(
         "robot1",
         ActionProgress {
-            plan_id: PlanId::default(),
-            waypoint_id: 1,
-            phase: Action::PHASE_ARRIVAL,
+            action_id: ActionId {
+                plan_id: PlanId::default(),
+                waypoint_id: 1,
+                phase: ActionId::PHASE_ARRIVAL,
+                action_version: 0,
+            },
             status: ActionProgress::STATUS_RUNNING,
-            ..Default::default()
         },
     );
     assert!(server.is_executing_action("robot1"));
@@ -389,11 +391,13 @@ fn test_action_progress_status_running_blocks_replan_until_succeeded(
     server.handle_action_progress(
         "robot1",
         ActionProgress {
-            plan_id: PlanId::default(),
-            waypoint_id: 1,
-            phase: Action::PHASE_ARRIVAL,
+            action_id: ActionId {
+                plan_id: PlanId::default(),
+                waypoint_id: 1,
+                phase: ActionId::PHASE_ARRIVAL,
+                action_version: 0,
+            },
             status: ActionProgress::STATUS_SUCCEEDED,
-            ..Default::default()
         },
     );
     assert!(!server.is_executing_action("robot1"));
@@ -409,7 +413,7 @@ fn test_action_progress_status_running_blocks_replan_until_succeeded(
 #[test]
 fn test_action_progress_status_failed_halts_replan_until_new_destination(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use ros_env::rmf_prototype_msgs::msg::{Action, ActionProgress, PlanId};
+    use ros_env::rmf_prototype_msgs::msg::{ActionId, ActionProgress, PlanId};
 
     let context = common::isolated_context()?;
     let executor = context.create_basic_executor();
@@ -433,11 +437,13 @@ fn test_action_progress_status_failed_halts_replan_until_new_destination(
     server.handle_action_progress(
         "robot1",
         ActionProgress {
-            plan_id: PlanId::default(),
-            waypoint_id: 1,
-            phase: Action::PHASE_ARRIVAL,
+            action_id: ActionId {
+                plan_id: PlanId::default(),
+                waypoint_id: 1,
+                phase: ActionId::PHASE_ARRIVAL,
+                action_version: 0,
+            },
             status: ActionProgress::STATUS_FAILED,
-            ..Default::default()
         },
     );
     assert!(server.has_failed_action("robot1"));

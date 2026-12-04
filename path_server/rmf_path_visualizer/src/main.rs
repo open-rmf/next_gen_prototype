@@ -1,7 +1,9 @@
 use rclrs::{Context, CreateBasicExecutor, IntoPrimitiveOptions, SpinOptions};
 use ros_env::{
     geometry_msgs::msg::Point,
-    rmf_prototype_msgs::msg::{Action, ActionProgress, Plan, Progress, SafeZone},
+    rmf_prototype_msgs::msg::{
+        Action, ActionError, ActionId, ActionProgress, Plan, Progress, SafeZone,
+    },
     visualization_msgs::msg::{Marker, MarkerArray},
 };
 use std::collections::HashMap;
@@ -12,6 +14,7 @@ struct RobotConnections {
     _progress_sub: rclrs::WorkerSubscription<Progress, VisualizerServer>,
     _action_sub: rclrs::WorkerSubscription<Action, VisualizerServer>,
     _action_progress_sub: rclrs::WorkerSubscription<ActionProgress, VisualizerServer>,
+    _action_error_sub: rclrs::WorkerSubscription<ActionError, VisualizerServer>,
 }
 
 #[derive(Default, Clone)]
@@ -21,6 +24,7 @@ struct RobotVisualState {
     progress: Option<Progress>,
     last_action: Option<Action>,
     last_action_progress: Option<ActionProgress>,
+    last_action_error: Option<ActionError>,
 }
 
 struct VisualizerServer {
@@ -105,7 +109,7 @@ impl VisualizerServer {
             markers.push(clear_wp_actions);
 
             for (idx, wp) in plan.waypoints.iter().enumerate() {
-                if wp.arrival_action.is_empty() && wp.departure_action.is_empty() {
+                if wp.arrival_action.body.is_empty() && wp.departure_action.body.is_empty() {
                     continue;
                 }
 
@@ -144,15 +148,15 @@ impl VisualizerServer {
                 label.color.b = 0.2;
                 label.color.a = 1.0;
                 label.text = match (
-                    !wp.arrival_action.is_empty(),
-                    !wp.departure_action.is_empty(),
+                    !wp.arrival_action.body.is_empty(),
+                    !wp.departure_action.body.is_empty(),
                 ) {
                     (true, true) => format!(
                         "wp {}: arr={} | dep={}",
-                        idx, wp.arrival_action, wp.departure_action
+                        idx, wp.arrival_action.body, wp.departure_action.body
                     ),
-                    (true, false) => format!("wp {}: arr={}", idx, wp.arrival_action),
-                    (false, true) => format!("wp {}: dep={}", idx, wp.departure_action),
+                    (true, false) => format!("wp {}: arr={}", idx, wp.arrival_action.body),
+                    (false, true) => format!("wp {}: dep={}", idx, wp.departure_action.body),
                     (false, false) => String::new(),
                 };
                 markers.push(label);
@@ -218,9 +222,9 @@ impl VisualizerServer {
             };
 
             let (action_line, r, g, b, halo_scale) = if let Some(ap) = &state.last_action_progress {
-                let phase_str = if ap.phase == Action::PHASE_ARRIVAL {
+                let phase_str = if ap.action_id.phase == ActionId::PHASE_ARRIVAL {
                     "ARRIVAL"
-                } else if ap.phase == Action::PHASE_DEPARTURE {
+                } else if ap.action_id.phase == ActionId::PHASE_DEPARTURE {
                     "DEPARTURE"
                 } else {
                     "ACTION"
@@ -228,15 +232,18 @@ impl VisualizerServer {
                 let act_spec = state
                     .last_action
                     .as_ref()
-                    .filter(|a| a.waypoint_id == ap.waypoint_id && a.phase == ap.phase)
-                    .map(|a| a.action.as_str())
+                    .filter(|a| {
+                        a.action_id.waypoint_id == ap.action_id.waypoint_id
+                            && a.action_id.phase == ap.action_id.phase
+                    })
+                    .map(|a| a.process.body.as_str())
                     .unwrap_or("action");
 
                 match ap.status {
                     ActionProgress::STATUS_RUNNING => (
                         format!(
                             "ACTION RUNNING [{}]: {} (wp {})",
-                            phase_str, act_spec, ap.waypoint_id
+                            phase_str, act_spec, ap.action_id.waypoint_id
                         ),
                         1.0f32,
                         0.88f32,
@@ -246,23 +253,28 @@ impl VisualizerServer {
                     ActionProgress::STATUS_SUCCEEDED => (
                         format!(
                             "LAST ACTION DONE [{}]: {} (wp {})",
-                            phase_str, act_spec, ap.waypoint_id
+                            phase_str, act_spec, ap.action_id.waypoint_id
                         ),
                         0.1f32,
                         1.0f32,
                         0.45f32,
                         0.65f64,
                     ),
-                    ActionProgress::STATUS_FAILED => (
-                        format!(
-                            "ACTION FAILED [{}]: {} ({})",
-                            phase_str, act_spec, ap.error.message
-                        ),
-                        1.0f32,
-                        0.2f32,
-                        0.2f32,
-                        0.95f64,
-                    ),
+                    ActionProgress::STATUS_FAILED => {
+                        let err_msg = state
+                            .last_action_error
+                            .as_ref()
+                            .filter(|e| e.action_id == ap.action_id)
+                            .map(|e| e.error.message.as_str())
+                            .unwrap_or("failed");
+                        (
+                            format!("ACTION FAILED [{}]: {} ({})", phase_str, act_spec, err_msg),
+                            1.0f32,
+                            0.2f32,
+                            0.2f32,
+                            0.95f64,
+                        )
+                    }
                     _ => ("ACTION: IDLE".to_string(), 0.2f32, 0.9f32, 1.0f32, 0.65f64),
                 }
             } else {
@@ -390,6 +402,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let progress_topic = format!("{}/plan/progress", robot_id);
                 let action_topic = format!("{}/plan/action", robot_id);
                 let action_progress_topic = format!("{}/plan/action/progress", robot_id);
+                let action_error_topic = format!("{}/plan/action/error", robot_id);
 
                 let plan_sub = match server.visualizer_worker.create_subscription::<Plan, _>(
                     plan_topic.as_str().transient_local().reliable(),
@@ -495,6 +508,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
+                let r_id_act_err = robot_id.to_string();
+                let action_error_sub = match server
+                    .visualizer_worker
+                    .create_subscription::<ActionError, _>(
+                        action_error_topic.as_str().transient_local().reliable(),
+                        move |vs: &mut VisualizerServer, msg: ActionError| {
+                            let entry = vs.states.entry(r_id_act_err.clone()).or_default();
+                            entry.last_action_error = Some(msg);
+                        },
+                    ) {
+                    Ok(sub) => sub,
+                    Err(e) => {
+                        rclrs::log_error!(
+                            server.node.logger(),
+                            "Failed to create action_error subscription for {}: {:?}",
+                            robot_id,
+                            e
+                        );
+                        return;
+                    }
+                };
+
                 server.active_robots.insert(
                     robot_id.to_string(),
                     RobotConnections {
@@ -503,6 +538,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _progress_sub: progress_sub,
                         _action_sub: action_sub,
                         _action_progress_sub: action_progress_sub,
+                        _action_error_sub: action_error_sub,
                     },
                 );
             }
