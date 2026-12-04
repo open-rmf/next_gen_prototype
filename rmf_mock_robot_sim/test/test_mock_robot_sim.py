@@ -437,7 +437,7 @@ class TestMockRobotSim(unittest.TestCase):
                 wp_action = Waypoint()
                 wp_action.position = [5.0, 5.0]
                 wp_action.progress = 3.0
-                wp_action.arrival_action = 'custom_dock_action'
+                wp_action.arrival_action.body = 'custom_dock_action'
                 plan_msg.waypoints = [wp0, wp_action]
                 sim.handle_plan(plan_msg)
                 sim._configure_transition(1)

@@ -22,7 +22,7 @@ pub use crossflow::{
 use futures::FutureExt;
 use rmf_participant_discovery::ParticipantTracker;
 use ros_env::rmf_prototype_msgs::msg::{
-    Action, ActionProgress, Error as RmfError, ParticipantList, PlanId,
+    Action, ActionError, ActionId, ActionProgress, Error as RmfError, ParticipantList,
 };
 pub use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -30,7 +30,7 @@ use std::{
     collections::HashMap,
     future::Future,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Component, Clone, Debug)]
@@ -54,18 +54,20 @@ pub struct ActionProgressPublisher {
     pub publisher: Arc<RosPublisher<ActionProgress>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct ActionKey {
-    pub plan_id: PlanId,
-    pub waypoint_id: u64,
-    pub phase: u8,
+#[derive(Component)]
+pub struct ActionErrorPublisher {
+    pub publisher: Arc<RosPublisher<ActionError>>,
 }
+
+pub type ActionKey = ActionId;
 
 #[derive(Component, Default, Clone, Debug)]
 pub struct ProcessAgentState {
     pub next_seq: u64,
     pub active_seq: Option<u64>,
     pub last_dispatched: Option<ActionKey>,
+    pub heartbeat_interval: Option<Duration>,
+    pub last_heartbeat: Option<Instant>,
     pub completed: Vec<ActionKey>,
 }
 
@@ -126,6 +128,7 @@ pub fn parse_action_spec(raw: &str) -> ParsedActionSpec {
                 return ParsedActionSpec {
                     category: "fail".to_string(),
                     params: serde_json::json!({
+                        "code": ActionError::CODE_PARSE_ERROR,
                         "message": "Action JSON must be a JSON object"
                     }),
                 };
@@ -134,6 +137,7 @@ pub fn parse_action_spec(raw: &str) -> ParsedActionSpec {
                 return ParsedActionSpec {
                     category: "fail".to_string(),
                     params: serde_json::json!({
+                        "code": ActionError::CODE_PARSE_ERROR,
                         "message": format!("Malformed action JSON: {err}")
                     }),
                 };
@@ -171,9 +175,7 @@ pub struct ProcessActionRequest {
     pub agent: Entity,
     pub robot_id: String,
     pub seq: u64,
-    pub plan_id: PlanId,
-    pub waypoint_id: u64,
-    pub phase: u8,
+    pub action_id: ActionId,
     pub action_raw: String,
     pub category: String,
     pub params: serde_json::Value,
@@ -208,9 +210,14 @@ impl ProcessActionRequest {
     }
 
     pub fn fail(self, message: impl Into<String>) -> ProcessActionExecution {
+        self.fail_with_code(ActionError::CODE_EXECUTION_FAILED, message)
+    }
+
+    pub fn fail_with_code(self, code: u32, message: impl Into<String>) -> ProcessActionExecution {
         ProcessActionExecution {
             request: self,
             outcome: ProcessActionOutcome::Failed {
+                code,
                 message: message.into(),
             },
         }
@@ -220,7 +227,7 @@ impl ProcessActionRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessActionOutcome {
     Succeeded,
-    Failed { message: String },
+    Failed { code: u32, message: String },
 }
 
 #[derive(Clone, Debug)]
@@ -233,6 +240,7 @@ pub struct ProcessActionExecution {
 pub struct ProcessExecutorConfig {
     pub default_action_duration_sec: f64,
     pub discovery_topic: String,
+    pub executor_type: String,
 }
 
 impl Default for ProcessExecutorConfig {
@@ -240,6 +248,7 @@ impl Default for ProcessExecutorConfig {
         Self {
             default_action_duration_sec: 0.1,
             discovery_topic: "/destination/discovery".to_string(),
+            executor_type: "crossflow".to_string(),
         }
     }
 }
@@ -421,17 +430,18 @@ fn prepare_process_action(
 
     if let Ok(pub_comp) = publishers.get(request.agent) {
         let _ = pub_comp.publisher.publish(ActionProgress {
-            plan_id: request.plan_id.clone(),
-            waypoint_id: request.waypoint_id,
-            phase: request.phase,
+            action_id: request.action_id.clone(),
             status: ActionProgress::STATUS_RUNNING,
-            error: RmfError::default(),
         });
     }
 
     info!(
         "[{}] Executing process action (waypoint={}, phase={}, category='{}', raw='{}')",
-        request.robot_id, request.waypoint_id, request.phase, request.category, request.action_raw
+        request.robot_id,
+        request.action_id.waypoint_id,
+        request.action_id.phase,
+        request.category,
+        request.action_raw
     );
 
     Some(request)
@@ -509,6 +519,12 @@ fn execute_fail_diagram_node(
 fn execute_fail_action(
     Blocking { request, .. }: Blocking<ProcessActionRequest>,
 ) -> ProcessActionExecution {
+    let code = request
+        .params
+        .get("code")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .unwrap_or(ActionError::CODE_EXECUTION_FAILED);
     let msg = request
         .params
         .get("arg")
@@ -516,7 +532,7 @@ fn execute_fail_action(
         .and_then(|v| v.as_str())
         .unwrap_or("Process action failed")
         .to_string();
-    request.fail(msg)
+    request.fail_with_code(code, msg)
 }
 
 fn reconcile_process_action(
@@ -524,7 +540,7 @@ fn reconcile_process_action(
         request: execution, ..
     }: Blocking<ProcessActionExecution>,
     mut states: Query<&mut ProcessAgentState>,
-    publishers: Query<&ActionProgressPublisher>,
+    publishers: Query<(&ActionProgressPublisher, &ActionErrorPublisher)>,
 ) {
     let req = execution.request;
     let Ok(mut state) = states.get_mut(req.agent) else {
@@ -536,48 +552,51 @@ fn reconcile_process_action(
     }
     state.active_seq = None;
 
-    let key = ActionKey {
-        plan_id: req.plan_id.clone(),
-        waypoint_id: req.waypoint_id,
-        phase: req.phase,
-    };
+    let key = req.action_id.clone();
 
-    let progress_msg = match execution.outcome {
+    let (progress_msg, error_msg) = match execution.outcome {
         ProcessActionOutcome::Succeeded => {
             state.record_completed(key);
             info!(
                 "[{}] Completed process action (waypoint={}, phase={}, category='{}')",
-                req.robot_id, req.waypoint_id, req.phase, req.category
+                req.robot_id, req.action_id.waypoint_id, req.action_id.phase, req.category
             );
-            ActionProgress {
-                plan_id: req.plan_id,
-                waypoint_id: req.waypoint_id,
-                phase: req.phase,
-                status: ActionProgress::STATUS_SUCCEEDED,
-                error: RmfError::default(),
-            }
+            (
+                ActionProgress {
+                    action_id: req.action_id,
+                    status: ActionProgress::STATUS_SUCCEEDED,
+                },
+                None,
+            )
         }
-        ProcessActionOutcome::Failed { message } => {
+        ProcessActionOutcome::Failed { code, message } => {
             warn!(
                 "[{}] Failed process action (waypoint={}, phase={}, category='{}'): {}",
-                req.robot_id, req.waypoint_id, req.phase, req.category, message
+                req.robot_id, req.action_id.waypoint_id, req.action_id.phase, req.category, message
             );
-            ActionProgress {
-                plan_id: req.plan_id,
-                waypoint_id: req.waypoint_id,
-                phase: req.phase,
-                status: ActionProgress::STATUS_FAILED,
+            let err = ActionError {
                 error: RmfError {
-                    code: RmfError::CODE_UNSPECIFIED_ERROR,
+                    code,
                     message,
                     parameters: String::new(),
                 },
-            }
+                action_id: req.action_id.clone(),
+            };
+            (
+                ActionProgress {
+                    action_id: req.action_id,
+                    status: ActionProgress::STATUS_FAILED,
+                },
+                Some(err),
+            )
         }
     };
 
-    if let Ok(pub_comp) = publishers.get(req.agent) {
-        let _ = pub_comp.publisher.publish(progress_msg);
+    if let Ok((progress_pub, error_pub)) = publishers.get(req.agent) {
+        if let Some(err) = error_msg {
+            let _ = error_pub.publisher.publish(err);
+        }
+        let _ = progress_pub.publisher.publish(progress_msg);
     }
 }
 
@@ -599,16 +618,22 @@ fn setup_agent_io(
     };
     let action_topic = format!("{}/plan/action", agent.name);
     let progress_topic = format!("{}/plan/action/progress", agent.name);
+    let error_topic = format!("{}/plan/action/error", agent.name);
 
     let sub = Arc::new(RosSubscription::<Action>::new(&node, action_topic));
     let pub_ = Arc::new(RosPublisher::<ActionProgress>::new_transient_local(
         &node,
         progress_topic,
     ));
+    let err_pub = Arc::new(RosPublisher::<ActionError>::new_transient_local(
+        &node,
+        error_topic,
+    ));
 
     commands.entity(e).insert((
         ActionSubscription { subscriber: sub },
         ActionProgressPublisher { publisher: pub_ },
+        ActionErrorPublisher { publisher: err_pub },
         ProcessAgentState::default(),
     ));
 }
@@ -648,6 +673,7 @@ fn poll_discovery(
 
 fn poll_incoming_actions(
     mut commands: Commands,
+    config: Res<ProcessExecutorConfig>,
     services: Res<ProcessExecutorServices>,
     diagram_registry: NonSend<DiagramElementRegistry>,
     mut agents: Query<(
@@ -655,28 +681,50 @@ fn poll_incoming_actions(
         &ProcessAgent,
         &ActionSubscription,
         &ActionProgressPublisher,
+        &ActionErrorPublisher,
         &mut ProcessAgentState,
     )>,
 ) {
-    for (entity, agent, action_sub, progress_pub, mut state) in agents.iter_mut() {
+    for (entity, agent, action_sub, progress_pub, error_pub, mut state) in agents.iter_mut() {
         while let Some(action_msg) = action_sub.subscriber.take_data() {
-            if action_msg.action.trim().is_empty() {
+            let process = &action_msg.process;
+            if process.body.trim().is_empty() {
                 continue;
             }
-            let key = ActionKey {
-                plan_id: action_msg.plan_id.clone(),
-                waypoint_id: action_msg.waypoint_id,
-                phase: action_msg.phase,
-            };
+            if !process.executor_type.trim().is_empty()
+                && !process
+                    .executor_type
+                    .trim()
+                    .eq_ignore_ascii_case(&config.executor_type)
+            {
+                continue;
+            }
+            if process.interruptible {
+                warn!(
+                    "[{}] Rejecting interruptible process at wp={} phase={}: unsupported",
+                    agent.name, action_msg.action_id.waypoint_id, action_msg.action_id.phase
+                );
+                let _ = error_pub.publisher.publish(ActionError {
+                    error: RmfError {
+                        code: ActionError::CODE_UNSUPPORTED,
+                        message: "Interruptible processes are not yet supported".to_string(),
+                        parameters: String::new(),
+                    },
+                    action_id: action_msg.action_id.clone(),
+                });
+                let _ = progress_pub.publisher.publish(ActionProgress {
+                    action_id: action_msg.action_id,
+                    status: ActionProgress::STATUS_FAILED,
+                });
+                continue;
+            }
+            let key = action_msg.action_id.clone();
 
             if state.is_completed(&key) {
                 // Re-publish STATUS_SUCCEEDED in case plan_executor missed a transient message
                 let _ = progress_pub.publisher.publish(ActionProgress {
-                    plan_id: action_msg.plan_id,
-                    waypoint_id: action_msg.waypoint_id,
-                    phase: action_msg.phase,
+                    action_id: action_msg.action_id,
                     status: ActionProgress::STATUS_SUCCEEDED,
-                    error: RmfError::default(),
                 });
                 continue;
             }
@@ -690,26 +738,37 @@ fn poll_incoming_actions(
             let seq = state.next_seq;
             state.active_seq = Some(seq);
             state.last_dispatched = Some(key);
+            let timeout_dur = if process.progress_timeout.sec > 0
+                || (process.progress_timeout.sec == 0 && process.progress_timeout.nanosec > 0)
+            {
+                Some(Duration::new(
+                    process.progress_timeout.sec as u64,
+                    process.progress_timeout.nanosec,
+                ))
+            } else {
+                None
+            };
+            state.heartbeat_interval = Some(
+                timeout_dur
+                    .map(|d| (d / 3).clamp(Duration::from_millis(50), Duration::from_secs(1)))
+                    .unwrap_or(Duration::from_secs(1)),
+            );
+            state.last_heartbeat = Some(Instant::now());
 
             // Immediately publish STATUS_RUNNING so rmf_path_server and rmf_plan_executor
             // know the process action is active without waiting for the next schedule tick.
             let _ = progress_pub.publisher.publish(ActionProgress {
-                plan_id: action_msg.plan_id.clone(),
-                waypoint_id: action_msg.waypoint_id,
-                phase: action_msg.phase,
+                action_id: action_msg.action_id.clone(),
                 status: ActionProgress::STATUS_RUNNING,
-                error: RmfError::default(),
             });
 
-            let spec = parse_action_spec(&action_msg.action);
+            let spec = parse_action_spec(&action_msg.process.body);
             let request = ProcessActionRequest {
                 agent: entity,
                 robot_id: agent.name.clone(),
                 seq,
-                plan_id: action_msg.plan_id,
-                waypoint_id: action_msg.waypoint_id,
-                phase: action_msg.phase,
-                action_raw: action_msg.action,
+                action_id: action_msg.action_id,
+                action_raw: action_msg.process.body,
                 category: spec.category.clone(),
                 params: spec.params,
             };
@@ -761,10 +820,14 @@ fn poll_incoming_actions(
                                                 },
                                             );
                                             obj.entry("waypoint_id".to_string()).or_insert_with(
-                                                || serde_json::Value::from(req_for_map.waypoint_id),
+                                                || {
+                                                    serde_json::Value::from(
+                                                        req_for_map.action_id.waypoint_id,
+                                                    )
+                                                },
                                             );
                                             obj.entry("phase".to_string()).or_insert_with(|| {
-                                                serde_json::Value::from(req_for_map.phase)
+                                                serde_json::Value::from(req_for_map.action_id.phase)
                                             });
                                         }
                                         input
@@ -793,16 +856,17 @@ fn poll_incoming_actions(
                             "[{}] Diagram action failed before execution: {}",
                             request.robot_id, err_msg
                         );
-                        let _ = progress_pub.publisher.publish(ActionProgress {
-                            plan_id: request.plan_id,
-                            waypoint_id: request.waypoint_id,
-                            phase: request.phase,
-                            status: ActionProgress::STATUS_FAILED,
+                        let _ = error_pub.publisher.publish(ActionError {
                             error: RmfError {
-                                code: RmfError::CODE_UNSPECIFIED_ERROR,
+                                code: ActionError::CODE_PARSE_ERROR,
                                 message: err_msg,
                                 parameters: String::new(),
                             },
+                            action_id: request.action_id.clone(),
+                        });
+                        let _ = progress_pub.publisher.publish(ActionProgress {
+                            action_id: request.action_id,
+                            status: ActionProgress::STATUS_FAILED,
                         });
                     }
                 }
@@ -811,6 +875,31 @@ fn poll_incoming_actions(
 
             let workflow = services.workflow_for(&spec.category);
             let _ = commands.request(request, workflow).detach();
+        }
+    }
+}
+
+fn publish_running_heartbeats(
+    mut agents: Query<(&ActionProgressPublisher, &mut ProcessAgentState)>,
+) {
+    let now = Instant::now();
+    for (progress_pub, mut state) in agents.iter_mut() {
+        if state.active_seq.is_none() {
+            continue;
+        }
+        let Some(action_id) = state.last_dispatched.clone() else {
+            continue;
+        };
+        let interval = state.heartbeat_interval.unwrap_or(Duration::from_secs(1));
+        if state
+            .last_heartbeat
+            .is_none_or(|last| now.duration_since(last) >= interval)
+        {
+            state.last_heartbeat = Some(now);
+            let _ = progress_pub.publisher.publish(ActionProgress {
+                action_id,
+                status: ActionProgress::STATUS_RUNNING,
+            });
         }
     }
 }
@@ -853,6 +942,7 @@ impl Plugin for ProcessExecutorPlugin {
         app.insert_resource(ProcessExecutorConfig {
             default_action_duration_sec: default_duration,
             discovery_topic: self.config.discovery_topic.clone(),
+            executor_type: self.config.executor_type.clone(),
         });
 
         if let Some(node) = app.world().get_resource::<RclrsNode>() {
@@ -898,8 +988,15 @@ impl Plugin for ProcessExecutorPlugin {
             .register_diagram_node("delay", wait_diagram_node)
             .register_diagram_node("fail", fail_diagram_node);
 
-        app.add_observer(setup_agent_io)
-            .add_systems(PreUpdate, (poll_discovery, poll_incoming_actions).chain());
+        app.add_observer(setup_agent_io).add_systems(
+            PreUpdate,
+            (
+                poll_discovery,
+                poll_incoming_actions,
+                publish_running_heartbeats,
+            )
+                .chain(),
+        );
     }
 }
 

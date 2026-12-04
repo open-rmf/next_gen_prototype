@@ -22,7 +22,7 @@ use rmf_process_executor::{
     ProcessExecutorConfig, ProcessExecutorPlugin,
 };
 use ros_env::rmf_prototype_msgs::msg::{
-    Action, ActionProgress, Participant, ParticipantList, PlanId,
+    Action, ActionError, ActionId, ActionProgress, Participant, ParticipantList, PlanId, Process,
 };
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -64,6 +64,7 @@ fn test_custom_and_builtin_crossflow_actions_emit_running_and_succeeded() {
     app.add_plugins(ProcessExecutorPlugin::with_config(ProcessExecutorConfig {
         default_action_duration_sec: 0.1,
         discovery_topic: "/test_proc_exec_1/discovery".to_string(),
+        ..Default::default()
     }));
 
     let custom_service = app.spawn_service(custom_conveyor_action);
@@ -109,10 +110,18 @@ fn test_custom_and_builtin_crossflow_actions_emit_running_and_succeeded() {
 
     // 1. Trigger custom_conveyor arrival action on waypoint 1
     let arrival_action = Action {
-        plan_id: plan_id.clone(),
-        waypoint_id: 1,
-        phase: Action::PHASE_ARRIVAL,
-        action: "custom_conveyor:station_A".to_string(),
+        action_id: ActionId {
+            plan_id: plan_id.clone(),
+            waypoint_id: 1,
+            phase: ActionId::PHASE_ARRIVAL,
+            action_version: 0,
+        },
+        process: Process {
+            executor_type: "crossflow".to_string(),
+            body: "custom_conveyor:station_A".to_string(),
+            interruptible: false,
+            ..Default::default()
+        },
     };
     action_pub.publish(&arrival_action).unwrap();
 
@@ -125,8 +134,8 @@ fn test_custom_and_builtin_crossflow_actions_emit_running_and_succeeded() {
 
         let statuses = observed_statuses.lock().unwrap();
         if statuses.iter().any(|s| {
-            s.waypoint_id == 1
-                && s.phase == Action::PHASE_ARRIVAL
+            s.action_id.waypoint_id == 1
+                && s.action_id.phase == ActionId::PHASE_ARRIVAL
                 && s.status == ActionProgress::STATUS_SUCCEEDED
         }) {
             arrival_succeeded = true;
@@ -143,8 +152,8 @@ fn test_custom_and_builtin_crossflow_actions_emit_running_and_succeeded() {
         let statuses = observed_statuses.lock().unwrap();
         assert!(
             statuses.iter().any(|s| {
-                s.waypoint_id == 1
-                    && s.phase == Action::PHASE_ARRIVAL
+                s.action_id.waypoint_id == 1
+                    && s.action_id.phase == ActionId::PHASE_ARRIVAL
                     && s.status == ActionProgress::STATUS_RUNNING
             }),
             "Expected STATUS_RUNNING before STATUS_SUCCEEDED"
@@ -153,10 +162,18 @@ fn test_custom_and_builtin_crossflow_actions_emit_running_and_succeeded() {
 
     // 2. Trigger built-in wait departure action on waypoint 1
     let departure_action = Action {
-        plan_id: plan_id.clone(),
-        waypoint_id: 1,
-        phase: Action::PHASE_DEPARTURE,
-        action: r#"{"category": "wait", "duration_sec": 0.1}"#.to_string(),
+        action_id: ActionId {
+            plan_id: plan_id.clone(),
+            waypoint_id: 1,
+            phase: ActionId::PHASE_DEPARTURE,
+            action_version: 0,
+        },
+        process: Process {
+            executor_type: String::new(),
+            body: r#"{"category": "wait", "duration_sec": 0.1}"#.to_string(),
+            interruptible: false,
+            ..Default::default()
+        },
     };
     action_pub.publish(&departure_action).unwrap();
 
@@ -168,8 +185,8 @@ fn test_custom_and_builtin_crossflow_actions_emit_running_and_succeeded() {
 
         let statuses = observed_statuses.lock().unwrap();
         if statuses.iter().any(|s| {
-            s.waypoint_id == 1
-                && s.phase == Action::PHASE_DEPARTURE
+            s.action_id.waypoint_id == 1
+                && s.action_id.phase == ActionId::PHASE_DEPARTURE
                 && s.status == ActionProgress::STATUS_SUCCEEDED
         }) {
             departure_succeeded = true;
@@ -214,6 +231,7 @@ fn test_crossflow_json_diagram_over_the_wire_executes_multi_step_workflow() {
     app.add_plugins(ProcessExecutorPlugin::with_config(ProcessExecutorConfig {
         default_action_duration_sec: 0.1,
         discovery_topic: "/test_proc_exec_2/discovery".to_string(),
+        ..Default::default()
     }));
 
     let step_service = app.spawn_service(record_diagram_step);
@@ -288,10 +306,18 @@ fn test_crossflow_json_diagram_over_the_wire_executes_multi_step_workflow() {
 
     action_pub
         .publish(&Action {
-            plan_id,
-            waypoint_id: 2,
-            phase: Action::PHASE_ARRIVAL,
-            action: diagram_json.to_string(),
+            action_id: ActionId {
+                plan_id,
+                waypoint_id: 2,
+                phase: ActionId::PHASE_ARRIVAL,
+                action_version: 0,
+            },
+            process: Process {
+                executor_type: "crossflow".to_string(),
+                body: diagram_json.to_string(),
+                interruptible: false,
+                ..Default::default()
+            },
         })
         .unwrap();
 
@@ -304,8 +330,8 @@ fn test_crossflow_json_diagram_over_the_wire_executes_multi_step_workflow() {
 
         let statuses = observed_statuses.lock().unwrap();
         if statuses.iter().any(|s| {
-            s.waypoint_id == 2
-                && s.phase == Action::PHASE_ARRIVAL
+            s.action_id.waypoint_id == 2
+                && s.action_id.phase == ActionId::PHASE_ARRIVAL
                 && s.status == ActionProgress::STATUS_SUCCEEDED
         }) {
             diagram_succeeded = true;
@@ -321,5 +347,112 @@ fn test_crossflow_json_diagram_over_the_wire_executes_multi_step_workflow() {
         step_counter.load(Ordering::SeqCst),
         2,
         "Expected both step_a and step_b nodes in the JSON diagram to execute"
+    );
+}
+
+#[test]
+fn test_interruptible_process_returns_unsupported_error() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    app.add_plugins(ProcessExecutorPlugin::with_config(ProcessExecutorConfig {
+        default_action_duration_sec: 0.1,
+        discovery_topic: "/test_proc_exec_3/discovery".to_string(),
+        ..Default::default()
+    }));
+
+    let context = Context::default_from_env().unwrap();
+    let mut ros_exec = context.create_basic_executor();
+    let test_node = ros_exec
+        .create_node("test_process_executor_interruptible_node")
+        .unwrap();
+
+    let discovery_pub = test_node
+        .create_publisher::<ParticipantList>(
+            "/test_proc_exec_3/discovery".transient_local().reliable(),
+        )
+        .unwrap();
+    let action_pub = test_node
+        .create_publisher::<Action>("robot_int_1/plan/action".transient_local().reliable())
+        .unwrap();
+
+    let observed_statuses = Arc::new(Mutex::new(Vec::<ActionProgress>::new()));
+    let observed_clone = Arc::clone(&observed_statuses);
+    let _progress_sub = test_node
+        .create_subscription::<ActionProgress, _>(
+            "robot_int_1/plan/action/progress"
+                .transient_local()
+                .reliable(),
+            move |msg: ActionProgress| {
+                observed_clone.lock().unwrap().push(msg);
+            },
+        )
+        .unwrap();
+
+    let observed_errors = Arc::new(Mutex::new(Vec::<ActionError>::new()));
+    let observed_err_clone = Arc::clone(&observed_errors);
+    let _error_sub = test_node
+        .create_subscription::<ActionError, _>(
+            "robot_int_1/plan/action/error".transient_local().reliable(),
+            move |msg: ActionError| {
+                observed_err_clone.lock().unwrap().push(msg);
+            },
+        )
+        .unwrap();
+
+    let discovery_msg = ParticipantList {
+        participants: vec![Participant {
+            name: "robot_int_1".to_string(),
+            components: vec![],
+        }],
+    };
+    discovery_pub.publish(&discovery_msg).unwrap();
+
+    let mut plan_id = PlanId::default();
+    plan_id.destination_session.uuid = [88; 16];
+    plan_id.plan_version = 1;
+
+    action_pub
+        .publish(&Action {
+            action_id: ActionId {
+                plan_id,
+                waypoint_id: 1,
+                phase: ActionId::PHASE_ARRIVAL,
+                action_version: 0,
+            },
+            process: Process {
+                executor_type: "crossflow".to_string(),
+                body: "wait:0.1".to_string(),
+                interruptible: true,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut unsupported_failed = false;
+    while Instant::now() < deadline {
+        discovery_pub.publish(&discovery_msg).unwrap();
+        app.update();
+        ros_exec.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+
+        let statuses = observed_statuses.lock().unwrap();
+        let errors = observed_errors.lock().unwrap();
+        if statuses.iter().any(|s| {
+            s.action_id.waypoint_id == 1
+                && s.action_id.phase == ActionId::PHASE_ARRIVAL
+                && s.status == ActionProgress::STATUS_FAILED
+        }) && errors.iter().any(|e| {
+            e.action_id.waypoint_id == 1
+                && e.action_id.phase == ActionId::PHASE_ARRIVAL
+                && e.error.code == ActionError::CODE_UNSUPPORTED
+        }) {
+            unsupported_failed = true;
+            break;
+        }
+    }
+
+    assert!(
+        unsupported_failed,
+        "Expected STATUS_FAILED on ~/plan/action/progress and CODE_UNSUPPORTED on ~/plan/action/error"
     );
 }

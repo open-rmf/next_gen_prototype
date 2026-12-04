@@ -17,7 +17,9 @@ use ros_env::{
     nav_msgs::msg::OccupancyGrid,
     rmf_prototype_msgs::{
         self,
-        msg::{ActionProgress, Destination, Plan, PlanError, PlanId, Progress},
+        msg::{
+            ActionError, ActionId, ActionProgress, Destination, Plan, PlanError, PlanId, Progress,
+        },
     },
 };
 use std::{
@@ -213,13 +215,13 @@ impl<P: MapfPlanner> PlanServer<P> {
             // Also keep replans blocked in the brief handoff between PHASE_ARRIVAL
             // succeeding and PHASE_DEPARTURE starting on the same waypoint.
             if ap.status == ActionProgress::STATUS_SUCCEEDED
-                && ap.phase == rmf_prototype_msgs::msg::Action::PHASE_ARRIVAL
+                && ap.action_id.phase == ActionId::PHASE_ARRIVAL
                 && self
                     .plan_registry
                     .get_plan(robot_id)
-                    .filter(|p| p.plan_id == ap.plan_id)
-                    .and_then(|p| p.waypoints.get(ap.waypoint_id as usize))
-                    .is_some_and(|wp| !wp.departure_action.is_empty())
+                    .filter(|p| p.plan_id == ap.action_id.plan_id)
+                    .and_then(|p| p.waypoints.get(ap.action_id.waypoint_id as usize))
+                    .is_some_and(|wp| !wp.departure_action.body.is_empty())
             {
                 return true;
             }
@@ -344,7 +346,12 @@ impl<P: MapfPlanner> PlanServer<P> {
             if self.active_destinations.contains_key(robot_id) {
                 self.pending_replans.insert(robot_id.to_string());
             }
-        } else if msg.error.code == rmf_prototype_msgs::msg::Error::CODE_UNSPECIFIED_ERROR {
+        } else if msg.error.code == rmf_prototype_msgs::msg::Error::CODE_UNSPECIFIED_ERROR
+            || msg.error.code == ActionError::CODE_UNSUPPORTED
+            || msg.error.code == ActionError::CODE_PARSE_ERROR
+            || msg.error.code == ActionError::CODE_EXECUTION_FAILED
+            || msg.error.code == ActionError::CODE_PROGRESS_TIMEOUT
+        {
             rclrs::log_warn!(
                 self.node.logger(),
                 "Received non-recoverable PlanError (code={}) for robot {}: '{}'. Halting replans for current session.",
