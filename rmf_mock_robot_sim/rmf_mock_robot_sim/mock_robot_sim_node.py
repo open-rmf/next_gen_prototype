@@ -467,8 +467,10 @@ class MockRobotSimNode(Node):
             self.docked_at = None
             return (f"undock:{prev_dock['action_name']}", prev_dock['duration'])
 
-        dep_action = getattr(prev_wp, 'departure_action', '') if prev_wp is not None else ''
-        arr_action = getattr(target_wp, 'arrival_action', '')
+        dep_proc = getattr(prev_wp, 'departure_action', None) if prev_wp is not None else None
+        arr_proc = getattr(target_wp, 'arrival_action', None)
+        dep_action = dep_proc.body if hasattr(dep_proc, 'body') else (dep_proc or '')
+        arr_action = arr_proc.body if hasattr(arr_proc, 'body') else (arr_proc or '')
         if arr_action or dep_action:
             action_name = arr_action or dep_action
             base_duration = self.site_actions_by_name.get(

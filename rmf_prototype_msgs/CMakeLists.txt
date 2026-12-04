@@ -20,6 +20,10 @@ find_package(unique_identifier_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 
 set(msg_files
+  "msg/Action.msg"
+  "msg/ActionError.msg"
+  "msg/ActionId.msg"
+  "msg/ActionProgress.msg"
   "msg/ControlPoint.msg"
   "msg/Curve.msg"
   "msg/Destination.msg"
@@ -34,6 +38,7 @@ set(msg_files
   "msg/PlanError.msg"
   "msg/PlanId.msg"
   "msg/PlanRelease.msg"
+  "msg/Process.msg"
   "msg/Progress.msg"
   "msg/Region.msg"
   "msg/SafeZone.msg"
