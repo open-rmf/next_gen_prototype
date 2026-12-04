@@ -475,3 +475,69 @@ fn test_action_progress_status_failed_halts_replan_until_new_destination(
 
     Ok(())
 }
+
+#[test]
+fn test_action_progress_status_failed_with_on_error_continue_does_not_halt_replan(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ros_env::rmf_prototype_msgs::msg::{
+        ActionId, ActionProgress, Plan, PlanId, Process, Waypoint,
+    };
+
+    let context = common::isolated_context()?;
+    let executor = context.create_basic_executor();
+    let server_node = executor.create_node("path_server_action_continue")?;
+
+    let received_map = Arc::new(Mutex::new(None));
+    let planner = TestPlanner { received_map };
+    let footprints = Arc::new(Mutex::new(HashMap::new()));
+    let mut server = rmf_path_server::PlanServer::new(server_node, planner, footprints);
+
+    let mut progress = Progress::default();
+    progress.mode = Progress::MODE_IDLE;
+    server.handle_progress("robot1", progress);
+
+    let mut dest1 = Destination::default();
+    dest1.session.uuid = [51; 16];
+    server.handle_destination("robot1", dest1);
+
+    let mut plan = Plan::default();
+    plan.plan_id = PlanId {
+        destination_session: ros_env::unique_identifier_msgs::msg::UUID { uuid: [51; 16] },
+        plan_version: 1,
+    };
+    let wp0 = Waypoint::default();
+    let mut wp1 = Waypoint::default();
+    wp1.arrival_action = Process {
+        body: "optional_chime".to_string(),
+        on_error: Process::ON_ERROR_CONTINUE,
+        ..Default::default()
+    };
+    let wp2 = Waypoint::default();
+    plan.waypoints = vec![wp0, wp1, wp2];
+    server
+        .plan_registry
+        .insert_plan("robot1".to_string(), plan.clone());
+
+    // Action fails with ON_ERROR_CONTINUE: no PlanError is emitted and robot1 must NOT be halted.
+    server.handle_action_progress(
+        "robot1",
+        ActionProgress {
+            action_id: ActionId {
+                plan_id: plan.plan_id.clone(),
+                waypoint_id: 1,
+                phase: ActionId::PHASE_ARRIVAL,
+                action_version: 0,
+            },
+            status: ActionProgress::STATUS_FAILED,
+        },
+    );
+    assert!(!server.has_failed_action("robot1"));
+
+    let snapshot = server
+        .take_snapshot()
+        .expect("Expected snapshot including robot1 after ON_ERROR_CONTINUE failure");
+    assert!(snapshot.goals.contains_key("robot1"));
+    assert_eq!(snapshot.goals["robot1"].session.uuid, [51; 16]);
+
+    Ok(())
+}

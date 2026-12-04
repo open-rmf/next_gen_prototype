@@ -16,7 +16,7 @@ uint8 ON_ERROR_CONTINUE = 1
 
 # Identifier for the process executor formalism or engine expected to run this
 # process (e.g. "crossflow", "bt_cpp", "state_machine").
-# An empty string indicates the deployment's default executor (e.g. "crossflow").
+# Process executors only execute actions matching their configured executor_type.
 string executor_type
 
 # The process definition payload (e.g. a Crossflow JSON diagram, structured

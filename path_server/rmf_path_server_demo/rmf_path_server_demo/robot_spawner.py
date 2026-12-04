@@ -803,8 +803,14 @@ class RobotSpawnerNode(Node):
                     target_node = TargetNode()
                     target_node.key = GraphElementKey(name=[str(dock_name)])
                     constraint.nodes.append(target_node)
-                constraint.arrival_action = Process(body=arrival_action)
-                constraint.departure_action = Process(body=departure_action)
+                constraint.arrival_action = Process(
+                    executor_type='crossflow' if arrival_action else '',
+                    body=arrival_action,
+                )
+                constraint.departure_action = Process(
+                    executor_type='crossflow' if departure_action else '',
+                    body=departure_action,
+                )
                 goal_msg.one_of.append(constraint)
 
             goal_msg.cost_bias = [0.0] * len(goals)
@@ -835,8 +841,14 @@ class RobotSpawnerNode(Node):
                 target_node = TargetNode()
                 target_node.key = GraphElementKey(name=[str(dock_name)])
                 constraint.nodes.append(target_node)
-            constraint.arrival_action = Process(body=arrival_action)
-            constraint.departure_action = Process(body=departure_action)
+            constraint.arrival_action = Process(
+                executor_type='crossflow' if arrival_action else '',
+                body=arrival_action,
+            )
+            constraint.departure_action = Process(
+                executor_type='crossflow' if departure_action else '',
+                body=departure_action,
+            )
             dest_msg.constraints = constraint
 
             self.dest_publishers[name].publish(dest_msg)

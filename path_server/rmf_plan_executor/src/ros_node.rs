@@ -408,4 +408,121 @@ mod tests {
         assert!(!ros_node.plan_release_publishers.contains_key("robot_1"));
         assert!(!ros_node.safezone_publishers.contains_key("robot_1"));
     }
+
+    #[test]
+    fn ros_node_missing_executor_publishes_action_and_plan_error_on_timeout() {
+        use rclrs::{IntoPrimitiveOptions, SpinOptions};
+        use ros_env::builtin_interfaces::msg::Duration as RosDuration;
+        use ros_env::rmf_prototype_msgs::msg::{Action, ActionError, PlanError, Process};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let context = isolated_context();
+        let mut executor = context.create_basic_executor();
+        let node = executor
+            .create_node("test_plan_executor_missing_exec")
+            .expect("Failed to create executor node");
+        let listener = executor
+            .create_node("test_plan_executor_missing_exec_listener")
+            .expect("Failed to create listener node");
+
+        let received_actions: Arc<Mutex<Vec<Action>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_action_errors: Arc<Mutex<Vec<ActionError>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_plan_errors: Arc<Mutex<Vec<PlanError>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let actions_cb = Arc::clone(&received_actions);
+        let _action_sub = listener
+            .create_subscription::<Action, _>(
+                "robot_1/plan/action".transient_local().reliable(),
+                move |msg: Action| {
+                    actions_cb.lock().unwrap().push(msg);
+                },
+            )
+            .unwrap();
+
+        let action_err_cb = Arc::clone(&received_action_errors);
+        let _action_err_sub = listener
+            .create_subscription::<ActionError, _>(
+                "robot_1/plan/action/error".transient_local().reliable(),
+                move |msg: ActionError| {
+                    action_err_cb.lock().unwrap().push(msg);
+                },
+            )
+            .unwrap();
+
+        let plan_err_cb = Arc::clone(&received_plan_errors);
+        let _plan_err_sub = listener
+            .create_subscription::<PlanError, _>(
+                "robot_1/plan/error".transient_local().reliable(),
+                move |msg: PlanError| {
+                    plan_err_cb.lock().unwrap().push(msg);
+                },
+            )
+            .unwrap();
+
+        let mut ros_node = PlanExecutorRosNode::new(node);
+        ros_node.handle_robot_added("robot_1", 0.5);
+
+        let mut plan = Plan::default();
+        plan.plan_id.destination_session.uuid = [99; 16];
+        plan.plan_id.plan_version = 1;
+        let mut wp0 = Waypoint::default();
+        wp0.position = [0.0, 0.0];
+        let mut wp1 = Waypoint::default();
+        wp1.position = [1.0, 0.0];
+        wp1.arrival_action = Process {
+            executor_type: "bt_cpp".to_string(),
+            body: "unhandled_action".to_string(),
+            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+            progress_timeout: RosDuration {
+                sec: 0,
+                nanosec: 150_000_000,
+            },
+            ..Default::default()
+        };
+        let mut wp2 = Waypoint::default();
+        wp2.position = [2.0, 0.0];
+        plan.waypoints = vec![wp0, wp1, wp2];
+
+        let mut progress = Progress::default();
+        progress.plan_id = plan.plan_id.clone();
+        progress.pose.pose.position.x = 1.0;
+        progress.pose.pose.position.y = 0.0;
+        progress.reached_waypoint = 1;
+        progress.progress = 1.0;
+
+        ros_node.handle_plan("robot_1", plan.clone());
+        ros_node.handle_progress("robot_1", progress);
+
+        // Wait for Action to arrive on robot_1/plan/action (with no executor responding)
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && received_actions.lock().unwrap().is_empty() {
+            executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+        }
+        assert_eq!(received_actions.lock().unwrap().len(), 1);
+
+        // Wait past the 150ms progress_timeout and trigger timeout check
+        std::thread::sleep(Duration::from_millis(200));
+        ros_node.check_action_timeouts();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && (received_action_errors.lock().unwrap().is_empty()
+                || received_plan_errors.lock().unwrap().is_empty())
+        {
+            executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+        }
+
+        let action_errs = received_action_errors.lock().unwrap();
+        assert_eq!(action_errs.len(), 1);
+        assert_eq!(
+            action_errs[0].error.code,
+            ActionError::CODE_PROGRESS_TIMEOUT
+        );
+
+        let plan_errs = received_plan_errors.lock().unwrap();
+        assert_eq!(plan_errs.len(), 1);
+        assert_eq!(plan_errs[0].error.code, ActionError::CODE_PROGRESS_TIMEOUT);
+        assert_eq!(plan_errs[0].plan_id, plan.plan_id);
+    }
 }

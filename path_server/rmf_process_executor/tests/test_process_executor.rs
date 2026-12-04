@@ -169,7 +169,7 @@ fn test_custom_and_builtin_crossflow_actions_emit_running_and_succeeded() {
             action_version: 0,
         },
         process: Process {
-            executor_type: String::new(),
+            executor_type: "crossflow".to_string(),
             body: r#"{"category": "wait", "duration_sec": 0.1}"#.to_string(),
             interruptible: false,
             ..Default::default()
@@ -197,6 +197,37 @@ fn test_custom_and_builtin_crossflow_actions_emit_running_and_succeeded() {
     assert!(
         departure_succeeded,
         "Timeout waiting for wait departure_action to succeed"
+    );
+
+    // 3. Actions with empty or non-crossflow executor_type must be ignored
+    let count_before = observed_statuses.lock().unwrap().len();
+    for (wp_id, exec_type) in [(2, ""), (3, "bt_cpp")] {
+        let ignored_action = Action {
+            action_id: ActionId {
+                plan_id: plan_id.clone(),
+                waypoint_id: wp_id,
+                phase: ActionId::PHASE_ARRIVAL,
+                action_version: 0,
+            },
+            process: Process {
+                executor_type: exec_type.to_string(),
+                body: "wait:0.05".to_string(),
+                interruptible: false,
+                ..Default::default()
+            },
+        };
+        action_pub.publish(&ignored_action).unwrap();
+    }
+
+    let ignore_deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < ignore_deadline {
+        app.update();
+        ros_exec.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+    }
+    assert_eq!(
+        observed_statuses.lock().unwrap().len(),
+        count_before,
+        "Non-crossflow and empty executor_type actions must be ignored"
     );
 }
 

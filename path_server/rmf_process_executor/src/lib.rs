@@ -691,11 +691,10 @@ fn poll_incoming_actions(
             if process.body.trim().is_empty() {
                 continue;
             }
-            if !process.executor_type.trim().is_empty()
-                && !process
-                    .executor_type
-                    .trim()
-                    .eq_ignore_ascii_case(&config.executor_type)
+            if !process
+                .executor_type
+                .trim()
+                .eq_ignore_ascii_case(&config.executor_type)
             {
                 continue;
             }

@@ -66,8 +66,16 @@ def make_destination_goal(
         target_node.key = GraphElementKey(name=[str(node_name)])
         target_node.orientations = [orientation]
         constraints.nodes = [target_node]
-    constraints.arrival_action = Process(body=str(arrival_action or ''))
-    constraints.departure_action = Process(body=str(departure_action or ''))
+    arr_body = str(arrival_action or '')
+    dep_body = str(departure_action or '')
+    constraints.arrival_action = Process(
+        executor_type='crossflow' if arr_body else '',
+        body=arr_body,
+    )
+    constraints.departure_action = Process(
+        executor_type='crossflow' if dep_body else '',
+        body=dep_body,
+    )
     goal.one_of = [constraints]
     uuid_bytes = [0] * 16
     uuid_bytes[0] = seed & 0xFF
@@ -558,7 +566,10 @@ class CorridorSwapDemo(Node):
             for r_name, target in self.active_targets.items():
                 arr_act = target[4] if len(target) >= 5 else ''
                 dep_act = target[5] if len(target) >= 6 else ''
-                if arr_act and (r_name, ActionId.PHASE_ARRIVAL) not in self.completed_round_actions:
+                if (
+                    arr_act
+                    and (r_name, ActionId.PHASE_ARRIVAL) not in self.completed_round_actions
+                ):
                     all_expected_actions_done = False
                 if (
                     dep_act

@@ -7,7 +7,7 @@ This post proposes the `~/plan/action` component for the Next Generation of Open
 # Quick Summary
 
 * Introduces [`Process.msg`](../rmf_prototype_msgs/msg/Process.msg) with:
-  * `string executor_type`: identifies the executor formalism/engine expected to run the process (e.g. `"crossflow"`, `"bt_cpp"`, `"state_machine"`; empty defaults to the deployment's default executor)
+  * `string executor_type`: identifies the executor formalism/engine expected to run the process (e.g. `"crossflow"`, `"bt_cpp"`, `"state_machine"`)
   * `string body`: the process definition payload (e.g. Crossflow JSON diagram, structured JSON action, or action identifier)
   * `bool interruptible`: whether the process can be safely interrupted/preempted (currently returns `ActionError.CODE_UNSUPPORTED` in the reference executor)
   * `uint8 on_error`: declares the local failure behavior (`ON_ERROR_CANCEL_TRAJECTORY` or `ON_ERROR_CONTINUE`); higher-level fleet reactions (such as stalling other robots or diverting to parking) can be implemented by external listeners subscribing to `~/plan/action/error` or `~/plan/error`
@@ -61,12 +61,12 @@ Following the [interface taxonomy](https://discourse.openrobotics.org/t/taxonomy
   * `uint8 phase`: `PHASE_ARRIVAL` (`1`) or `PHASE_DEPARTURE` (`2`).
   * `uint64 action_version`: Starts at `0` and increments if an action at the same waypoint/phase is retried.
 * [`Process.msg`](../rmf_prototype_msgs/msg/Process.msg):
-  * `string executor_type`: Formalism/engine identifier (e.g. `"crossflow"`). An empty string selects the deployment's default executor.
+  * `string executor_type`: Formalism/engine identifier (e.g. `"crossflow"`). Each process executor only handles actions matching its configured `executor_type`.
   * `string body`: Process definition payload. An empty `body` indicates no process is attached.
   * `bool interruptible`: Whether this process may be safely interrupted or preempted (for example during a replan). Currently unsupported by the reference executor, which publishes `ActionError.CODE_UNSUPPORTED` on `~/plan/action/error` and `ActionProgress.STATUS_FAILED` on `~/plan/action/progress`.
   * `uint8 on_error`: Local failure behavior for the Plan Executor:
     * `ON_ERROR_CANCEL_TRAJECTORY` (`0`, default): Abort the remainder of the current trajectory for this agent and emit `PlanError` on `~/plan/error` so it waits safely for a new `Destination`. Higher-level supervisors can listen to `~/plan/action/error` or `~/plan/error` to stall cooperating robots, divert to parking, or escalate to operators.
-    * `ON_ERROR_CONTINUE` (`1`): Record/publish `~/plan/action/error`, bypass the failed action, and continue executing the rest of the plan (useful for non-critical actions such as telemetry or audio chimes).
+    * `ON_ERROR_CONTINUE` (`1`): Record/publish `~/plan/action/error` without publishing `PlanError` on `~/plan/error`, bypass the failed action, and continue executing the rest of the plan (useful for non-critical actions such as telemetry or audio chimes).
   * `builtin_interfaces/Duration progress_timeout`: Maximum duration the Plan Executor will wait without `ActionProgress` feedback before raising `ActionError.CODE_PROGRESS_TIMEOUT` and triggering `on_error`. A zero duration disables the timeout.
 * `~/plan/action` — [`Action.msg`](../rmf_prototype_msgs/msg/Action.msg): `ActionId action_id`, `Process process`.
 * `~/plan/action/progress` — [`ActionProgress.msg`](../rmf_prototype_msgs/msg/ActionProgress.msg): `ActionId action_id`, `uint8 status` (`STATUS_RUNNING = 1`, `STATUS_SUCCEEDED = 2`, `STATUS_FAILED = 3`). Process executors periodically re-publish `STATUS_RUNNING` as a heartbeat for long-running actions so healthy processes keep resetting `progress_timeout`.
@@ -85,6 +85,28 @@ For each waypoint along a robot's plan, the Plan Executor gates `~/plan/release`
 
 When a process fails, the Process Executor publishes structured error details on `~/plan/action/error` and `STATUS_FAILED` on `~/plan/action/progress`. Similarly, if `Process.progress_timeout` is non-zero and no `ActionProgress` feedback arrives within that window (for instance because no executor matches `executor_type` or the process executor crashed), the Plan Executor itself publishes `ActionError.CODE_PROGRESS_TIMEOUT` on `~/plan/action/error`. In both cases, the Plan Executor applies `Process.on_error` (`ON_ERROR_CANCEL_TRAJECTORY` or `ON_ERROR_CONTINUE`). Within the same `destination_session`, completed or failed final-waypoint actions are preserved across replans so actions are not spuriously re-triggered.
 
+# Error Modes and Outcomes
+
+### Error Modes (`ActionError`)
+
+| Code | Trigger | Published By | Topics Emitted |
+| --- | --- | --- | --- |
+| `CODE_UNSUPPORTED` (`3001`) | Process requests an unsupported feature (e.g. `interruptible == true`) | Process Executor | `~/plan/action/error`, `~/plan/action/progress` (`STATUS_FAILED`) |
+| `CODE_PARSE_ERROR` (`3002`) | `process.body` cannot be parsed (e.g. malformed JSON or invalid Crossflow diagram) | Process Executor | `~/plan/action/error`, `~/plan/action/progress` (`STATUS_FAILED`) |
+| `CODE_EXECUTION_FAILED` (`3003`) | Process fails during execution | Process Executor | `~/plan/action/error`, `~/plan/action/progress` (`STATUS_FAILED`) |
+| `CODE_PROGRESS_TIMEOUT` (`3004`) | `progress_timeout > 0` elapses with no `ActionProgress` feedback — covers both **missing/unmatched executors** (no executor matches `executor_type`) and **stalled/crashed executors** | Plan Executor | `~/plan/action/error` |
+
+*(If `progress_timeout` is zero, the watchdog is disabled: a missing or unmatched executor will leave `~/plan/release` held at the waypoint until an executor responds or a new `Destination` supersedes the plan.)*
+
+### Outcomes by `Process.on_error` Policy
+
+Whenever any of the error modes above occurs, the Plan Executor applies `Process.on_error`:
+
+| Policy | `~/plan/action/error` | `~/plan/error` (`PlanError`) | `~/plan/release` | `rmf_path_server` Replanning |
+| --- | --- | --- | --- | --- |
+| **`ON_ERROR_CANCEL_TRAJECTORY`** (`0`, default) | Published | **Published** with the active `plan_id` and error details (robot cannot make progress / invalid action) | **Held** at the current waypoint; remaining trajectory is aborted and the action is not re-dispatched | Halts the robot for the current `destination_session` and excludes it from replanning until a new `Destination` arrives |
+| **`ON_ERROR_CONTINUE`** (`1`) | Published (for telemetry / supervisor visibility) | **Not published** (trajectory is not cancelled) | **Advances** past the failed action (to `departure_action` if present, or to the next waypoint) | Robot stays active and remains eligible for replanning |
+
 # Populating `arrival_action` and `departure_action`
 
 In the prototype, waypoint actions can be populated in two ways:
@@ -93,7 +115,7 @@ In the prototype, waypoint actions can be populated in two ways:
 
 # Reference Implementation (`rmf_process_executor`)
 
-The prototype includes `rmf_process_executor`, a `bevy_ros2` + `crossflow` node that discovers active agents and subscribes to each agent's `~/plan/action` topic. It handles actions whose `process.executor_type` is empty or matches its configured `executor_type` (default `"crossflow"`), ignoring actions targeted at other executors.
+The prototype includes `rmf_process_executor`, a `bevy_ros2` + `crossflow` node that discovers active agents and subscribes to each agent's `~/plan/action` topic. It only handles actions whose `process.executor_type` matches its configured `executor_type` (default `"crossflow"`), ignoring actions with an empty or different `executor_type`.
 
 For supported actions (with `interruptible == false`), `process.body` may be:
 * A full **Crossflow JSON diagram** (`{"version": "0.1.0", "start": ..., "ops": ...}` or `{"category": "diagram", "diagram": ..., "input": ...}`)
