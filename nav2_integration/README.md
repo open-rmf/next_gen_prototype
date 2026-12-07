@@ -127,6 +127,18 @@ Build
 colcon build --packages-up-to sp_demo_nav2_bringup rmf_nav2_traffic rmf_path_server_demo rmf_path_server_test
 ```
 
+### Configuration
+
+`nav2_traffic` requires a YAML configuration file passed via `-c` / `--config <path>` listing the Nav2 robot namespaces it manages under `agents:`:
+
+```yaml
+agents:
+  robot0:
+  robot1:
+```
+
+A default configuration is installed at `rmf_nav2_traffic/config/config.yaml` and is passed automatically by `demo_nav2.launch.py` and `demo_corridor_nav2.launch.py`. When launching `nav2_traffic` directly, pass `--config /path/to/config.yaml`.
+
 ### Run
 
 With the workspace built and sourced, run the following nodes:
