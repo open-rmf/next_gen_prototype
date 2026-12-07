@@ -256,6 +256,11 @@ class RobotSpawnerNode(Node):
             '/destination/discovery',
             qos_profile=self.discovery_qos
         )
+        self.plan_discovery_pub = self.create_publisher(
+            ParticipantList,
+            '/plan/discovery',
+            qos_profile=self.discovery_qos
+        )
         self.dest_publishers = {}
         self.dest_goal_publishers = {}
 
@@ -869,6 +874,7 @@ class RobotSpawnerNode(Node):
             discovery_msg.participants.append(p)
 
         self.discovery_pub.publish(discovery_msg)
+        self.plan_discovery_pub.publish(discovery_msg)
 
         # Set up a periodic timer in the ROS node to maintain the discovery heartbeats
         if self.discovery_timer:
@@ -876,6 +882,7 @@ class RobotSpawnerNode(Node):
 
         def timer_callback():
             self.discovery_pub.publish(discovery_msg)
+            self.plan_discovery_pub.publish(discovery_msg)
 
         self.discovery_timer = self.create_timer(1.0, timer_callback)
 

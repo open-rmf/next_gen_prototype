@@ -247,7 +247,7 @@ impl Default for ProcessExecutorConfig {
     fn default() -> Self {
         Self {
             default_process_duration_sec: 0.1,
-            discovery_topic: "/destination/discovery".to_string(),
+            discovery_topic: "/plan/discovery".to_string(),
             executor_type: "crossflow".to_string(),
         }
     }
