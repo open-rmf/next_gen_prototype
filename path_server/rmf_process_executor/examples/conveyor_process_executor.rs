@@ -17,8 +17,8 @@ use bevy_ros2::{RclrsExecutorCommands, RclrsNode, RosPublisher};
 use crossflow::prelude::*;
 use futures::FutureExt;
 use rmf_process_executor::{
-    JsonMessage, JsonSchema, ProcessActionExecution, ProcessActionRequest, ProcessExecutorAppExt,
-    ProcessExecutorPlugin,
+    JsonMessage, JsonSchema, ProcessExecution, ProcessExecutorAppExt, ProcessExecutorPlugin,
+    ProcessRequest,
 };
 use ros_env::std_msgs::msg::Float64;
 use serde::{Deserialize, Serialize};
@@ -48,7 +48,7 @@ fn run_conveyor_belts(
     let conveyor_pub = Arc::new(RosPublisher::<Float64>::new(node, conveyor_track_topic));
 
     info!(
-        "[{}] Running conveyor action (conveyor='{}', speed={:.2}, duration={:.2}s)",
+        "[{}] Running conveyor process (conveyor='{}', speed={:.2}, duration={:.2}s)",
         robot_id,
         conveyor_name,
         speed,
@@ -78,11 +78,11 @@ fn run_conveyor_belts(
         .map(|_| ())
 }
 
-fn execute_conveyor_action(
-    Async { request, .. }: Async<ProcessActionRequest>,
+fn execute_conveyor_process(
+    Async { request, .. }: Async<ProcessRequest>,
     node: Res<RclrsNode>,
     executor_commands: Res<RclrsExecutorCommands>,
-) -> impl Future<Output = ProcessActionExecution> {
+) -> impl Future<Output = ProcessExecution> {
     let conveyor_name = request
         .params
         .get("conveyor")
@@ -155,11 +155,11 @@ fn main() {
     ));
     app.add_plugins(ProcessExecutorPlugin::default());
 
-    let conveyor_service = app.spawn_service(execute_conveyor_action);
+    let conveyor_service = app.spawn_service(execute_conveyor_process);
     let conveyor_diagram_node = app.spawn_service(execute_conveyor_diagram_node);
 
-    app.register_process_action("conveyor", conveyor_service.clone())
-        .register_process_action("conveyor_transfer", conveyor_service)
+    app.register_process("conveyor", conveyor_service.clone())
+        .register_process("conveyor_transfer", conveyor_service)
         .register_diagram_node("conveyor", conveyor_diagram_node.clone())
         .register_diagram_node("conveyor_transfer", conveyor_diagram_node);
 

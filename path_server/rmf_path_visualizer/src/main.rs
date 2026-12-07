@@ -2,7 +2,7 @@ use rclrs::{Context, CreateBasicExecutor, IntoPrimitiveOptions, SpinOptions};
 use ros_env::{
     geometry_msgs::msg::Point,
     rmf_prototype_msgs::msg::{
-        Action, ActionError, ActionId, ActionProgress, Plan, Progress, SafeZone,
+        Plan, Process, ProcessError, ProcessId, ProcessProgress, Progress, SafeZone,
     },
     visualization_msgs::msg::{Marker, MarkerArray},
 };
@@ -12,9 +12,9 @@ struct RobotConnections {
     _plan_subscription: rclrs::WorkerSubscription<Plan, VisualizerServer>,
     _safe_zone_sub: rclrs::WorkerSubscription<SafeZone, VisualizerServer>,
     _progress_sub: rclrs::WorkerSubscription<Progress, VisualizerServer>,
-    _action_sub: rclrs::WorkerSubscription<Action, VisualizerServer>,
-    _action_progress_sub: rclrs::WorkerSubscription<ActionProgress, VisualizerServer>,
-    _action_error_sub: rclrs::WorkerSubscription<ActionError, VisualizerServer>,
+    _process_sub: rclrs::WorkerSubscription<Process, VisualizerServer>,
+    _process_progress_sub: rclrs::WorkerSubscription<ProcessProgress, VisualizerServer>,
+    _process_error_sub: rclrs::WorkerSubscription<ProcessError, VisualizerServer>,
 }
 
 #[derive(Default, Clone)]
@@ -22,9 +22,9 @@ struct RobotVisualState {
     plan: Option<Plan>,
     safe_zone: Option<SafeZone>,
     progress: Option<Progress>,
-    last_action: Option<Action>,
-    last_action_progress: Option<ActionProgress>,
-    last_action_error: Option<ActionError>,
+    last_process: Option<Process>,
+    last_process_progress: Option<ProcessProgress>,
+    last_process_error: Option<ProcessError>,
 }
 
 struct VisualizerServer {
@@ -76,7 +76,7 @@ impl VisualizerServer {
 
         let mut markers = Vec::new();
 
-        // 1. Planned path LINE_STRIP + Waypoint Action badges
+        // 1. Planned path LINE_STRIP + Waypoint Process badges
         if let Some(plan) = &state.plan {
             let mut path_marker = Marker::default();
             path_marker.header.frame_id = "map".to_string();
@@ -100,22 +100,22 @@ impl VisualizerServer {
             }
             markers.push(path_marker);
 
-            // Clear any old waypoint action markers first
-            let mut clear_wp_actions = Marker::default();
-            clear_wp_actions.header.frame_id = "map".to_string();
-            clear_wp_actions.ns = format!("{}_waypoint_actions", robot_id);
-            clear_wp_actions.id = 0;
-            clear_wp_actions.action = Marker::DELETEALL as i32;
-            markers.push(clear_wp_actions);
+            // Clear any old waypoint process markers first
+            let mut clear_wp_processes = Marker::default();
+            clear_wp_processes.header.frame_id = "map".to_string();
+            clear_wp_processes.ns = format!("{}_waypoint_processes", robot_id);
+            clear_wp_processes.id = 0;
+            clear_wp_processes.action = Marker::DELETEALL as i32;
+            markers.push(clear_wp_processes);
 
             for (idx, wp) in plan.waypoints.iter().enumerate() {
-                if wp.arrival_action.body.is_empty() && wp.departure_action.body.is_empty() {
+                if wp.arrival_process.body.is_empty() && wp.departure_process.body.is_empty() {
                     continue;
                 }
 
                 let mut ring = Marker::default();
                 ring.header.frame_id = "map".to_string();
-                ring.ns = format!("{}_waypoint_actions", robot_id);
+                ring.ns = format!("{}_waypoint_processes", robot_id);
                 ring.id = 100 + (idx as i32) * 2;
                 ring.type_ = Marker::CYLINDER as i32;
                 ring.action = Marker::ADD as i32;
@@ -134,7 +134,7 @@ impl VisualizerServer {
 
                 let mut label = Marker::default();
                 label.header.frame_id = "map".to_string();
-                label.ns = format!("{}_waypoint_actions", robot_id);
+                label.ns = format!("{}_waypoint_processes", robot_id);
                 label.id = 100 + (idx as i32) * 2 + 1;
                 label.type_ = Marker::TEXT_VIEW_FACING as i32;
                 label.action = Marker::ADD as i32;
@@ -148,15 +148,15 @@ impl VisualizerServer {
                 label.color.b = 0.2;
                 label.color.a = 1.0;
                 label.text = match (
-                    !wp.arrival_action.body.is_empty(),
-                    !wp.departure_action.body.is_empty(),
+                    !wp.arrival_process.body.is_empty(),
+                    !wp.departure_process.body.is_empty(),
                 ) {
                     (true, true) => format!(
                         "wp {}: arr={} | dep={}",
-                        idx, wp.arrival_action.body, wp.departure_action.body
+                        idx, wp.arrival_process.body, wp.departure_process.body
                     ),
-                    (true, false) => format!("wp {}: arr={}", idx, wp.arrival_action.body),
-                    (false, true) => format!("wp {}: dep={}", idx, wp.departure_action.body),
+                    (true, false) => format!("wp {}: arr={}", idx, wp.arrival_process.body),
+                    (false, true) => format!("wp {}: dep={}", idx, wp.departure_process.body),
                     (false, false) => String::new(),
                 };
                 markers.push(label);
@@ -221,64 +221,68 @@ impl VisualizerServer {
                 "waiting".to_string()
             };
 
-            let (action_line, r, g, b, halo_scale) = if let Some(ap) = &state.last_action_progress {
-                let phase_str = if ap.action_id.phase == ActionId::PHASE_ARRIVAL {
+            let (process_line, r, g, b, halo_scale) = if let Some(pp) = &state.last_process_progress
+            {
+                let phase_str = if pp.process_id.phase == ProcessId::PHASE_ARRIVAL {
                     "ARRIVAL"
-                } else if ap.action_id.phase == ActionId::PHASE_DEPARTURE {
+                } else if pp.process_id.phase == ProcessId::PHASE_DEPARTURE {
                     "DEPARTURE"
                 } else {
-                    "ACTION"
+                    "PROCESS"
                 };
-                let act_spec = state
-                    .last_action
+                let proc_spec = state
+                    .last_process
                     .as_ref()
-                    .filter(|a| {
-                        a.action_id.waypoint_id == ap.action_id.waypoint_id
-                            && a.action_id.phase == ap.action_id.phase
+                    .filter(|p| {
+                        p.process_id.waypoint_id == pp.process_id.waypoint_id
+                            && p.process_id.phase == pp.process_id.phase
                     })
-                    .map(|a| a.process.body.as_str())
-                    .unwrap_or("action");
+                    .map(|p| p.spec.body.as_str())
+                    .unwrap_or("process");
 
-                match ap.status {
-                    ActionProgress::STATUS_RUNNING => (
+                match pp.status {
+                    ProcessProgress::STATUS_RUNNING => (
                         format!(
-                            "ACTION RUNNING [{}]: {} (wp {})",
-                            phase_str, act_spec, ap.action_id.waypoint_id
+                            "PROCESS RUNNING [{}]: {} (wp {})",
+                            phase_str, proc_spec, pp.process_id.waypoint_id
                         ),
                         1.0f32,
                         0.88f32,
                         0.0f32,
                         0.95f64,
                     ),
-                    ActionProgress::STATUS_SUCCEEDED => (
+                    ProcessProgress::STATUS_SUCCEEDED => (
                         format!(
-                            "LAST ACTION DONE [{}]: {} (wp {})",
-                            phase_str, act_spec, ap.action_id.waypoint_id
+                            "LAST PROCESS DONE [{}]: {} (wp {})",
+                            phase_str, proc_spec, pp.process_id.waypoint_id
                         ),
                         0.1f32,
                         1.0f32,
                         0.45f32,
                         0.65f64,
                     ),
-                    ActionProgress::STATUS_FAILED => {
+                    ProcessProgress::STATUS_FAILED => {
                         let err_msg = state
-                            .last_action_error
+                            .last_process_error
                             .as_ref()
-                            .filter(|e| e.action_id == ap.action_id)
+                            .filter(|e| e.process_id == pp.process_id)
                             .map(|e| e.error.message.as_str())
                             .unwrap_or("failed");
                         (
-                            format!("ACTION FAILED [{}]: {} ({})", phase_str, act_spec, err_msg),
+                            format!(
+                                "PROCESS FAILED [{}]: {} ({})",
+                                phase_str, proc_spec, err_msg
+                            ),
                             1.0f32,
                             0.2f32,
                             0.2f32,
                             0.95f64,
                         )
                     }
-                    _ => ("ACTION: IDLE".to_string(), 0.2f32, 0.9f32, 1.0f32, 0.65f64),
+                    _ => ("PROCESS: IDLE".to_string(), 0.2f32, 0.9f32, 1.0f32, 0.65f64),
                 }
             } else {
-                ("ACTION: NONE".to_string(), 0.2f32, 0.9f32, 1.0f32, 0.65f64)
+                ("PROCESS: NONE".to_string(), 0.2f32, 0.9f32, 1.0f32, 0.65f64)
             };
 
             // Status halo cylinder beneath robot
@@ -317,7 +321,10 @@ impl VisualizerServer {
             robot_text.color.g = g;
             robot_text.color.b = b;
             robot_text.color.a = 1.0;
-            robot_text.text = format!("[{}] {} | {}\n{}", robot_id, mode_str, wp_info, action_line);
+            robot_text.text = format!(
+                "[{}] {} | {}\n{}",
+                robot_id, mode_str, wp_info, process_line
+            );
             markers.push(robot_text);
 
             // Top-of-map HUD status banner so it is always readable at a fixed location
@@ -342,7 +349,10 @@ impl VisualizerServer {
             hud_text.color.g = g;
             hud_text.color.b = b;
             hud_text.color.a = 1.0;
-            hud_text.text = format!("{}: {} ({}) | {}", robot_id, mode_str, wp_info, action_line);
+            hud_text.text = format!(
+                "{}: {} ({}) | {}",
+                robot_id, mode_str, wp_info, process_line
+            );
             markers.push(hud_text);
         }
 
@@ -394,15 +404,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let id_for_plan = robot_id.to_string();
                 let id_for_sz = robot_id.to_string();
                 let id_for_prog = robot_id.to_string();
-                let id_for_act = robot_id.to_string();
-                let id_for_act_prog = robot_id.to_string();
+                let id_for_proc = robot_id.to_string();
+                let id_for_proc_prog = robot_id.to_string();
 
                 let plan_topic = format!("{}/plan", robot_id);
                 let safe_zone_topic = format!("{}/plan/safe_zone", robot_id);
                 let progress_topic = format!("{}/plan/progress", robot_id);
-                let action_topic = format!("{}/plan/action", robot_id);
-                let action_progress_topic = format!("{}/plan/action/progress", robot_id);
-                let action_error_topic = format!("{}/plan/action/error", robot_id);
+                let process_topic = format!("{}/plan/process", robot_id);
+                let process_progress_topic = format!("{}/plan/process/progress", robot_id);
+                let process_error_topic = format!("{}/plan/process/error", robot_id);
 
                 let plan_sub = match server.visualizer_worker.create_subscription::<Plan, _>(
                     plan_topic.as_str().transient_local().reliable(),
@@ -466,19 +476,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     };
 
-                let action_sub = match server.visualizer_worker.create_subscription::<Action, _>(
-                    action_topic.as_str().transient_local().reliable(),
-                    move |vs: &mut VisualizerServer, msg: Action| {
-                        let entry = vs.states.entry(id_for_act.clone()).or_default();
-                        entry.last_action = Some(msg);
-                        vs.publish_robot_markers(&id_for_act);
+                let process_sub = match server.visualizer_worker.create_subscription::<Process, _>(
+                    process_topic.as_str().transient_local().reliable(),
+                    move |vs: &mut VisualizerServer, msg: Process| {
+                        let entry = vs.states.entry(id_for_proc.clone()).or_default();
+                        entry.last_process = Some(msg);
+                        vs.publish_robot_markers(&id_for_proc);
                     },
                 ) {
                     Ok(sub) => sub,
                     Err(err) => {
                         rclrs::log_error!(
                             server.node.logger(),
-                            "Failed to create action subscription for {}: {:?}",
+                            "Failed to create process subscription for {}: {:?}",
                             robot_id,
                             err
                         );
@@ -486,21 +496,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
-                let action_progress_sub = match server
+                let process_progress_sub = match server
                     .visualizer_worker
-                    .create_subscription::<ActionProgress, _>(
-                        action_progress_topic.as_str().transient_local().reliable(),
-                        move |vs: &mut VisualizerServer, msg: ActionProgress| {
-                            let entry = vs.states.entry(id_for_act_prog.clone()).or_default();
-                            entry.last_action_progress = Some(msg);
-                            vs.publish_robot_markers(&id_for_act_prog);
+                    .create_subscription::<ProcessProgress, _>(
+                        process_progress_topic.as_str().transient_local().reliable(),
+                        move |vs: &mut VisualizerServer, msg: ProcessProgress| {
+                            let entry = vs.states.entry(id_for_proc_prog.clone()).or_default();
+                            entry.last_process_progress = Some(msg);
+                            vs.publish_robot_markers(&id_for_proc_prog);
                         },
                     ) {
                     Ok(sub) => sub,
                     Err(err) => {
                         rclrs::log_error!(
                             server.node.logger(),
-                            "Failed to create action_progress subscription for {}: {:?}",
+                            "Failed to create process_progress subscription for {}: {:?}",
                             robot_id,
                             err
                         );
@@ -508,21 +518,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
-                let r_id_act_err = robot_id.to_string();
-                let action_error_sub = match server
+                let r_id_proc_err = robot_id.to_string();
+                let process_error_sub = match server
                     .visualizer_worker
-                    .create_subscription::<ActionError, _>(
-                        action_error_topic.as_str().transient_local().reliable(),
-                        move |vs: &mut VisualizerServer, msg: ActionError| {
-                            let entry = vs.states.entry(r_id_act_err.clone()).or_default();
-                            entry.last_action_error = Some(msg);
+                    .create_subscription::<ProcessError, _>(
+                        process_error_topic.as_str().transient_local().reliable(),
+                        move |vs: &mut VisualizerServer, msg: ProcessError| {
+                            let entry = vs.states.entry(r_id_proc_err.clone()).or_default();
+                            entry.last_process_error = Some(msg);
                         },
                     ) {
                     Ok(sub) => sub,
                     Err(e) => {
                         rclrs::log_error!(
                             server.node.logger(),
-                            "Failed to create action_error subscription for {}: {:?}",
+                            "Failed to create process_error subscription for {}: {:?}",
                             robot_id,
                             e
                         );
@@ -536,9 +546,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _plan_subscription: plan_sub,
                         _safe_zone_sub: safe_zone_sub,
                         _progress_sub: progress_sub,
-                        _action_sub: action_sub,
-                        _action_progress_sub: action_progress_sub,
-                        _action_error_sub: action_error_sub,
+                        _process_sub: process_sub,
+                        _process_progress_sub: process_progress_sub,
+                        _process_error_sub: process_error_sub,
                     },
                 );
             }

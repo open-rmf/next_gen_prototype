@@ -24,13 +24,13 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rmf_prototype_msgs.msg import (
-    Action,
-    ActionId,
-    ActionProgress,
     DestinationConstraints,
     DestinationGoal,
     GraphElementKey,
     Process,
+    ProcessId,
+    ProcessProgress,
+    ProcessSpec,
     Progress,
     Region,
     SafeZone,
@@ -47,10 +47,10 @@ def make_destination_goal(
     yaw: float,
     seed: int,
     node_name: str | None = None,
-    arrival_action: str = '',
-    departure_action: str = '',
+    arrival_process: str = '',
+    departure_process: str = '',
 ):
-    """Build a DestinationGoal message for a point target (and optional TargetNode/actions)."""
+    """Build a DestinationGoal message for a point target (and optional TargetNode/processes)."""
     goal = DestinationGoal()
     constraints = DestinationConstraints()
     target_region = TargetRegion()
@@ -66,13 +66,13 @@ def make_destination_goal(
         target_node.key = GraphElementKey(name=[str(node_name)])
         target_node.orientations = [orientation]
         constraints.nodes = [target_node]
-    arr_body = str(arrival_action or '')
-    dep_body = str(departure_action or '')
-    constraints.arrival_action = Process(
+    arr_body = str(arrival_process or '')
+    dep_body = str(departure_process or '')
+    constraints.arrival_process = ProcessSpec(
         executor_type='crossflow' if arr_body else '',
         body=arr_body,
     )
-    constraints.departure_action = Process(
+    constraints.departure_process = ProcessSpec(
         executor_type='crossflow' if dep_body else '',
         body=dep_body,
     )
@@ -115,8 +115,8 @@ class CorridorSwapDemo(Node):
         self.map_ready = False
         self.status = {}
         self.safe_zones = {}
-        self.action_progress = {}
-        self.completed_round_actions = set()
+        self.process_progress = {}
+        self.completed_round_processes = set()
         self.nav2_active = set()
         self.nav2_state_futures = {}
 
@@ -162,17 +162,17 @@ class CorridorSwapDemo(Node):
             )
             self._robot_subs.append(
                 self.create_subscription(
-                    Action,
-                    f'/{robot_name}/plan/action',
-                    lambda msg, r=robot_name: self._on_action(r, msg),
+                    Process,
+                    f'/{robot_name}/plan/process',
+                    lambda msg, r=robot_name: self._on_process(r, msg),
                     qos,
                 )
             )
             self._robot_subs.append(
                 self.create_subscription(
-                    ActionProgress,
-                    f'/{robot_name}/plan/action/progress',
-                    lambda msg, r=robot_name: self._on_action_progress(r, msg),
+                    ProcessProgress,
+                    f'/{robot_name}/plan/process/progress',
+                    lambda msg, r=robot_name: self._on_process_progress(r, msg),
                     qos,
                 )
             )
@@ -192,46 +192,46 @@ class CorridorSwapDemo(Node):
     def _on_safe_zone(self, robot_name: str, msg: SafeZone):
         self.safe_zones[robot_name] = msg
 
-    def _on_action(self, robot_name: str, msg: Action):
+    def _on_process(self, robot_name: str, msg: Process):
         phase_str = (
             'ARRIVAL'
-            if msg.action_id.phase == ActionId.PHASE_ARRIVAL
+            if msg.process_id.phase == ProcessId.PHASE_ARRIVAL
             else 'DEPARTURE'
         )
         self.get_logger().info(
-            f'[ACTION] {robot_name} wp={msg.action_id.waypoint_id} '
-            f'phase={phase_str} executor="{msg.process.executor_type}" '
-            f'body="{msg.process.body}"'
+            f'[PROCESS] {robot_name} wp={msg.process_id.waypoint_id} '
+            f'phase={phase_str} executor="{msg.spec.executor_type}" '
+            f'body="{msg.spec.body}"'
         )
 
-    def _on_action_progress(self, robot_name: str, msg: ActionProgress):
-        self.action_progress[robot_name] = msg
-        if msg.status == ActionProgress.STATUS_SUCCEEDED:
-            self.completed_round_actions.add((robot_name, msg.action_id.phase))
+    def _on_process_progress(self, robot_name: str, msg: ProcessProgress):
+        self.process_progress[robot_name] = msg
+        if msg.status == ProcessProgress.STATUS_SUCCEEDED:
+            self.completed_round_processes.add((robot_name, msg.process_id.phase))
         phase_str = (
             'ARRIVAL'
-            if msg.action_id.phase == ActionId.PHASE_ARRIVAL
+            if msg.process_id.phase == ProcessId.PHASE_ARRIVAL
             else 'DEPARTURE'
         )
         status_map = {
-            ActionProgress.STATUS_RUNNING: 'RUNNING',
-            ActionProgress.STATUS_SUCCEEDED: 'SUCCEEDED',
-            ActionProgress.STATUS_FAILED: 'FAILED',
+            ProcessProgress.STATUS_RUNNING: 'RUNNING',
+            ProcessProgress.STATUS_SUCCEEDED: 'SUCCEEDED',
+            ProcessProgress.STATUS_FAILED: 'FAILED',
         }
         status_str = status_map.get(msg.status, f'UNKNOWN({msg.status})')
         self.get_logger().info(
-            f'[ACTION_PROGRESS] {robot_name} wp={msg.action_id.waypoint_id} '
+            f'[PROCESS_PROGRESS] {robot_name} wp={msg.process_id.waypoint_id} '
             f'phase={phase_str} status={status_str}'
         )
         if (
-            self.scenario == 'action_pass'
-            and self.state == 'waiting_for_action_running'
+            self.scenario == 'process_pass'
+            and self.state == 'waiting_for_process_running'
             and robot_name == 'robot0'
-            and msg.status == ActionProgress.STATUS_RUNNING
+            and msg.status == ProcessProgress.STATUS_RUNNING
         ):
             r1_target = self.active_targets.get('robot1', (3.0, 1.0, 0.0))
             self.get_logger().info(
-                'robot0 process action is RUNNING (replan blocked on robot0); '
+                'robot0 process is RUNNING (replan blocked on robot0); '
                 f'dispatching robot1 to pass -> ({r1_target[0]:.1f}, {r1_target[1]:.1f})'
             )
             self._publish_goal_for('robot1')
@@ -271,7 +271,7 @@ class CorridorSwapDemo(Node):
                 'robot1': (1.0, 1.0, 0.0),
             }
 
-        if self.scenario == 'action_pass':
+        if self.scenario == 'process_pass':
             if self.swap_round % 2 == 0:
                 return {
                     'robot0': (
@@ -357,8 +357,8 @@ class CorridorSwapDemo(Node):
         target = self.active_targets[robot_name]
         gx, gy, gyaw = target[0], target[1], target[2]
         node_name = target[3] if len(target) >= 4 else None
-        arrival_action = target[4] if len(target) >= 5 else ''
-        departure_action = target[5] if len(target) >= 6 else ''
+        arrival_process = target[4] if len(target) >= 5 else ''
+        departure_process = target[5] if len(target) >= 6 else ''
         self.seed_counter += 1
         goal = make_destination_goal(
             gx,
@@ -366,14 +366,14 @@ class CorridorSwapDemo(Node):
             gyaw,
             self.seed_counter,
             node_name=node_name,
-            arrival_action=arrival_action,
-            departure_action=departure_action,
+            arrival_process=arrival_process,
+            departure_process=departure_process,
         )
         self.goal_pubs[robot_name].publish(goal)
         self.get_logger().info(
             f'Published DestinationGoal for {robot_name} -> '
             f'({gx:.1f}, {gy:.1f}, yaw={gyaw:.2f}, node={node_name}, '
-            f'arrival="{arrival_action}", departure="{departure_action}")'
+            f'arrival="{arrival_process}", departure="{departure_process}")'
         )
 
     def _log_progress(self, now: float, d0: float, d1: float):
@@ -420,13 +420,13 @@ class CorridorSwapDemo(Node):
                     )
                 elif now - self.ready_since >= 2.0:
                     if (
-                        self.scenario == 'action_pass'
+                        self.scenario == 'process_pass'
                         and self.swap_round == 0
                         and abs(self.status['robot0'].pose.pose.position.x - 0.0) < 0.35
                     ):
                         self.swap_round = 1
-                    self.action_progress.clear()
-                    self.completed_round_actions.clear()
+                    self.process_progress.clear()
+                    self.completed_round_processes.clear()
                     self.active_targets = self._initial_targets()
                     self.retargeted = False
                     self.round_started_at = now
@@ -442,8 +442,8 @@ class CorridorSwapDemo(Node):
                             # Undock robot0 straight South to (-1, 1, -pi/2) before
                             # resetting to (0, 1, 0) and (-2, 1, 0).
                             self.state = 'waiting_for_undock'
-                    elif self.scenario == 'action_pass':
-                        self.state = 'waiting_for_action_running'
+                    elif self.scenario == 'process_pass':
+                        self.state = 'waiting_for_process_running'
                     elif self.second_robot_delay_sec > 0.0:
                         self.second_goal_due = (
                             now + self.second_robot_delay_sec
@@ -516,7 +516,7 @@ class CorridorSwapDemo(Node):
                 self.state = 'running_swap'
             return
 
-        if self.state == 'waiting_for_action_running':
+        if self.state == 'waiting_for_process_running':
             p0 = self.status['robot0'].pose.pose.position
             p1 = self.status['robot1'].pose.pose.position
             d0 = math.hypot(
@@ -558,30 +558,30 @@ class CorridorSwapDemo(Node):
             )
             self._log_progress(now, d0, d1)
 
-            actions_still_running = any(
-                ap.status == ActionProgress.STATUS_RUNNING
-                for ap in self.action_progress.values()
+            processes_still_running = any(
+                pp.status == ProcessProgress.STATUS_RUNNING
+                for pp in self.process_progress.values()
             )
-            all_expected_actions_done = True
+            all_expected_processes_done = True
             for r_name, target in self.active_targets.items():
-                arr_act = target[4] if len(target) >= 5 else ''
-                dep_act = target[5] if len(target) >= 6 else ''
+                arr_proc = target[4] if len(target) >= 5 else ''
+                dep_proc = target[5] if len(target) >= 6 else ''
                 if (
-                    arr_act
-                    and (r_name, ActionId.PHASE_ARRIVAL) not in self.completed_round_actions
+                    arr_proc
+                    and (r_name, ProcessId.PHASE_ARRIVAL) not in self.completed_round_processes
                 ):
-                    all_expected_actions_done = False
+                    all_expected_processes_done = False
                 if (
-                    dep_act
-                    and (r_name, ActionId.PHASE_DEPARTURE) not in self.completed_round_actions
+                    dep_proc
+                    and (r_name, ProcessId.PHASE_DEPARTURE) not in self.completed_round_processes
                 ):
-                    all_expected_actions_done = False
+                    all_expected_processes_done = False
 
             if (
                 d0 < self.goal_tolerance
                 and d1 < self.goal_tolerance
-                and not actions_still_running
-                and all_expected_actions_done
+                and not processes_still_running
+                and all_expected_processes_done
             ):
                 elapsed = now - self.round_started_at
                 if (

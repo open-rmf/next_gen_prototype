@@ -57,7 +57,7 @@ def generate_launch_description():
         'robot0={x: -1.0, y: 1.0, yaw: 1.5708}; '
         'robot1={x: -2.0, y: 1.0, yaw: 0.0}'
     )
-    default_action_pass_robots = (
+    default_process_pass_robots = (
         'robot0={x: -1.0, y: 1.0, yaw: 0.0}; '
         'robot1={x: -2.0, y: 1.0, yaw: 0.0}'
     )
@@ -86,9 +86,9 @@ def generate_launch_description():
     default_robots = PythonExpression([
         f'"{default_dock_pass_robots}" if "',
         scenario,
-        f'" == "dock_pass" else ("{default_action_pass_robots}" if "',
+        f'" == "dock_pass" else ("{default_process_pass_robots}" if "',
         scenario,
-        f'" == "action_pass" else ("{default_dock_rotate_pass_robots}" if "',
+        f'" == "process_pass" else ("{default_dock_rotate_pass_robots}" if "',
         scenario,
         f'" == "dock_rotate_pass" else "{default_swap_robots}"))',
     ])
@@ -199,14 +199,14 @@ def generate_launch_description():
             default_value='swap',
             description=(
                 'Corridor scenario to execute: '
-                'swap, dock_pass, dock_rotate_pass, action_pass, '
+                'swap, dock_pass, dock_rotate_pass, process_pass, '
                 'swap_then_new_goals, mid_swap_retarget, or none.'
             ),
             choices=[
                 'swap',
                 'dock_pass',
                 'dock_rotate_pass',
-                'action_pass',
+                'process_pass',
                 'swap_then_new_goals',
                 'mid_swap_retarget',
                 'none',

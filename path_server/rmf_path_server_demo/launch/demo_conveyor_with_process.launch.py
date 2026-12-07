@@ -22,7 +22,7 @@ from launch.substitutions import LaunchConfiguration
 
 
 def generate_launch_description():
-    """Launch the Nav2 + gz-sim environment and execute the process action + pass scenario."""
+    """Launch the Nav2 + gz-sim environment and execute the process + pass scenario."""
     demo_share = get_package_share_directory('rmf_path_server_demo')
     corridor_nav2_launch = os.path.join(
         demo_share, 'launch', 'demo_corridor_nav2.launch.py'
@@ -52,14 +52,14 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'scenario',
-            default_value='action_pass',
+            default_value='process_pass',
             description=(
                 'Corridor scenario to execute: '
-                'action_pass, swap, dock_pass, dock_rotate_pass, '
+                'process_pass, swap, dock_pass, dock_rotate_pass, '
                 'swap_then_new_goals, mid_swap_retarget, or none.'
             ),
             choices=[
-                'action_pass',
+                'process_pass',
                 'swap',
                 'dock_pass',
                 'dock_rotate_pass',

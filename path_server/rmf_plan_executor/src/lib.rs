@@ -34,9 +34,9 @@ use ros_env::nav2_msgs::msg::Costmap;
 use ros_env::nav_msgs::msg::OccupancyGrid;
 use ros_env::rmf_prototype_msgs;
 use ros_env::rmf_prototype_msgs::msg::{
-    Action, ActionError, ActionId, ActionProgress, DestinationConstraints, Error as RmfError, Plan,
-    PlanError, PlanId, PlanRelease, Process, Progress, SafeZone, SafeZoneId, TargetOrientation,
-    TrafficDependency,
+    DestinationConstraints, Error as RmfError, Plan, PlanError, PlanId, PlanRelease, Process,
+    ProcessError, ProcessId, ProcessProgress, ProcessSpec, Progress, SafeZone, SafeZoneId,
+    TargetOrientation, TrafficDependency,
 };
 use ros_env::std_msgs;
 use std::{
@@ -48,13 +48,13 @@ use std::{
 pub struct RobotState {
     pub radius: f32,
     pub latest_progress: Option<Progress>,
-    pub completed_actions: HashSet<(u64, u8)>,
-    pub active_action: Option<(u64, u8)>,
-    pub active_action_id: Option<ActionId>,
-    pub active_action_last_feedback: Option<Instant>,
-    pub active_action_timeout: Option<Duration>,
-    pub failed_action: Option<(u64, u8)>,
-    failed_action_had_details: bool,
+    pub completed_processes: HashSet<(u64, u8)>,
+    pub active_process: Option<(u64, u8)>,
+    pub active_process_id: Option<ProcessId>,
+    pub active_process_last_feedback: Option<Instant>,
+    pub active_process_timeout: Option<Duration>,
+    pub failed_process: Option<(u64, u8)>,
+    failed_process_had_details: bool,
     pub plan: Option<Plan>,
     pub reached_waypoint: usize,
     pub safe_zone_version: u64,
@@ -67,8 +67,8 @@ pub struct ExecutionStepOutput {
     pub plan_release: Option<PlanRelease>,
     pub safe_zone: Option<SafeZone>,
     pub plan_error: Option<PlanError>,
-    pub action: Option<Action>,
-    pub action_error: Option<ActionError>,
+    pub process: Option<Process>,
+    pub process_error: Option<ProcessError>,
 }
 
 const MAX_GRID_CELLS: usize = 4_000_000;
@@ -313,13 +313,13 @@ impl PlanExecutor {
                 RobotState {
                     radius,
                     latest_progress: None,
-                    completed_actions: HashSet::new(),
-                    active_action: None,
-                    active_action_id: None,
-                    active_action_last_feedback: None,
-                    active_action_timeout: None,
-                    failed_action: None,
-                    failed_action_had_details: false,
+                    completed_processes: HashSet::new(),
+                    active_process: None,
+                    active_process_id: None,
+                    active_process_last_feedback: None,
+                    active_process_timeout: None,
+                    failed_process: None,
+                    failed_process_had_details: false,
                     plan: None,
                     reached_waypoint: 0,
                     safe_zone_version: 0,
@@ -373,23 +373,23 @@ impl PlanExecutor {
                 {
                     let old_last = (prev_plan.waypoints.len() - 1) as u64;
                     let new_last = (msg.waypoints.len() - 1) as u64;
-                    for phase in [ActionId::PHASE_ARRIVAL, ActionId::PHASE_DEPARTURE] {
-                        if state.completed_actions.contains(&(old_last, phase)) {
+                    for phase in [ProcessId::PHASE_ARRIVAL, ProcessId::PHASE_DEPARTURE] {
+                        if state.completed_processes.contains(&(old_last, phase)) {
                             preserved_completed.insert((new_last, phase));
                         }
-                        if state.failed_action == Some((old_last, phase)) {
+                        if state.failed_process == Some((old_last, phase)) {
                             preserved_failed = Some((new_last, phase));
                         }
                     }
                 }
             }
-            state.completed_actions = preserved_completed;
-            state.active_action = None;
-            state.active_action_id = None;
-            state.active_action_last_feedback = None;
-            state.active_action_timeout = None;
-            state.failed_action = preserved_failed;
-            state.failed_action_had_details = preserved_failed.is_some();
+            state.completed_processes = preserved_completed;
+            state.active_process = None;
+            state.active_process_id = None;
+            state.active_process_last_feedback = None;
+            state.active_process_timeout = None;
+            state.failed_process = preserved_failed;
+            state.failed_process_had_details = preserved_failed.is_some();
         }
         state.plan = Some(msg);
         state.reached_waypoint = initial_reached;
@@ -545,55 +545,62 @@ impl PlanExecutor {
         }
     }
 
-    pub fn check_action_timeouts(&mut self) -> Vec<(String, ExecutionStepOutput)> {
-        self.check_action_timeouts_at(Instant::now())
+    pub fn check_process_timeouts(&mut self) -> Vec<(String, ExecutionStepOutput)> {
+        self.check_process_timeouts_at(Instant::now())
     }
 
-    pub fn check_action_timeouts_at(&mut self, now: Instant) -> Vec<(String, ExecutionStepOutput)> {
-        let mut timed_out: Vec<(String, ActionId, Duration)> = Vec::new();
+    pub fn check_process_timeouts_at(
+        &mut self,
+        now: Instant,
+    ) -> Vec<(String, ExecutionStepOutput)> {
+        let mut timed_out: Vec<(String, ProcessId, Duration)> = Vec::new();
         for (robot_id, state) in &self.active_robots {
-            if let (Some(action_id), Some(last_feedback), Some(timeout)) = (
-                &state.active_action_id,
-                state.active_action_last_feedback,
-                state.active_action_timeout,
+            if let (Some(process_id), Some(last_feedback), Some(timeout)) = (
+                &state.active_process_id,
+                state.active_process_last_feedback,
+                state.active_process_timeout,
             ) {
                 if now.duration_since(last_feedback) >= timeout {
-                    timed_out.push((robot_id.clone(), action_id.clone(), timeout));
+                    timed_out.push((robot_id.clone(), process_id.clone(), timeout));
                 }
             }
         }
 
         let mut results = Vec::new();
-        for (robot_id, action_id, timeout) in timed_out {
+        for (robot_id, process_id, timeout) in timed_out {
             let error = RmfError {
-                code: ActionError::CODE_PROGRESS_TIMEOUT,
+                code: ProcessError::CODE_PROGRESS_TIMEOUT,
                 message: format!(
-                    "No ActionProgress feedback received within {:.2}s for waypoint {} (phase {})",
+                    "No ProcessProgress feedback received within {:.2}s for waypoint {} (phase {})",
                     timeout.as_secs_f64(),
-                    action_id.waypoint_id,
-                    action_id.phase
+                    process_id.waypoint_id,
+                    process_id.phase
                 ),
                 parameters: String::new(),
             };
-            let action_error = ActionError {
+            let process_error = ProcessError {
                 error: error.clone(),
-                action_id: action_id.clone(),
+                process_id: process_id.clone(),
             };
-            let mut output = self.apply_action_failure(&robot_id, action_id, error, true);
-            output.action_error = Some(action_error);
+            let mut output = self.apply_process_failure(&robot_id, process_id, error, true);
+            output.process_error = Some(process_error);
             results.push((robot_id, output));
         }
         results
     }
 
-    pub fn handle_action_error(&mut self, robot_id: &str, msg: ActionError) -> ExecutionStepOutput {
-        self.apply_action_failure(robot_id, msg.action_id, msg.error, true)
-    }
-
-    pub fn handle_action_progress(
+    pub fn handle_process_error(
         &mut self,
         robot_id: &str,
-        msg: ActionProgress,
+        msg: ProcessError,
+    ) -> ExecutionStepOutput {
+        self.apply_process_failure(robot_id, msg.process_id, msg.error, true)
+    }
+
+    pub fn handle_process_progress(
+        &mut self,
+        robot_id: &str,
+        msg: ProcessProgress,
     ) -> ExecutionStepOutput {
         let nav_progress = {
             let Some(state) = self.active_robots.get_mut(robot_id) else {
@@ -602,37 +609,38 @@ impl PlanExecutor {
             let Some(plan) = &state.plan else {
                 return ExecutionStepOutput::default();
             };
-            if plan.plan_id != msg.action_id.plan_id {
+            if plan.plan_id != msg.process_id.plan_id {
                 return ExecutionStepOutput::default();
             }
-            let key = (msg.action_id.waypoint_id, msg.action_id.phase);
+            let key = (msg.process_id.waypoint_id, msg.process_id.phase);
             match msg.status {
-                ActionProgress::STATUS_RUNNING => {
-                    state.active_action = Some(key);
-                    state.active_action_id = Some(msg.action_id);
-                    state.active_action_last_feedback = Some(Instant::now());
+                ProcessProgress::STATUS_RUNNING => {
+                    state.active_process = Some(key);
+                    state.active_process_id = Some(msg.process_id);
+                    state.active_process_last_feedback = Some(Instant::now());
                     return ExecutionStepOutput::default();
                 }
-                ActionProgress::STATUS_SUCCEEDED => {
-                    state.completed_actions.insert(key);
-                    if state.active_action == Some(key) {
-                        state.active_action = None;
-                        state.active_action_id = None;
-                        state.active_action_last_feedback = None;
-                        state.active_action_timeout = None;
+                ProcessProgress::STATUS_SUCCEEDED => {
+                    state.completed_processes.insert(key);
+                    if state.active_process == Some(key) {
+                        state.active_process = None;
+                        state.active_process_id = None;
+                        state.active_process_last_feedback = None;
+                        state.active_process_timeout = None;
                     }
                     state.latest_progress.clone()
                 }
-                ActionProgress::STATUS_FAILED => {
-                    if state.failed_action == Some(key) || state.completed_actions.contains(&key) {
+                ProcessProgress::STATUS_FAILED => {
+                    if state.failed_process == Some(key) || state.completed_processes.contains(&key)
+                    {
                         return ExecutionStepOutput::default();
                     }
-                    return self.apply_action_failure(
+                    return self.apply_process_failure(
                         robot_id,
-                        msg.action_id,
+                        msg.process_id,
                         RmfError {
-                            code: ActionError::CODE_EXECUTION_FAILED,
-                            message: "Process action failed".to_string(),
+                            code: ProcessError::CODE_EXECUTION_FAILED,
+                            message: "Process failed".to_string(),
                             parameters: String::new(),
                         },
                         false,
@@ -648,14 +656,14 @@ impl PlanExecutor {
         }
     }
 
-    fn apply_action_failure(
+    fn apply_process_failure(
         &mut self,
         robot_id: &str,
-        action_id: ActionId,
+        process_id: ProcessId,
         error: RmfError,
         has_details: bool,
     ) -> ExecutionStepOutput {
-        let key = (action_id.waypoint_id, action_id.phase);
+        let key = (process_id.waypoint_id, process_id.phase);
         let (policy, nav_progress) = {
             let Some(state) = self.active_robots.get_mut(robot_id) else {
                 return ExecutionStepOutput::default();
@@ -663,57 +671,57 @@ impl PlanExecutor {
             let Some(plan) = &state.plan else {
                 return ExecutionStepOutput::default();
             };
-            if plan.plan_id != action_id.plan_id {
+            if plan.plan_id != process_id.plan_id {
                 return ExecutionStepOutput::default();
             }
-            if state.completed_actions.contains(&key) {
+            if state.completed_processes.contains(&key) {
                 return ExecutionStepOutput::default();
             }
-            if state.failed_action == Some(key) {
-                if !has_details || state.failed_action_had_details {
+            if state.failed_process == Some(key) {
+                if !has_details || state.failed_process_had_details {
                     return ExecutionStepOutput::default();
                 }
-                // A generic STATUS_FAILED arrived before the detailed ActionError;
+                // A generic STATUS_FAILED arrived before the detailed ProcessError;
                 // upgrade the latched PlanError with the structured error details.
-                state.failed_action_had_details = true;
+                state.failed_process_had_details = true;
                 return ExecutionStepOutput {
                     plan_error: Some(PlanError {
                         error,
-                        plan_id: action_id.plan_id,
+                        plan_id: process_id.plan_id,
                     }),
                     ..Default::default()
                 };
             }
             let policy = plan
                 .waypoints
-                .get(action_id.waypoint_id as usize)
+                .get(process_id.waypoint_id as usize)
                 .map(|wp| {
-                    if action_id.phase == ActionId::PHASE_ARRIVAL {
-                        wp.arrival_action.on_error
+                    if process_id.phase == ProcessId::PHASE_ARRIVAL {
+                        wp.arrival_process.on_error
                     } else {
-                        wp.departure_action.on_error
+                        wp.departure_process.on_error
                     }
                 })
-                .unwrap_or(Process::ON_ERROR_CANCEL_TRAJECTORY);
+                .unwrap_or(ProcessSpec::ON_ERROR_CANCEL_TRAJECTORY);
 
-            if state.active_action == Some(key) {
-                state.active_action = None;
-                state.active_action_id = None;
-                state.active_action_last_feedback = None;
-                state.active_action_timeout = None;
+            if state.active_process == Some(key) {
+                state.active_process = None;
+                state.active_process_id = None;
+                state.active_process_last_feedback = None;
+                state.active_process_timeout = None;
             }
 
-            if policy == Process::ON_ERROR_CONTINUE {
-                state.completed_actions.insert(key);
+            if policy == ProcessSpec::ON_ERROR_CONTINUE {
+                state.completed_processes.insert(key);
                 (policy, state.latest_progress.clone())
             } else {
-                state.failed_action = Some(key);
-                state.failed_action_had_details = has_details;
+                state.failed_process = Some(key);
+                state.failed_process_had_details = has_details;
                 (policy, None)
             }
         };
 
-        if policy == Process::ON_ERROR_CONTINUE {
+        if policy == ProcessSpec::ON_ERROR_CONTINUE {
             if let Some(progress) = nav_progress {
                 self.handle_progress(robot_id, progress).unwrap_or_default()
             } else {
@@ -724,7 +732,7 @@ impl PlanExecutor {
             ExecutionStepOutput {
                 plan_error: Some(PlanError {
                     error,
-                    plan_id: action_id.plan_id,
+                    plan_id: process_id.plan_id,
                 }),
                 ..Default::default()
             }
@@ -773,14 +781,14 @@ impl PlanExecutor {
                         && state.reached_waypoint == last_idx
                         && (msg.reached_waypoint as usize) >= last_idx
                         && plan.waypoints.get(last_idx).is_some_and(|wp| {
-                            let arrival_done = wp.arrival_action.body.is_empty()
+                            let arrival_done = wp.arrival_process.body.is_empty()
                                 || state
-                                    .completed_actions
-                                    .contains(&(last_idx as u64, ActionId::PHASE_ARRIVAL));
-                            let departure_done = wp.departure_action.body.is_empty()
+                                    .completed_processes
+                                    .contains(&(last_idx as u64, ProcessId::PHASE_ARRIVAL));
+                            let departure_done = wp.departure_process.body.is_empty()
                                 || state
-                                    .completed_actions
-                                    .contains(&(last_idx as u64, ActionId::PHASE_DEPARTURE));
+                                    .completed_processes
+                                    .contains(&(last_idx as u64, ProcessId::PHASE_DEPARTURE));
                             arrival_done
                                 && departure_done
                                 && (last_idx > 0
@@ -807,8 +815,8 @@ impl PlanExecutor {
                 plan_release: None,
                 safe_zone: None,
                 plan_error,
-                action: None,
-                action_error: None,
+                process: None,
+                process_error: None,
             });
         }
 
@@ -825,7 +833,7 @@ impl PlanExecutor {
             }
         }
 
-        // 1. Calculate PlanRelease and pending waypoint Action
+        // 1. Calculate PlanRelease and pending waypoint Process
         let robot_state = self
             .active_robots
             .get(robot_id)
@@ -844,7 +852,7 @@ impl PlanExecutor {
             .map(|w| w.trajectory_index)
             .unwrap_or(0);
 
-        let mut pending_action: Option<Action> = None;
+        let mut pending_process: Option<Process> = None;
         let mut released_wp_idx = curr_wp_idx;
         while released_wp_idx < plan.waypoints.len() {
             let wp = &plan.waypoints[released_wp_idx];
@@ -855,29 +863,29 @@ impl PlanExecutor {
                         .regions
                         .iter()
                         .any(|r| r.orientations.iter().any(is_constrained_orientation))
-                    || !wp.arrival_action.body.is_empty()
-                    || !wp.departure_action.body.is_empty())
+                    || !wp.arrival_process.body.is_empty()
+                    || !wp.departure_process.body.is_empty())
             {
                 break;
             }
 
-            if !wp.arrival_action.body.is_empty()
+            if !wp.arrival_process.body.is_empty()
                 && !robot_state
-                    .completed_actions
-                    .contains(&(released_wp_idx as u64, ActionId::PHASE_ARRIVAL))
+                    .completed_processes
+                    .contains(&(released_wp_idx as u64, ProcessId::PHASE_ARRIVAL))
             {
                 if released_wp_idx == curr_wp_idx
-                    && robot_state.failed_action
-                        != Some((released_wp_idx as u64, ActionId::PHASE_ARRIVAL))
+                    && robot_state.failed_process
+                        != Some((released_wp_idx as u64, ProcessId::PHASE_ARRIVAL))
                 {
-                    pending_action = Some(Action {
-                        action_id: ActionId {
+                    pending_process = Some(Process {
+                        process_id: ProcessId {
                             plan_id: plan.plan_id.clone(),
                             waypoint_id: released_wp_idx as u64,
-                            phase: ActionId::PHASE_ARRIVAL,
-                            action_version: 0,
+                            phase: ProcessId::PHASE_ARRIVAL,
+                            process_version: 0,
                         },
-                        process: wp.arrival_action.clone(),
+                        spec: wp.arrival_process.clone(),
                     });
                 }
                 break;
@@ -894,23 +902,23 @@ impl PlanExecutor {
                 break;
             }
 
-            if !wp.departure_action.body.is_empty()
+            if !wp.departure_process.body.is_empty()
                 && !robot_state
-                    .completed_actions
-                    .contains(&(released_wp_idx as u64, ActionId::PHASE_DEPARTURE))
+                    .completed_processes
+                    .contains(&(released_wp_idx as u64, ProcessId::PHASE_DEPARTURE))
             {
                 if released_wp_idx == curr_wp_idx
-                    && robot_state.failed_action
-                        != Some((released_wp_idx as u64, ActionId::PHASE_DEPARTURE))
+                    && robot_state.failed_process
+                        != Some((released_wp_idx as u64, ProcessId::PHASE_DEPARTURE))
                 {
-                    pending_action = Some(Action {
-                        action_id: ActionId {
+                    pending_process = Some(Process {
+                        process_id: ProcessId {
                             plan_id: plan.plan_id.clone(),
                             waypoint_id: released_wp_idx as u64,
-                            phase: ActionId::PHASE_DEPARTURE,
-                            action_version: 0,
+                            phase: ProcessId::PHASE_DEPARTURE,
+                            process_version: 0,
                         },
-                        process: wp.departure_action.clone(),
+                        spec: wp.departure_process.clone(),
                     });
                 }
                 break;
@@ -928,25 +936,25 @@ impl PlanExecutor {
             plan_id: plan.plan_id.clone(),
         };
 
-        let emitted_action = if let Some(act) = pending_action {
-            let key = (act.action_id.waypoint_id, act.action_id.phase);
+        let emitted_process = if let Some(proc_msg) = pending_process {
+            let key = (proc_msg.process_id.waypoint_id, proc_msg.process_id.phase);
             let state = self.active_robots.get_mut(robot_id).unwrap();
-            if state.active_action != Some(key) {
-                state.active_action = Some(key);
-                state.active_action_id = Some(act.action_id.clone());
-                state.active_action_last_feedback = Some(Instant::now());
-                state.active_action_timeout = if act.process.progress_timeout.sec > 0
-                    || (act.process.progress_timeout.sec == 0
-                        && act.process.progress_timeout.nanosec > 0)
+            if state.active_process != Some(key) {
+                state.active_process = Some(key);
+                state.active_process_id = Some(proc_msg.process_id.clone());
+                state.active_process_last_feedback = Some(Instant::now());
+                state.active_process_timeout = if proc_msg.spec.progress_timeout.sec > 0
+                    || (proc_msg.spec.progress_timeout.sec == 0
+                        && proc_msg.spec.progress_timeout.nanosec > 0)
                 {
                     Some(Duration::new(
-                        act.process.progress_timeout.sec as u64,
-                        act.process.progress_timeout.nanosec,
+                        proc_msg.spec.progress_timeout.sec as u64,
+                        proc_msg.spec.progress_timeout.nanosec,
                     ))
                 } else {
                     None
                 };
-                Some(act)
+                Some(proc_msg)
             } else {
                 None
             }
@@ -1086,8 +1094,8 @@ impl PlanExecutor {
                 plan_release: Some(plan_release),
                 safe_zone: None,
                 plan_error,
-                action: emitted_action,
-                action_error: None,
+                process: emitted_process,
+                process_error: None,
             });
         };
         let mut positions = allocation_field
@@ -1182,8 +1190,8 @@ impl PlanExecutor {
             plan_release: Some(plan_release),
             safe_zone: Some(safe_zone),
             plan_error,
-            action: emitted_action,
-            action_error: None,
+            process: emitted_process,
+            process_error: None,
         })
     }
 
@@ -2331,8 +2339,8 @@ mod tests {
     }
 
     #[test]
-    fn test_arrival_and_departure_actions_gated_with_blockers_and_action_progress() {
-        use ros_env::rmf_prototype_msgs::msg::{ActionId, ActionProgress, Process};
+    fn test_arrival_and_departure_processes_gated_with_blockers_and_process_progress() {
+        use ros_env::rmf_prototype_msgs::msg::{ProcessId, ProcessProgress, ProcessSpec};
 
         let mut plan_executor = PlanExecutor::new();
         plan_executor.handle_robot_added("robot_1", 0.5);
@@ -2346,8 +2354,8 @@ mod tests {
         plan_r1.plan_id.destination_session.uuid = [1; 16];
         let plan_r1_id = plan_r1.plan_id.clone();
 
-        // wp 1 has arrival_action, a departure_blocker on robot_2, and departure_action
-        plan_r1.waypoints[1].arrival_action = Process {
+        // wp 1 has arrival_process, a departure_blocker on robot_2, and departure_process
+        plan_r1.waypoints[1].arrival_process = ProcessSpec {
             executor_type: "crossflow".to_string(),
             body: "wait:1.0".to_string(),
             interruptible: false,
@@ -2358,14 +2366,14 @@ mod tests {
             plan_id: plan_r2_id.clone(),
             required_progress: 1.0,
         }];
-        plan_r1.waypoints[1].departure_action = Process {
+        plan_r1.waypoints[1].departure_process = ProcessSpec {
             executor_type: "crossflow".to_string(),
             body: "open_door".to_string(),
             interruptible: false,
             ..Default::default()
         };
-        // Final wp 2 also has a departure_action (cleanup)
-        plan_r1.waypoints[2].departure_action = Process {
+        // Final wp 2 also has a departure_process (cleanup)
+        plan_r1.waypoints[2].departure_process = ProcessSpec {
             executor_type: "crossflow".to_string(),
             body: "close_door".to_string(),
             interruptible: false,
@@ -2381,7 +2389,7 @@ mod tests {
             )
             .unwrap();
 
-        // 1. At wp 0, robot_1 is released up to wp 1, no Action emitted yet
+        // 1. At wp 0, robot_1 is released up to wp 1, no Process emitted yet
         let out0 = plan_executor
             .handle_progress(
                 "robot_1",
@@ -2389,9 +2397,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out0.plan_release.unwrap().waypoint_id, 1);
-        assert!(out0.action.is_none());
+        assert!(out0.process.is_none());
 
-        // 2. When robot_1 arrives at wp 1, PHASE_ARRIVAL Action is emitted immediately
+        // 2. When robot_1 arrives at wp 1, PHASE_ARRIVAL Process is emitted immediately
         //    (even though robot_2's departure_blocker is not satisfied yet!)
         let out_arr = plan_executor
             .handle_progress(
@@ -2400,38 +2408,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out_arr.plan_release.unwrap().waypoint_id, 1);
-        let arr_action = out_arr
-            .action
-            .expect("Expected PHASE_ARRIVAL action at wp 1");
-        assert_eq!(arr_action.action_id.waypoint_id, 1);
-        assert_eq!(arr_action.action_id.phase, ActionId::PHASE_ARRIVAL);
-        assert_eq!(arr_action.process.body, "wait:1.0");
+        let arr_process = out_arr
+            .process
+            .expect("Expected PHASE_ARRIVAL process at wp 1");
+        assert_eq!(arr_process.process_id.waypoint_id, 1);
+        assert_eq!(arr_process.process_id.phase, ProcessId::PHASE_ARRIVAL);
+        assert_eq!(arr_process.spec.body, "wait:1.0");
 
-        // Duplicate progress ticks while PHASE_ARRIVAL is running do not re-emit the Action
+        // Duplicate progress ticks while PHASE_ARRIVAL is running do not re-emit the Process
         let out_dup = plan_executor
             .handle_progress(
                 "robot_1",
                 progress_with_progress(1.0, 0.0, &plan_r1_id, 1, 1.0),
             )
             .unwrap();
-        assert!(out_dup.action.is_none());
+        assert!(out_dup.process.is_none());
 
         // 3. Process executor finishes PHASE_ARRIVAL while robot_2 is still at wp 0:
         //    robot_1 stays held at wp 1 and PHASE_DEPARTURE is NOT emitted yet because of the blocker
-        let out_arr_done = plan_executor.handle_action_progress(
+        let out_arr_done = plan_executor.handle_process_progress(
             "robot_1",
-            ActionProgress {
-                action_id: ActionId {
+            ProcessProgress {
+                process_id: ProcessId {
                     plan_id: plan_r1_id.clone(),
                     waypoint_id: 1,
-                    phase: ActionId::PHASE_ARRIVAL,
-                    action_version: 0,
+                    phase: ProcessId::PHASE_ARRIVAL,
+                    process_version: 0,
                 },
-                status: ActionProgress::STATUS_SUCCEEDED,
+                status: ProcessProgress::STATUS_SUCCEEDED,
             },
         );
         assert_eq!(out_arr_done.plan_release.unwrap().waypoint_id, 1);
-        assert!(out_arr_done.action.is_none());
+        assert!(out_arr_done.process.is_none());
 
         // 4. Now robot_2 reaches progress 1.0 -> robot_1's departure_blocker is satisfied,
         //    so robot_1's next tick emits PHASE_DEPARTURE ("open_door") while still holding PlanRelease at 1
@@ -2448,75 +2456,77 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out_dep.plan_release.unwrap().waypoint_id, 1);
-        let dep_action = out_dep
-            .action
-            .expect("Expected PHASE_DEPARTURE action at wp 1");
-        assert_eq!(dep_action.action_id.waypoint_id, 1);
-        assert_eq!(dep_action.action_id.phase, ActionId::PHASE_DEPARTURE);
-        assert_eq!(dep_action.process.body, "open_door");
+        let dep_process = out_dep
+            .process
+            .expect("Expected PHASE_DEPARTURE process at wp 1");
+        assert_eq!(dep_process.process_id.waypoint_id, 1);
+        assert_eq!(dep_process.process_id.phase, ProcessId::PHASE_DEPARTURE);
+        assert_eq!(dep_process.spec.body, "open_door");
 
         // 5. Process executor finishes PHASE_DEPARTURE at wp 1 -> PlanRelease immediately advances to wp 2!
-        let out_dep_done = plan_executor.handle_action_progress(
+        let out_dep_done = plan_executor.handle_process_progress(
             "robot_1",
-            ActionProgress {
-                action_id: ActionId {
+            ProcessProgress {
+                process_id: ProcessId {
                     plan_id: plan_r1_id.clone(),
                     waypoint_id: 1,
-                    phase: ActionId::PHASE_DEPARTURE,
-                    action_version: 0,
+                    phase: ProcessId::PHASE_DEPARTURE,
+                    process_version: 0,
                 },
-                status: ActionProgress::STATUS_SUCCEEDED,
+                status: ProcessProgress::STATUS_SUCCEEDED,
             },
         );
         assert_eq!(out_dep_done.plan_release.unwrap().waypoint_id, 2);
 
-        // 6. When robot_1 arrives at final wp 2, its final departure_action ("close_door") is emitted
+        // 6. When robot_1 arrives at final wp 2, its final departure_process ("close_door") is emitted
         let out_final = plan_executor
             .handle_progress(
                 "robot_1",
                 progress_with_progress(2.0, 0.0, &plan_r1_id, 2, 2.0),
             )
             .unwrap();
-        let final_action = out_final
-            .action
-            .expect("Expected PHASE_DEPARTURE action on final wp 2");
-        assert_eq!(final_action.action_id.waypoint_id, 2);
-        assert_eq!(final_action.action_id.phase, ActionId::PHASE_DEPARTURE);
-        assert_eq!(final_action.process.body, "close_door");
+        let final_process = out_final
+            .process
+            .expect("Expected PHASE_DEPARTURE process on final wp 2");
+        assert_eq!(final_process.process_id.waypoint_id, 2);
+        assert_eq!(final_process.process_id.phase, ProcessId::PHASE_DEPARTURE);
+        assert_eq!(final_process.spec.body, "close_door");
     }
 
     #[test]
     fn test_process_on_error_recovery_policies() {
-        use ros_env::rmf_prototype_msgs::msg::{ActionError, ActionId, Error as RmfError, Process};
-        let make_err = |plan_id: &PlanId, wp: u64, phase: u8| ActionError {
+        use ros_env::rmf_prototype_msgs::msg::{
+            Error as RmfError, ProcessError, ProcessId, ProcessSpec,
+        };
+        let make_err = |plan_id: &PlanId, wp: u64, phase: u8| ProcessError {
             error: RmfError {
-                code: ActionError::CODE_EXECUTION_FAILED,
+                code: ProcessError::CODE_EXECUTION_FAILED,
                 message: "boom".to_string(),
                 parameters: String::new(),
             },
-            action_id: ActionId {
+            process_id: ProcessId {
                 plan_id: plan_id.clone(),
                 waypoint_id: wp,
                 phase,
-                action_version: 0,
+                process_version: 0,
             },
         };
 
-        // 1. ON_ERROR_CONTINUE bypasses the failed action and advances PlanRelease without PlanError
+        // 1. ON_ERROR_CONTINUE bypasses the failed process and advances PlanRelease without PlanError
         let mut exec = PlanExecutor::new();
         exec.handle_robot_added("r1", 0.5);
         let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
         plan.plan_id.destination_session.uuid = [10; 16];
-        plan.waypoints[1].arrival_action = Process {
+        plan.waypoints[1].arrival_process = ProcessSpec {
             body: "optional_chime".to_string(),
-            on_error: Process::ON_ERROR_CONTINUE,
+            on_error: ProcessSpec::ON_ERROR_CONTINUE,
             ..Default::default()
         };
         let pid = plan.plan_id.clone();
         exec.handle_plan("r1", plan);
         exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
             .unwrap();
-        let out = exec.handle_action_error("r1", make_err(&pid, 1, ActionId::PHASE_ARRIVAL));
+        let out = exec.handle_process_error("r1", make_err(&pid, 1, ProcessId::PHASE_ARRIVAL));
         assert!(out.plan_error.is_none());
         assert_eq!(out.plan_release.unwrap().waypoint_id, 2);
 
@@ -2525,197 +2535,201 @@ mod tests {
         exec.handle_robot_added("r1", 0.5);
         let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
         plan.plan_id.destination_session.uuid = [11; 16];
-        plan.waypoints[1].arrival_action = Process {
+        plan.waypoints[1].arrival_process = ProcessSpec {
             body: "workcell".to_string(),
-            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+            on_error: ProcessSpec::ON_ERROR_CANCEL_TRAJECTORY,
             ..Default::default()
         };
         let pid = plan.plan_id.clone();
         exec.handle_plan("r1", plan);
         exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
             .unwrap();
-        let out = exec.handle_action_error("r1", make_err(&pid, 1, ActionId::PHASE_ARRIVAL));
+        let out = exec.handle_process_error("r1", make_err(&pid, 1, ProcessId::PHASE_ARRIVAL));
         assert_eq!(
             out.plan_error.unwrap().error.code,
-            ActionError::CODE_EXECUTION_FAILED
+            ProcessError::CODE_EXECUTION_FAILED
         );
         let out_after = exec
             .handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
             .unwrap();
         assert_eq!(out_after.plan_release.unwrap().waypoint_id, 1);
-        assert!(out_after.action.is_none());
+        assert!(out_after.process.is_none());
     }
 
     #[test]
-    fn test_action_progress_timeout_triggers_error_and_recovery_policy() {
+    fn test_process_progress_timeout_triggers_error_and_recovery_policy() {
         use ros_env::builtin_interfaces::msg::Duration as RosDuration;
-        use ros_env::rmf_prototype_msgs::msg::{ActionError, ActionId, ActionProgress, Process};
+        use ros_env::rmf_prototype_msgs::msg::{
+            ProcessError, ProcessId, ProcessProgress, ProcessSpec,
+        };
         use std::time::{Duration, Instant};
 
         let mut exec = PlanExecutor::new();
         exec.handle_robot_added("r1", 0.5);
         let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
         plan.plan_id.destination_session.uuid = [21; 16];
-        plan.waypoints[1].arrival_action = Process {
+        plan.waypoints[1].arrival_process = ProcessSpec {
             body: "conveyor".to_string(),
-            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+            on_error: ProcessSpec::ON_ERROR_CANCEL_TRAJECTORY,
             progress_timeout: RosDuration { sec: 2, nanosec: 0 },
             ..Default::default()
         };
         let pid = plan.plan_id.clone();
         exec.handle_plan("r1", plan);
 
-        // Emit action at wp 1
+        // Emit process at wp 1
         let out = exec
             .handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
             .unwrap();
-        let act = out.action.expect("Expected arrival action");
+        let proc_msg = out.process.expect("Expected arrival process");
         let start = Instant::now();
 
         // Before 2s: no timeout
         assert!(exec
-            .check_action_timeouts_at(start + Duration::from_secs(1))
+            .check_process_timeouts_at(start + Duration::from_secs(1))
             .is_empty());
 
         // STATUS_RUNNING heartbeat refreshes deadline
-        exec.handle_action_progress(
+        exec.handle_process_progress(
             "r1",
-            ActionProgress {
-                action_id: act.action_id.clone(),
-                status: ActionProgress::STATUS_RUNNING,
+            ProcessProgress {
+                process_id: proc_msg.process_id.clone(),
+                status: ProcessProgress::STATUS_RUNNING,
             },
         );
         assert!(exec
-            .check_action_timeouts_at(Instant::now() + Duration::from_secs(1))
+            .check_process_timeouts_at(Instant::now() + Duration::from_secs(1))
             .is_empty());
 
-        // After 2s with no feedback: triggers CODE_PROGRESS_TIMEOUT on ActionError + PlanError
-        let timeouts = exec.check_action_timeouts_at(Instant::now() + Duration::from_secs(3));
+        // After 2s with no feedback: triggers CODE_PROGRESS_TIMEOUT on ProcessError + PlanError
+        let timeouts = exec.check_process_timeouts_at(Instant::now() + Duration::from_secs(3));
         assert_eq!(timeouts.len(), 1);
         let (rid, timeout_out) = &timeouts[0];
         assert_eq!(rid, "r1");
-        let act_err = timeout_out
-            .action_error
+        let proc_err = timeout_out
+            .process_error
             .as_ref()
-            .expect("Expected ActionError on timeout");
-        assert_eq!(act_err.error.code, ActionError::CODE_PROGRESS_TIMEOUT);
-        assert_eq!(act_err.action_id, act.action_id);
+            .expect("Expected ProcessError on timeout");
+        assert_eq!(proc_err.error.code, ProcessError::CODE_PROGRESS_TIMEOUT);
+        assert_eq!(proc_err.process_id, proc_msg.process_id);
         let plan_err = timeout_out
             .plan_error
             .as_ref()
             .expect("Expected PlanError per ON_ERROR_CANCEL_TRAJECTORY");
-        assert_eq!(plan_err.error.code, ActionError::CODE_PROGRESS_TIMEOUT);
-        assert_eq!(act.action_id.phase, ActionId::PHASE_ARRIVAL);
+        assert_eq!(plan_err.error.code, ProcessError::CODE_PROGRESS_TIMEOUT);
+        assert_eq!(proc_msg.process_id.phase, ProcessId::PHASE_ARRIVAL);
     }
 
     #[test]
-    fn test_status_failed_before_action_error_upgrades_plan_error_and_respects_continue() {
+    fn test_status_failed_before_process_error_upgrades_plan_error_and_respects_continue() {
         use ros_env::rmf_prototype_msgs::msg::{
-            ActionError, ActionId, ActionProgress, Error as RmfError, Process,
+            Error as RmfError, ProcessError, ProcessId, ProcessProgress, ProcessSpec,
         };
 
-        // 1. ON_ERROR_CANCEL_TRAJECTORY: generic STATUS_FAILED arrives first, then specific ActionError
+        // 1. ON_ERROR_CANCEL_TRAJECTORY: generic STATUS_FAILED arrives first, then specific ProcessError
         let mut exec = PlanExecutor::new();
         exec.handle_robot_added("r1", 0.5);
         let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
         plan.plan_id.destination_session.uuid = [31; 16];
-        plan.waypoints[1].arrival_action = Process {
-            body: "bad_action".to_string(),
-            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+        plan.waypoints[1].arrival_process = ProcessSpec {
+            body: "bad_process".to_string(),
+            on_error: ProcessSpec::ON_ERROR_CANCEL_TRAJECTORY,
             ..Default::default()
         };
         let pid = plan.plan_id.clone();
         exec.handle_plan("r1", plan);
-        exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
+            .unwrap();
 
-        let aid = ActionId {
+        let proc_id = ProcessId {
             plan_id: pid.clone(),
             waypoint_id: 1,
-            phase: ActionId::PHASE_ARRIVAL,
-            action_version: 0,
+            phase: ProcessId::PHASE_ARRIVAL,
+            process_version: 0,
         };
-        let out_failed = exec.handle_action_progress(
+        let out_failed = exec.handle_process_progress(
             "r1",
-            ActionProgress {
-                action_id: aid.clone(),
-                status: ActionProgress::STATUS_FAILED,
+            ProcessProgress {
+                process_id: proc_id.clone(),
+                status: ProcessProgress::STATUS_FAILED,
             },
         );
         assert_eq!(
             out_failed.plan_error.unwrap().error.code,
-            ActionError::CODE_EXECUTION_FAILED
+            ProcessError::CODE_EXECUTION_FAILED
         );
 
-        let out_detailed = exec.handle_action_error(
+        let out_detailed = exec.handle_process_error(
             "r1",
-            ActionError {
+            ProcessError {
                 error: RmfError {
-                    code: ActionError::CODE_PARSE_ERROR,
+                    code: ProcessError::CODE_PARSE_ERROR,
                     message: "invalid json".to_string(),
                     parameters: String::new(),
                 },
-                action_id: aid.clone(),
+                process_id: proc_id.clone(),
             },
         );
         let detailed_pe = out_detailed
             .plan_error
-            .expect("Expected detailed ActionError to upgrade PlanError");
-        assert_eq!(detailed_pe.error.code, ActionError::CODE_PARSE_ERROR);
+            .expect("Expected detailed ProcessError to upgrade PlanError");
+        assert_eq!(detailed_pe.error.code, ProcessError::CODE_PARSE_ERROR);
         assert_eq!(detailed_pe.error.message, "invalid json");
 
-        // Duplicate ActionError does not re-emit PlanError
-        let out_dup = exec.handle_action_error(
+        // Duplicate ProcessError does not re-emit PlanError
+        let out_dup = exec.handle_process_error(
             "r1",
-            ActionError {
+            ProcessError {
                 error: RmfError {
-                    code: ActionError::CODE_PARSE_ERROR,
+                    code: ProcessError::CODE_PARSE_ERROR,
                     message: "invalid json".to_string(),
                     parameters: String::new(),
                 },
-                action_id: aid,
+                process_id: proc_id,
             },
         );
         assert!(out_dup.plan_error.is_none());
 
-        // 2. ON_ERROR_CONTINUE: neither STATUS_FAILED nor subsequent ActionError emits PlanError
+        // 2. ON_ERROR_CONTINUE: neither STATUS_FAILED nor subsequent ProcessError emits PlanError
         let mut exec = PlanExecutor::new();
         exec.handle_robot_added("r1", 0.5);
         let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
         plan.plan_id.destination_session.uuid = [32; 16];
-        plan.waypoints[1].arrival_action = Process {
+        plan.waypoints[1].arrival_process = ProcessSpec {
             body: "optional_chime".to_string(),
-            on_error: Process::ON_ERROR_CONTINUE,
+            on_error: ProcessSpec::ON_ERROR_CONTINUE,
             ..Default::default()
         };
         let pid = plan.plan_id.clone();
         exec.handle_plan("r1", plan);
-        exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
+            .unwrap();
 
-        let aid = ActionId {
+        let proc_id = ProcessId {
             plan_id: pid.clone(),
             waypoint_id: 1,
-            phase: ActionId::PHASE_ARRIVAL,
-            action_version: 0,
+            phase: ProcessId::PHASE_ARRIVAL,
+            process_version: 0,
         };
-        let out_failed = exec.handle_action_progress(
+        let out_failed = exec.handle_process_progress(
             "r1",
-            ActionProgress {
-                action_id: aid.clone(),
-                status: ActionProgress::STATUS_FAILED,
+            ProcessProgress {
+                process_id: proc_id.clone(),
+                status: ProcessProgress::STATUS_FAILED,
             },
         );
         assert!(out_failed.plan_error.is_none());
         assert_eq!(out_failed.plan_release.unwrap().waypoint_id, 2);
 
-        let out_err = exec.handle_action_error(
+        let out_err = exec.handle_process_error(
             "r1",
-            ActionError {
+            ProcessError {
                 error: RmfError {
-                    code: ActionError::CODE_PARSE_ERROR,
+                    code: ProcessError::CODE_PARSE_ERROR,
                     message: "invalid json".to_string(),
                     parameters: String::new(),
                 },
-                action_id: aid,
+                process_id: proc_id,
             },
         );
         assert!(out_err.plan_error.is_none());
@@ -2724,43 +2738,45 @@ mod tests {
     #[test]
     fn test_missing_executor_times_out_for_cancel_and_continue_policies() {
         use ros_env::builtin_interfaces::msg::Duration as RosDuration;
-        use ros_env::rmf_prototype_msgs::msg::{ActionError, ActionId, Process};
+        use ros_env::rmf_prototype_msgs::msg::{ProcessError, ProcessId, ProcessSpec};
         use std::time::{Duration, Instant};
 
-        // 1. Missing/unmatched executor with ON_ERROR_CANCEL_TRAJECTORY (zero ActionProgress ever sent)
+        // 1. Missing/unmatched executor with ON_ERROR_CANCEL_TRAJECTORY (zero ProcessProgress ever sent)
         let mut exec = PlanExecutor::new();
         exec.handle_robot_added("r1", 0.5);
         let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
         plan.plan_id.destination_session.uuid = [41; 16];
-        plan.waypoints[1].arrival_action = Process {
+        plan.waypoints[1].arrival_process = ProcessSpec {
             executor_type: "bt_cpp".to_string(),
-            body: "missing_executor_action".to_string(),
-            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+            body: "missing_executor_process".to_string(),
+            on_error: ProcessSpec::ON_ERROR_CANCEL_TRAJECTORY,
             progress_timeout: RosDuration { sec: 2, nanosec: 0 },
             ..Default::default()
         };
         let pid = plan.plan_id.clone();
         exec.handle_plan("r1", plan);
 
-        let out = exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
-        let act = out
-            .action
-            .expect("Expected arrival action to be dispatched");
-        assert_eq!(act.action_id.phase, ActionId::PHASE_ARRIVAL);
+        let out = exec
+            .handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
+            .unwrap();
+        let proc_msg = out
+            .process
+            .expect("Expected arrival process to be dispatched");
+        assert_eq!(proc_msg.process_id.phase, ProcessId::PHASE_ARRIVAL);
 
         // No STATUS_RUNNING ever arrives; once 2s elapses, timeout fires
-        let timeouts = exec.check_action_timeouts_at(Instant::now() + Duration::from_secs(3));
+        let timeouts = exec.check_process_timeouts_at(Instant::now() + Duration::from_secs(3));
         assert_eq!(timeouts.len(), 1);
         let (rid, timeout_out) = &timeouts[0];
         assert_eq!(rid, "r1");
         assert_eq!(
             timeout_out
-                .action_error
+                .process_error
                 .as_ref()
-                .expect("Expected ActionError on missing executor timeout")
+                .expect("Expected ProcessError on missing executor timeout")
                 .error
                 .code,
-            ActionError::CODE_PROGRESS_TIMEOUT
+            ProcessError::CODE_PROGRESS_TIMEOUT
         );
         assert_eq!(
             timeout_out
@@ -2769,46 +2785,50 @@ mod tests {
                 .expect("Expected PlanError for ON_ERROR_CANCEL_TRAJECTORY")
                 .error
                 .code,
-            ActionError::CODE_PROGRESS_TIMEOUT
+            ProcessError::CODE_PROGRESS_TIMEOUT
         );
 
-        // No duplicate timeout, PlanRelease remains held at wp 1, and action is not re-dispatched
+        // No duplicate timeout, PlanRelease remains held at wp 1, and process is not re-dispatched
         assert!(exec
-            .check_action_timeouts_at(Instant::now() + Duration::from_secs(6))
+            .check_process_timeouts_at(Instant::now() + Duration::from_secs(6))
             .is_empty());
-        let after = exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
+        let after = exec
+            .handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
+            .unwrap();
         assert_eq!(after.plan_release.unwrap().waypoint_id, 1);
-        assert!(after.action.is_none());
+        assert!(after.process.is_none());
 
-        // 2. Missing/unmatched executor with ON_ERROR_CONTINUE emits ActionError, NO PlanError, and advances
+        // 2. Missing/unmatched executor with ON_ERROR_CONTINUE emits ProcessError, NO PlanError, and advances
         let mut exec = PlanExecutor::new();
         exec.handle_robot_added("r1", 0.5);
         let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
         plan.plan_id.destination_session.uuid = [42; 16];
-        plan.waypoints[1].arrival_action = Process {
+        plan.waypoints[1].arrival_process = ProcessSpec {
             executor_type: "bt_cpp".to_string(),
-            body: "optional_missing_action".to_string(),
-            on_error: Process::ON_ERROR_CONTINUE,
+            body: "optional_missing_process".to_string(),
+            on_error: ProcessSpec::ON_ERROR_CONTINUE,
             progress_timeout: RosDuration { sec: 2, nanosec: 0 },
             ..Default::default()
         };
         let pid = plan.plan_id.clone();
         exec.handle_plan("r1", plan);
 
-        let out = exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0));
-        assert!(out.action.is_some());
+        let out = exec
+            .handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
+            .unwrap();
+        assert!(out.process.is_some());
 
-        let timeouts = exec.check_action_timeouts_at(Instant::now() + Duration::from_secs(3));
+        let timeouts = exec.check_process_timeouts_at(Instant::now() + Duration::from_secs(3));
         assert_eq!(timeouts.len(), 1);
         let (_, timeout_out) = &timeouts[0];
         assert_eq!(
             timeout_out
-                .action_error
+                .process_error
                 .as_ref()
-                .expect("Expected ActionError on missing executor timeout")
+                .expect("Expected ProcessError on missing executor timeout")
                 .error
                 .code,
-            ActionError::CODE_PROGRESS_TIMEOUT
+            ProcessError::CODE_PROGRESS_TIMEOUT
         );
         assert!(
             timeout_out.plan_error.is_none(),

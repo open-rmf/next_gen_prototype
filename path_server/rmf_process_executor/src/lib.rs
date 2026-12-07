@@ -22,7 +22,7 @@ pub use crossflow::{
 use futures::FutureExt;
 use rmf_participant_discovery::ParticipantTracker;
 use ros_env::rmf_prototype_msgs::msg::{
-    Action, ActionError, ActionId, ActionProgress, Error as RmfError, ParticipantList,
+    Error as RmfError, ParticipantList, Process, ProcessError, ProcessId, ProcessProgress,
 };
 pub use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -45,38 +45,38 @@ impl ProcessAgent {
 }
 
 #[derive(Component)]
-pub struct ActionSubscription {
-    pub subscriber: Arc<RosSubscription<Action>>,
+pub struct ProcessSubscription {
+    pub subscriber: Arc<RosSubscription<Process>>,
 }
 
 #[derive(Component)]
-pub struct ActionProgressPublisher {
-    pub publisher: Arc<RosPublisher<ActionProgress>>,
+pub struct ProcessProgressPublisher {
+    pub publisher: Arc<RosPublisher<ProcessProgress>>,
 }
 
 #[derive(Component)]
-pub struct ActionErrorPublisher {
-    pub publisher: Arc<RosPublisher<ActionError>>,
+pub struct ProcessErrorPublisher {
+    pub publisher: Arc<RosPublisher<ProcessError>>,
 }
 
-pub type ActionKey = ActionId;
+pub type ProcessKey = ProcessId;
 
 #[derive(Component, Default, Clone, Debug)]
 pub struct ProcessAgentState {
     pub next_seq: u64,
     pub active_seq: Option<u64>,
-    pub last_dispatched: Option<ActionKey>,
+    pub last_dispatched: Option<ProcessKey>,
     pub heartbeat_interval: Option<Duration>,
     pub last_heartbeat: Option<Instant>,
-    pub completed: Vec<ActionKey>,
+    pub completed: Vec<ProcessKey>,
 }
 
 impl ProcessAgentState {
-    pub fn is_completed(&self, key: &ActionKey) -> bool {
+    pub fn is_completed(&self, key: &ProcessKey) -> bool {
         self.completed.iter().any(|k| k == key)
     }
 
-    pub fn record_completed(&mut self, key: ActionKey) {
+    pub fn record_completed(&mut self, key: ProcessKey) {
         if !self.is_completed(&key) {
             if self.completed.len() >= 32 {
                 self.completed.remove(0);
@@ -87,12 +87,12 @@ impl ProcessAgentState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ParsedActionSpec {
+pub struct ParsedProcessSpec {
     pub category: String,
     pub params: serde_json::Value,
 }
 
-/// Parse an `Action.action` specification string into `(category, params)`.
+/// Parse a `ProcessSpec.body` specification string into `(category, params)`.
 ///
 /// Supports:
 /// 1. Crossflow JSON `Diagram`s: `{"version": "0.1.0", "start": "...", "ops": {...}}`
@@ -100,8 +100,8 @@ pub struct ParsedActionSpec {
 /// 2. JSON objects: `{"category": "wait", "duration_sec": 1.5}` or
 ///    `{"category": "workcell", "params": {"station": "A"}}`
 /// 3. Colon shorthand: `"wait:1.5"` -> `category = "wait"`, `params = {"arg": "1.5", "duration_sec": 1.5}`
-/// 4. Bare action identifiers: `"open_door"` -> `category = "open_door"`, `params = {}`
-pub fn parse_action_spec(raw: &str) -> ParsedActionSpec {
+/// 4. Bare process identifiers: `"open_door"` -> `category = "open_door"`, `params = {}`
+pub fn parse_process_spec(raw: &str) -> ParsedProcessSpec {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
         match serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -110,7 +110,7 @@ pub fn parse_action_spec(raw: &str) -> ParsedActionSpec {
                     && ((map.contains_key("ops") && map.contains_key("start"))
                         || map.contains_key("diagram"))
                 {
-                    return ParsedActionSpec {
+                    return ParsedProcessSpec {
                         category: "diagram".to_string(),
                         params: serde_json::Value::Object(map),
                     };
@@ -122,23 +122,23 @@ pub fn parse_action_spec(raw: &str) -> ParsedActionSpec {
                 let params = map
                     .remove("params")
                     .unwrap_or_else(|| serde_json::Value::Object(map));
-                return ParsedActionSpec { category, params };
+                return ParsedProcessSpec { category, params };
             }
             Ok(_) => {
-                return ParsedActionSpec {
+                return ParsedProcessSpec {
                     category: "fail".to_string(),
                     params: serde_json::json!({
-                        "code": ActionError::CODE_PARSE_ERROR,
-                        "message": "Action JSON must be a JSON object"
+                        "code": ProcessError::CODE_PARSE_ERROR,
+                        "message": "Process JSON must be a JSON object"
                     }),
                 };
             }
             Err(err) => {
-                return ParsedActionSpec {
+                return ParsedProcessSpec {
                     category: "fail".to_string(),
                     params: serde_json::json!({
-                        "code": ActionError::CODE_PARSE_ERROR,
-                        "message": format!("Malformed action JSON: {err}")
+                        "code": ProcessError::CODE_PARSE_ERROR,
+                        "message": format!("Malformed process JSON: {err}")
                     }),
                 };
             }
@@ -158,30 +158,30 @@ pub fn parse_action_spec(raw: &str) -> ParsedActionSpec {
                 obj.insert("duration_sec".to_string(), serde_json::Value::Number(n));
             }
         }
-        return ParsedActionSpec {
+        return ParsedProcessSpec {
             category,
             params: serde_json::Value::Object(obj),
         };
     }
 
-    ParsedActionSpec {
+    ParsedProcessSpec {
         category: trimmed.to_string(),
         params: serde_json::Value::Object(serde_json::Map::new()),
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct ProcessActionRequest {
+pub struct ProcessRequest {
     pub agent: Entity,
     pub robot_id: String,
     pub seq: u64,
-    pub action_id: ActionId,
-    pub action_raw: String,
+    pub process_id: ProcessId,
+    pub process_raw: String,
     pub category: String,
     pub params: serde_json::Value,
 }
 
-impl ProcessActionRequest {
+impl ProcessRequest {
     pub fn duration_sec(&self, default_sec: f64) -> f64 {
         if let Some(ms) = self.params.get("duration_ms").and_then(|v| v.as_f64()) {
             return (ms / 1000.0).max(0.0);
@@ -202,21 +202,21 @@ impl ProcessActionRequest {
         default_sec.max(0.0)
     }
 
-    pub fn succeed(self) -> ProcessActionExecution {
-        ProcessActionExecution {
+    pub fn succeed(self) -> ProcessExecution {
+        ProcessExecution {
             request: self,
-            outcome: ProcessActionOutcome::Succeeded,
+            outcome: ProcessOutcome::Succeeded,
         }
     }
 
-    pub fn fail(self, message: impl Into<String>) -> ProcessActionExecution {
-        self.fail_with_code(ActionError::CODE_EXECUTION_FAILED, message)
+    pub fn fail(self, message: impl Into<String>) -> ProcessExecution {
+        self.fail_with_code(ProcessError::CODE_EXECUTION_FAILED, message)
     }
 
-    pub fn fail_with_code(self, code: u32, message: impl Into<String>) -> ProcessActionExecution {
-        ProcessActionExecution {
+    pub fn fail_with_code(self, code: u32, message: impl Into<String>) -> ProcessExecution {
+        ProcessExecution {
             request: self,
-            outcome: ProcessActionOutcome::Failed {
+            outcome: ProcessOutcome::Failed {
                 code,
                 message: message.into(),
             },
@@ -225,20 +225,20 @@ impl ProcessActionRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProcessActionOutcome {
+pub enum ProcessOutcome {
     Succeeded,
     Failed { code: u32, message: String },
 }
 
 #[derive(Clone, Debug)]
-pub struct ProcessActionExecution {
-    pub request: ProcessActionRequest,
-    pub outcome: ProcessActionOutcome,
+pub struct ProcessExecution {
+    pub request: ProcessRequest,
+    pub outcome: ProcessOutcome,
 }
 
 #[derive(Resource, Clone)]
 pub struct ProcessExecutorConfig {
-    pub default_action_duration_sec: f64,
+    pub default_process_duration_sec: f64,
     pub discovery_topic: String,
     pub executor_type: String,
 }
@@ -246,7 +246,7 @@ pub struct ProcessExecutorConfig {
 impl Default for ProcessExecutorConfig {
     fn default() -> Self {
         Self {
-            default_action_duration_sec: 0.1,
+            default_process_duration_sec: 0.1,
             discovery_topic: "/destination/discovery".to_string(),
             executor_type: "crossflow".to_string(),
         }
@@ -255,14 +255,14 @@ impl Default for ProcessExecutorConfig {
 
 #[derive(Resource, Clone)]
 pub struct ProcessExecutorServices {
-    pub prepare_service: Service<ProcessActionRequest, Option<ProcessActionRequest>>,
-    pub reconcile_service: Service<ProcessActionExecution, ()>,
-    pub default_workflow: Service<ProcessActionRequest, ()>,
-    pub category_workflows: HashMap<String, Service<ProcessActionRequest, ()>>,
+    pub prepare_service: Service<ProcessRequest, Option<ProcessRequest>>,
+    pub reconcile_service: Service<ProcessExecution, ()>,
+    pub default_workflow: Service<ProcessRequest, ()>,
+    pub category_workflows: HashMap<String, Service<ProcessRequest, ()>>,
 }
 
 impl ProcessExecutorServices {
-    pub fn workflow_for(&self, category: &str) -> Service<ProcessActionRequest, ()> {
+    pub fn workflow_for(&self, category: &str) -> Service<ProcessRequest, ()> {
         self.category_workflows
             .get(&category.to_ascii_lowercase())
             .cloned()
@@ -285,17 +285,17 @@ pub struct FailDiagramNodeConfig {
 }
 
 pub trait ProcessExecutorAppExt {
-    /// Register a custom Crossflow service or workflow to handle `Action` requests matching `category`.
-    fn register_process_action(
+    /// Register a custom Crossflow service or workflow to handle `Process` requests matching `category`.
+    fn register_process(
         &mut self,
         category: impl Into<String>,
-        service: Service<ProcessActionRequest, ProcessActionExecution>,
+        service: Service<ProcessRequest, ProcessExecution>,
     ) -> &mut Self;
 
-    /// Override the default fallback Crossflow service for unregistered action categories.
-    fn set_default_process_action(
+    /// Override the default fallback Crossflow service for unregistered process categories.
+    fn set_default_process(
         &mut self,
-        service: Service<ProcessActionRequest, ProcessActionExecution>,
+        service: Service<ProcessRequest, ProcessExecution>,
     ) -> &mut Self;
 
     /// Access and mutate the Crossflow `DiagramElementRegistry` to register node builders,
@@ -316,28 +316,28 @@ pub trait ProcessExecutorAppExt {
         Config: JsonSchema + Serialize + DeserializeOwned + Clone + Send + Sync + 'static;
 }
 
-fn build_wrapped_action_workflow(
+fn build_wrapped_process_workflow(
     app: &mut App,
-    prepare_service: Service<ProcessActionRequest, Option<ProcessActionRequest>>,
-    action_service: Service<ProcessActionRequest, ProcessActionExecution>,
-    reconcile_service: Service<ProcessActionExecution, ()>,
-) -> Service<ProcessActionRequest, ()> {
+    prepare_service: Service<ProcessRequest, Option<ProcessRequest>>,
+    process_service: Service<ProcessRequest, ProcessExecution>,
+    reconcile_service: Service<ProcessExecution, ()>,
+) -> Service<ProcessRequest, ()> {
     app.world_mut().spawn_io_workflow(move |scope, builder| {
         builder
             .chain(scope.start)
             .then(prepare_service)
             .dispose_on_none()
-            .then(action_service)
+            .then(process_service)
             .then(reconcile_service)
             .connect(scope.terminate);
     })
 }
 
 impl ProcessExecutorAppExt for App {
-    fn register_process_action(
+    fn register_process(
         &mut self,
         category: impl Into<String>,
-        service: Service<ProcessActionRequest, ProcessActionExecution>,
+        service: Service<ProcessRequest, ProcessExecution>,
     ) -> &mut Self {
         let cat = category.into().to_ascii_lowercase();
         let (prepare, reconcile) = {
@@ -347,7 +347,7 @@ impl ProcessExecutorAppExt for App {
                 services.reconcile_service.clone(),
             )
         };
-        let workflow = build_wrapped_action_workflow(self, prepare, service, reconcile);
+        let workflow = build_wrapped_process_workflow(self, prepare, service, reconcile);
         self.world_mut()
             .resource_mut::<ProcessExecutorServices>()
             .category_workflows
@@ -355,9 +355,9 @@ impl ProcessExecutorAppExt for App {
         self
     }
 
-    fn set_default_process_action(
+    fn set_default_process(
         &mut self,
-        service: Service<ProcessActionRequest, ProcessActionExecution>,
+        service: Service<ProcessRequest, ProcessExecution>,
     ) -> &mut Self {
         let (prepare, reconcile) = {
             let services = self.world().resource::<ProcessExecutorServices>();
@@ -366,7 +366,7 @@ impl ProcessExecutorAppExt for App {
                 services.reconcile_service.clone(),
             )
         };
-        let workflow = build_wrapped_action_workflow(self, prepare, service, reconcile);
+        let workflow = build_wrapped_process_workflow(self, prepare, service, reconcile);
         self.world_mut()
             .resource_mut::<ProcessExecutorServices>()
             .default_workflow = workflow;
@@ -416,11 +416,11 @@ impl ProcessExecutorAppExt for App {
     }
 }
 
-fn prepare_process_action(
-    Blocking { request, .. }: Blocking<ProcessActionRequest>,
+fn prepare_process(
+    Blocking { request, .. }: Blocking<ProcessRequest>,
     states: Query<&ProcessAgentState>,
-    publishers: Query<&ActionProgressPublisher>,
-) -> Option<ProcessActionRequest> {
+    publishers: Query<&ProcessProgressPublisher>,
+) -> Option<ProcessRequest> {
     let Ok(state) = states.get(request.agent) else {
         return None;
     };
@@ -429,31 +429,31 @@ fn prepare_process_action(
     }
 
     if let Ok(pub_comp) = publishers.get(request.agent) {
-        let _ = pub_comp.publisher.publish(ActionProgress {
-            action_id: request.action_id.clone(),
-            status: ActionProgress::STATUS_RUNNING,
+        let _ = pub_comp.publisher.publish(ProcessProgress {
+            process_id: request.process_id.clone(),
+            status: ProcessProgress::STATUS_RUNNING,
         });
     }
 
     info!(
-        "[{}] Executing process action (waypoint={}, phase={}, category='{}', raw='{}')",
+        "[{}] Executing process (waypoint={}, phase={}, category='{}', raw='{}')",
         request.robot_id,
-        request.action_id.waypoint_id,
-        request.action_id.phase,
+        request.process_id.waypoint_id,
+        request.process_id.phase,
         request.category,
-        request.action_raw
+        request.process_raw
     );
 
     Some(request)
 }
 
-fn execute_wait_action(
-    Async { request, .. }: Async<ProcessActionRequest>,
+fn execute_wait_process(
+    Async { request, .. }: Async<ProcessRequest>,
     config: Res<ProcessExecutorConfig>,
     executor_commands: Res<RclrsExecutorCommands>,
-) -> impl Future<Output = ProcessActionExecution> {
+) -> impl Future<Output = ProcessExecution> {
     let duration =
-        Duration::from_secs_f64(request.duration_sec(config.default_action_duration_sec));
+        Duration::from_secs_f64(request.duration_sec(config.default_process_duration_sec));
     let req_clone = request.clone();
     executor_commands
         .run(async move {
@@ -481,7 +481,7 @@ fn execute_wait_diagram_node(
     } else {
         node_cfg
             .duration_sec
-            .unwrap_or(config.default_action_duration_sec)
+            .unwrap_or(config.default_process_duration_sec)
             .max(0.0)
     };
     let duration = Duration::from_secs_f64(secs);
@@ -516,76 +516,78 @@ fn execute_fail_diagram_node(
     }
 }
 
-fn execute_fail_action(
-    Blocking { request, .. }: Blocking<ProcessActionRequest>,
-) -> ProcessActionExecution {
+fn execute_fail_process(Blocking { request, .. }: Blocking<ProcessRequest>) -> ProcessExecution {
     let code = request
         .params
         .get("code")
         .and_then(|v| v.as_u64())
         .map(|v| v as u32)
-        .unwrap_or(ActionError::CODE_EXECUTION_FAILED);
+        .unwrap_or(ProcessError::CODE_EXECUTION_FAILED);
     let msg = request
         .params
         .get("arg")
         .or_else(|| request.params.get("message"))
         .and_then(|v| v.as_str())
-        .unwrap_or("Process action failed")
+        .unwrap_or("Process failed")
         .to_string();
     request.fail_with_code(code, msg)
 }
 
-fn reconcile_process_action(
+fn reconcile_process(
     Blocking {
         request: execution, ..
-    }: Blocking<ProcessActionExecution>,
+    }: Blocking<ProcessExecution>,
     mut states: Query<&mut ProcessAgentState>,
-    publishers: Query<(&ActionProgressPublisher, &ActionErrorPublisher)>,
+    publishers: Query<(&ProcessProgressPublisher, &ProcessErrorPublisher)>,
 ) {
     let req = execution.request;
     let Ok(mut state) = states.get_mut(req.agent) else {
         return;
     };
     if state.active_seq != Some(req.seq) {
-        // Superseded by a newer action or plan
+        // Superseded by a newer process or plan
         return;
     }
     state.active_seq = None;
 
-    let key = req.action_id.clone();
+    let key = req.process_id.clone();
 
     let (progress_msg, error_msg) = match execution.outcome {
-        ProcessActionOutcome::Succeeded => {
+        ProcessOutcome::Succeeded => {
             state.record_completed(key);
             info!(
-                "[{}] Completed process action (waypoint={}, phase={}, category='{}')",
-                req.robot_id, req.action_id.waypoint_id, req.action_id.phase, req.category
+                "[{}] Completed process (waypoint={}, phase={}, category='{}')",
+                req.robot_id, req.process_id.waypoint_id, req.process_id.phase, req.category
             );
             (
-                ActionProgress {
-                    action_id: req.action_id,
-                    status: ActionProgress::STATUS_SUCCEEDED,
+                ProcessProgress {
+                    process_id: req.process_id,
+                    status: ProcessProgress::STATUS_SUCCEEDED,
                 },
                 None,
             )
         }
-        ProcessActionOutcome::Failed { code, message } => {
+        ProcessOutcome::Failed { code, message } => {
             warn!(
-                "[{}] Failed process action (waypoint={}, phase={}, category='{}'): {}",
-                req.robot_id, req.action_id.waypoint_id, req.action_id.phase, req.category, message
+                "[{}] Failed process (waypoint={}, phase={}, category='{}'): {}",
+                req.robot_id,
+                req.process_id.waypoint_id,
+                req.process_id.phase,
+                req.category,
+                message
             );
-            let err = ActionError {
+            let err = ProcessError {
                 error: RmfError {
                     code,
                     message,
                     parameters: String::new(),
                 },
-                action_id: req.action_id.clone(),
+                process_id: req.process_id.clone(),
             };
             (
-                ActionProgress {
-                    action_id: req.action_id,
-                    status: ActionProgress::STATUS_FAILED,
+                ProcessProgress {
+                    process_id: req.process_id,
+                    status: ProcessProgress::STATUS_FAILED,
                 },
                 Some(err),
             )
@@ -616,24 +618,24 @@ fn setup_agent_io(
     let Ok(agent) = agents.get(e) else {
         return;
     };
-    let action_topic = format!("{}/plan/action", agent.name);
-    let progress_topic = format!("{}/plan/action/progress", agent.name);
-    let error_topic = format!("{}/plan/action/error", agent.name);
+    let process_topic = format!("{}/plan/process", agent.name);
+    let progress_topic = format!("{}/plan/process/progress", agent.name);
+    let error_topic = format!("{}/plan/process/error", agent.name);
 
-    let sub = Arc::new(RosSubscription::<Action>::new(&node, action_topic));
-    let pub_ = Arc::new(RosPublisher::<ActionProgress>::new_transient_local(
+    let sub = Arc::new(RosSubscription::<Process>::new(&node, process_topic));
+    let pub_ = Arc::new(RosPublisher::<ProcessProgress>::new_transient_local(
         &node,
         progress_topic,
     ));
-    let err_pub = Arc::new(RosPublisher::<ActionError>::new_transient_local(
+    let err_pub = Arc::new(RosPublisher::<ProcessError>::new_transient_local(
         &node,
         error_topic,
     ));
 
     commands.entity(e).insert((
-        ActionSubscription { subscriber: sub },
-        ActionProgressPublisher { publisher: pub_ },
-        ActionErrorPublisher { publisher: err_pub },
+        ProcessSubscription { subscriber: sub },
+        ProcessProgressPublisher { publisher: pub_ },
+        ProcessErrorPublisher { publisher: err_pub },
         ProcessAgentState::default(),
     ));
 }
@@ -671,7 +673,7 @@ fn poll_discovery(
     }
 }
 
-fn poll_incoming_actions(
+fn poll_incoming_processes(
     mut commands: Commands,
     config: Res<ProcessExecutorConfig>,
     services: Res<ProcessExecutorServices>,
@@ -679,57 +681,57 @@ fn poll_incoming_actions(
     mut agents: Query<(
         Entity,
         &ProcessAgent,
-        &ActionSubscription,
-        &ActionProgressPublisher,
-        &ActionErrorPublisher,
+        &ProcessSubscription,
+        &ProcessProgressPublisher,
+        &ProcessErrorPublisher,
         &mut ProcessAgentState,
     )>,
 ) {
-    for (entity, agent, action_sub, progress_pub, error_pub, mut state) in agents.iter_mut() {
-        while let Some(action_msg) = action_sub.subscriber.take_data() {
-            let process = &action_msg.process;
-            if process.body.trim().is_empty() {
+    for (entity, agent, process_sub, progress_pub, error_pub, mut state) in agents.iter_mut() {
+        while let Some(process_msg) = process_sub.subscriber.take_data() {
+            let spec_msg = &process_msg.spec;
+            if spec_msg.body.trim().is_empty() {
                 continue;
             }
-            if !process
+            if !spec_msg
                 .executor_type
                 .trim()
                 .eq_ignore_ascii_case(&config.executor_type)
             {
                 continue;
             }
-            if process.interruptible {
+            if spec_msg.interruptible {
                 warn!(
                     "[{}] Rejecting interruptible process at wp={} phase={}: unsupported",
-                    agent.name, action_msg.action_id.waypoint_id, action_msg.action_id.phase
+                    agent.name, process_msg.process_id.waypoint_id, process_msg.process_id.phase
                 );
-                let _ = error_pub.publisher.publish(ActionError {
+                let _ = error_pub.publisher.publish(ProcessError {
                     error: RmfError {
-                        code: ActionError::CODE_UNSUPPORTED,
+                        code: ProcessError::CODE_UNSUPPORTED,
                         message: "Interruptible processes are not yet supported".to_string(),
                         parameters: String::new(),
                     },
-                    action_id: action_msg.action_id.clone(),
+                    process_id: process_msg.process_id.clone(),
                 });
-                let _ = progress_pub.publisher.publish(ActionProgress {
-                    action_id: action_msg.action_id,
-                    status: ActionProgress::STATUS_FAILED,
+                let _ = progress_pub.publisher.publish(ProcessProgress {
+                    process_id: process_msg.process_id,
+                    status: ProcessProgress::STATUS_FAILED,
                 });
                 continue;
             }
-            let key = action_msg.action_id.clone();
+            let key = process_msg.process_id.clone();
 
             if state.is_completed(&key) {
                 // Re-publish STATUS_SUCCEEDED in case plan_executor missed a transient message
-                let _ = progress_pub.publisher.publish(ActionProgress {
-                    action_id: action_msg.action_id,
-                    status: ActionProgress::STATUS_SUCCEEDED,
+                let _ = progress_pub.publisher.publish(ProcessProgress {
+                    process_id: process_msg.process_id,
+                    status: ProcessProgress::STATUS_SUCCEEDED,
                 });
                 continue;
             }
 
             if state.active_seq.is_some() && state.last_dispatched.as_ref() == Some(&key) {
-                // Already executing this exact Action
+                // Already executing this exact Process
                 continue;
             }
 
@@ -737,12 +739,12 @@ fn poll_incoming_actions(
             let seq = state.next_seq;
             state.active_seq = Some(seq);
             state.last_dispatched = Some(key);
-            let timeout_dur = if process.progress_timeout.sec > 0
-                || (process.progress_timeout.sec == 0 && process.progress_timeout.nanosec > 0)
+            let timeout_dur = if spec_msg.progress_timeout.sec > 0
+                || (spec_msg.progress_timeout.sec == 0 && spec_msg.progress_timeout.nanosec > 0)
             {
                 Some(Duration::new(
-                    process.progress_timeout.sec as u64,
-                    process.progress_timeout.nanosec,
+                    spec_msg.progress_timeout.sec as u64,
+                    spec_msg.progress_timeout.nanosec,
                 ))
             } else {
                 None
@@ -755,19 +757,19 @@ fn poll_incoming_actions(
             state.last_heartbeat = Some(Instant::now());
 
             // Immediately publish STATUS_RUNNING so rmf_path_server and rmf_plan_executor
-            // know the process action is active without waiting for the next schedule tick.
-            let _ = progress_pub.publisher.publish(ActionProgress {
-                action_id: action_msg.action_id.clone(),
-                status: ActionProgress::STATUS_RUNNING,
+            // know the process is active without waiting for the next schedule tick.
+            let _ = progress_pub.publisher.publish(ProcessProgress {
+                process_id: process_msg.process_id.clone(),
+                status: ProcessProgress::STATUS_RUNNING,
             });
 
-            let spec = parse_action_spec(&action_msg.process.body);
-            let request = ProcessActionRequest {
+            let spec = parse_process_spec(&process_msg.spec.body);
+            let request = ProcessRequest {
                 agent: entity,
                 robot_id: agent.name.clone(),
                 seq,
-                action_id: action_msg.action_id,
-                action_raw: action_msg.process.body,
+                process_id: process_msg.process_id,
+                process_raw: process_msg.spec.body,
                 category: spec.category.clone(),
                 params: spec.params,
             };
@@ -799,12 +801,12 @@ fn poll_incoming_actions(
                         let req_for_map = request.clone();
                         let req_for_out = request.clone();
                         let wrapped = commands.spawn_io_workflow(
-                            move |scope: Scope<ProcessActionRequest, ()>, builder: &mut Builder| {
+                            move |scope: Scope<ProcessRequest, ()>, builder: &mut Builder| {
                                 builder
                                     .chain(scope.start)
                                     .then(prepare_srv)
                                     .dispose_on_none()
-                                    .map_block(move |req: ProcessActionRequest| {
+                                    .map_block(move |req: ProcessRequest| {
                                         let mut input = req
                                             .params
                                             .get("input")
@@ -821,12 +823,14 @@ fn poll_incoming_actions(
                                             obj.entry("waypoint_id".to_string()).or_insert_with(
                                                 || {
                                                     serde_json::Value::from(
-                                                        req_for_map.action_id.waypoint_id,
+                                                        req_for_map.process_id.waypoint_id,
                                                     )
                                                 },
                                             );
                                             obj.entry("phase".to_string()).or_insert_with(|| {
-                                                serde_json::Value::from(req_for_map.action_id.phase)
+                                                serde_json::Value::from(
+                                                    req_for_map.process_id.phase,
+                                                )
                                             });
                                         }
                                         input
@@ -852,20 +856,20 @@ fn poll_incoming_actions(
                     Err(err_msg) => {
                         state.active_seq = None;
                         warn!(
-                            "[{}] Diagram action failed before execution: {}",
+                            "[{}] Diagram process failed before execution: {}",
                             request.robot_id, err_msg
                         );
-                        let _ = error_pub.publisher.publish(ActionError {
+                        let _ = error_pub.publisher.publish(ProcessError {
                             error: RmfError {
-                                code: ActionError::CODE_PARSE_ERROR,
+                                code: ProcessError::CODE_PARSE_ERROR,
                                 message: err_msg,
                                 parameters: String::new(),
                             },
-                            action_id: request.action_id.clone(),
+                            process_id: request.process_id.clone(),
                         });
-                        let _ = progress_pub.publisher.publish(ActionProgress {
-                            action_id: request.action_id,
-                            status: ActionProgress::STATUS_FAILED,
+                        let _ = progress_pub.publisher.publish(ProcessProgress {
+                            process_id: request.process_id,
+                            status: ProcessProgress::STATUS_FAILED,
                         });
                     }
                 }
@@ -879,14 +883,14 @@ fn poll_incoming_actions(
 }
 
 fn publish_running_heartbeats(
-    mut agents: Query<(&ActionProgressPublisher, &mut ProcessAgentState)>,
+    mut agents: Query<(&ProcessProgressPublisher, &mut ProcessAgentState)>,
 ) {
     let now = Instant::now();
     for (progress_pub, mut state) in agents.iter_mut() {
         if state.active_seq.is_none() {
             continue;
         }
-        let Some(action_id) = state.last_dispatched.clone() else {
+        let Some(process_id) = state.last_dispatched.clone() else {
             continue;
         };
         let interval = state.heartbeat_interval.unwrap_or(Duration::from_secs(1));
@@ -895,9 +899,9 @@ fn publish_running_heartbeats(
             .is_none_or(|last| now.duration_since(last) >= interval)
         {
             state.last_heartbeat = Some(now);
-            let _ = progress_pub.publisher.publish(ActionProgress {
-                action_id,
-                status: ActionProgress::STATUS_RUNNING,
+            let _ = progress_pub.publisher.publish(ProcessProgress {
+                process_id,
+                status: ProcessProgress::STATUS_RUNNING,
             });
         }
     }
@@ -930,16 +934,16 @@ impl Plugin for ProcessExecutorPlugin {
             .world()
             .get_resource::<RclrsNode>()
             .and_then(|node| {
-                node.declare_parameter("default_action_duration")
-                    .default(self.config.default_action_duration_sec)
+                node.declare_parameter("default_process_duration")
+                    .default(self.config.default_process_duration_sec)
                     .mandatory()
                     .ok()
                     .map(|p| p.get().max(0.0))
             })
-            .unwrap_or(self.config.default_action_duration_sec);
+            .unwrap_or(self.config.default_process_duration_sec);
 
         app.insert_resource(ProcessExecutorConfig {
-            default_action_duration_sec: default_duration,
+            default_process_duration_sec: default_duration,
             discovery_topic: self.config.discovery_topic.clone(),
             executor_type: self.config.executor_type.clone(),
         });
@@ -955,15 +959,15 @@ impl Plugin for ProcessExecutorPlugin {
             });
         }
 
-        let prepare_service = app.spawn_service(prepare_process_action);
-        let wait_service = app.spawn_service(execute_wait_action);
-        let fail_service = app.spawn_service(execute_fail_action);
-        let reconcile_service = app.spawn_service(reconcile_process_action);
+        let prepare_service = app.spawn_service(prepare_process);
+        let wait_service = app.spawn_service(execute_wait_process);
+        let fail_service = app.spawn_service(execute_fail_process);
+        let reconcile_service = app.spawn_service(reconcile_process);
 
         let wait_diagram_node = app.spawn_service(execute_wait_diagram_node);
         let fail_diagram_node = app.spawn_service(execute_fail_diagram_node);
 
-        let default_workflow = build_wrapped_action_workflow(
+        let default_workflow = build_wrapped_process_workflow(
             app,
             prepare_service.clone(),
             wait_service.clone(),
@@ -978,10 +982,10 @@ impl Plugin for ProcessExecutorPlugin {
         };
         app.insert_resource(services);
 
-        app.register_process_action("wait", wait_service.clone())
-            .register_process_action("timer", wait_service.clone())
-            .register_process_action("delay", wait_service)
-            .register_process_action("fail", fail_service)
+        app.register_process("wait", wait_service.clone())
+            .register_process("timer", wait_service.clone())
+            .register_process("delay", wait_service)
+            .register_process("fail", fail_service)
             .register_diagram_node("wait", wait_diagram_node.clone())
             .register_diagram_node("timer", wait_diagram_node.clone())
             .register_diagram_node("delay", wait_diagram_node)
@@ -991,7 +995,7 @@ impl Plugin for ProcessExecutorPlugin {
             PreUpdate,
             (
                 poll_discovery,
-                poll_incoming_actions,
+                poll_incoming_processes,
                 publish_running_heartbeats,
             )
                 .chain(),
@@ -1004,8 +1008,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_action_spec_formats() {
-        let json_spec = parse_action_spec(r#"{"category": "wait", "duration_sec": 2.5}"#);
+    fn test_parse_process_spec_formats() {
+        let json_spec = parse_process_spec(r#"{"category": "wait", "duration_sec": 2.5}"#);
         assert_eq!(json_spec.category, "wait");
         assert_eq!(
             json_spec
@@ -1015,7 +1019,7 @@ mod tests {
             Some(2.5)
         );
 
-        let shorthand = parse_action_spec("wait:1.25");
+        let shorthand = parse_process_spec("wait:1.25");
         assert_eq!(shorthand.category, "wait");
         assert_eq!(
             shorthand
@@ -1025,7 +1029,7 @@ mod tests {
             Some(1.25)
         );
 
-        let bare = parse_action_spec("open_door");
+        let bare = parse_process_spec("open_door");
         assert_eq!(bare.category, "open_door");
 
         let diagram_raw = r#"{
@@ -1040,16 +1044,16 @@ mod tests {
                 }
             }
         }"#;
-        let diagram_spec = parse_action_spec(diagram_raw);
+        let diagram_spec = parse_process_spec(diagram_raw);
         assert_eq!(diagram_spec.category, "diagram");
         assert!(diagram_spec.params.get("ops").is_some());
 
-        let malformed = parse_action_spec("{bad json: 123");
+        let malformed = parse_process_spec("{bad json: 123");
         assert_eq!(malformed.category, "fail");
         assert!(malformed
             .params
             .get("message")
             .and_then(|v| v.as_str())
-            .is_some_and(|m| m.contains("Malformed action JSON")));
+            .is_some_and(|m| m.contains("Malformed process JSON")));
     }
 }

@@ -16,7 +16,7 @@ use crate::{ExecutionStepOutput, PlanExecutor, PlanExecutorConfig};
 use rclrs::{IntoPrimitiveOptions, Node, ToLogParams};
 use ros_env::nav_msgs::msg::OccupancyGrid;
 use ros_env::rmf_prototype_msgs::msg::{
-    Action, ActionError, ActionProgress, Plan, PlanError, PlanRelease, Progress, SafeZone,
+    Plan, PlanError, PlanRelease, Process, ProcessError, ProcessProgress, Progress, SafeZone,
 };
 use std::collections::HashMap;
 
@@ -26,8 +26,8 @@ pub struct PlanExecutorRosNode {
     pub plan_release_publishers: HashMap<String, rclrs::Publisher<PlanRelease>>,
     pub safezone_publishers: HashMap<String, rclrs::Publisher<SafeZone>>,
     pub plan_error_publishers: HashMap<String, rclrs::Publisher<PlanError>>,
-    pub action_publishers: HashMap<String, rclrs::Publisher<Action>>,
-    pub action_error_publishers: HashMap<String, rclrs::Publisher<ActionError>>,
+    pub process_publishers: HashMap<String, rclrs::Publisher<Process>>,
+    pub process_error_publishers: HashMap<String, rclrs::Publisher<ProcessError>>,
 }
 
 impl PlanExecutorRosNode {
@@ -46,8 +46,8 @@ impl PlanExecutorRosNode {
             plan_release_publishers: HashMap::new(),
             safezone_publishers: HashMap::new(),
             plan_error_publishers: HashMap::new(),
-            action_publishers: HashMap::new(),
-            action_error_publishers: HashMap::new(),
+            process_publishers: HashMap::new(),
+            process_error_publishers: HashMap::new(),
         }
     }
 
@@ -72,8 +72,8 @@ impl PlanExecutorRosNode {
             self.plan_release_publishers.remove(robot_id);
             self.safezone_publishers.remove(robot_id);
             self.plan_error_publishers.remove(robot_id);
-            self.action_publishers.remove(robot_id);
-            self.action_error_publishers.remove(robot_id);
+            self.process_publishers.remove(robot_id);
+            self.process_error_publishers.remove(robot_id);
         }
     }
 
@@ -141,26 +141,26 @@ impl PlanExecutorRosNode {
         self.publish_step_output(robot_id, output);
     }
 
-    pub fn handle_action_progress(&mut self, robot_id: &str, msg: ActionProgress) {
-        let output = self.executor.handle_action_progress(robot_id, msg);
+    pub fn handle_process_progress(&mut self, robot_id: &str, msg: ProcessProgress) {
+        let output = self.executor.handle_process_progress(robot_id, msg);
         self.publish_step_output(robot_id, output);
     }
 
-    pub fn handle_action_error(&mut self, robot_id: &str, msg: ActionError) {
-        let output = self.executor.handle_action_error(robot_id, msg);
+    pub fn handle_process_error(&mut self, robot_id: &str, msg: ProcessError) {
+        let output = self.executor.handle_process_error(robot_id, msg);
         self.publish_step_output(robot_id, output);
     }
 
-    pub fn check_action_timeouts(&mut self) {
-        let timed_out = self.executor.check_action_timeouts();
+    pub fn check_process_timeouts(&mut self) {
+        let timed_out = self.executor.check_process_timeouts();
         for (robot_id, output) in timed_out {
             self.publish_step_output(&robot_id, output);
         }
     }
 
     fn publish_step_output(&mut self, robot_id: &str, output: ExecutionStepOutput) {
-        if let Some(error) = output.action_error {
-            self.publish_action_error(robot_id, error);
+        if let Some(error) = output.process_error {
+            self.publish_process_error(robot_id, error);
         }
 
         if let Some(error) = output.plan_error {
@@ -175,16 +175,16 @@ impl PlanExecutorRosNode {
             self.publish_safe_zone(robot_id, safe_zone);
         }
 
-        if let Some(action) = output.action {
-            self.publish_action(robot_id, action);
+        if let Some(process) = output.process {
+            self.publish_process(robot_id, process);
         }
     }
 
-    fn publish_action(&mut self, robot_id: &str, action: Action) {
-        let publisher = match self.action_publishers.entry(robot_id.to_string()) {
+    fn publish_process(&mut self, robot_id: &str, process: Process) {
+        let publisher = match self.process_publishers.entry(robot_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let topic = format!("{robot_id}/plan/action");
+                let topic = format!("{robot_id}/plan/process");
                 match self
                     .node
                     .create_publisher(topic.as_str().transient_local().reliable())
@@ -193,7 +193,7 @@ impl PlanExecutorRosNode {
                     Err(err) => {
                         rclrs::log_error!(
                             self.node.logger(),
-                            "Failed to create plan action publisher for {robot_id}: {err:?}"
+                            "Failed to create plan process publisher for {robot_id}: {err:?}"
                         );
                         return;
                     }
@@ -201,19 +201,19 @@ impl PlanExecutorRosNode {
             }
         };
 
-        if let Err(err) = publisher.publish(action) {
+        if let Err(err) = publisher.publish(process) {
             rclrs::log_warn!(
                 self.node.logger(),
-                "Failed to publish plan action for {robot_id}: {err:?}"
+                "Failed to publish plan process for {robot_id}: {err:?}"
             );
         }
     }
 
-    fn publish_action_error(&mut self, robot_id: &str, error: ActionError) {
-        let publisher = match self.action_error_publishers.entry(robot_id.to_string()) {
+    fn publish_process_error(&mut self, robot_id: &str, error: ProcessError) {
+        let publisher = match self.process_error_publishers.entry(robot_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let topic = format!("{robot_id}/plan/action/error");
+                let topic = format!("{robot_id}/plan/process/error");
                 match self
                     .node
                     .create_publisher(topic.as_str().transient_local().reliable())
@@ -222,7 +222,7 @@ impl PlanExecutorRosNode {
                     Err(err) => {
                         rclrs::log_error!(
                             self.node.logger(),
-                            "Failed to create plan action error publisher for {robot_id}: {err:?}"
+                            "Failed to create plan process error publisher for {robot_id}: {err:?}"
                         );
                         return;
                     }
@@ -233,7 +233,7 @@ impl PlanExecutorRosNode {
         if let Err(err) = publisher.publish(error) {
             rclrs::log_warn!(
                 self.node.logger(),
-                "Failed to publish plan action error for {robot_id}: {err:?}"
+                "Failed to publish plan process error for {robot_id}: {err:?}"
             );
         }
     }
@@ -426,10 +426,10 @@ mod tests {
     }
 
     #[test]
-    fn ros_node_missing_executor_publishes_action_and_plan_error_on_timeout() {
+    fn ros_node_missing_executor_publishes_process_and_plan_error_on_timeout() {
         use rclrs::{IntoPrimitiveOptions, SpinOptions};
         use ros_env::builtin_interfaces::msg::Duration as RosDuration;
-        use ros_env::rmf_prototype_msgs::msg::{Action, ActionError, PlanError, Process};
+        use ros_env::rmf_prototype_msgs::msg::{PlanError, Process, ProcessError, ProcessSpec};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
 
@@ -442,26 +442,27 @@ mod tests {
             .create_node("test_plan_executor_missing_exec_listener")
             .expect("Failed to create listener node");
 
-        let received_actions: Arc<Mutex<Vec<Action>>> = Arc::new(Mutex::new(Vec::new()));
-        let received_action_errors: Arc<Mutex<Vec<ActionError>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_processes: Arc<Mutex<Vec<Process>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_process_errors: Arc<Mutex<Vec<ProcessError>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let received_plan_errors: Arc<Mutex<Vec<PlanError>>> = Arc::new(Mutex::new(Vec::new()));
 
-        let actions_cb = Arc::clone(&received_actions);
-        let _action_sub = listener
-            .create_subscription::<Action, _>(
-                "robot_1/plan/action".transient_local().reliable(),
-                move |msg: Action| {
-                    actions_cb.lock().unwrap().push(msg);
+        let processes_cb = Arc::clone(&received_processes);
+        let _process_sub = listener
+            .create_subscription::<Process, _>(
+                "robot_1/plan/process".transient_local().reliable(),
+                move |msg: Process| {
+                    processes_cb.lock().unwrap().push(msg);
                 },
             )
             .unwrap();
 
-        let action_err_cb = Arc::clone(&received_action_errors);
-        let _action_err_sub = listener
-            .create_subscription::<ActionError, _>(
-                "robot_1/plan/action/error".transient_local().reliable(),
-                move |msg: ActionError| {
-                    action_err_cb.lock().unwrap().push(msg);
+        let process_err_cb = Arc::clone(&received_process_errors);
+        let _process_err_sub = listener
+            .create_subscription::<ProcessError, _>(
+                "robot_1/plan/process/error".transient_local().reliable(),
+                move |msg: ProcessError| {
+                    process_err_cb.lock().unwrap().push(msg);
                 },
             )
             .unwrap();
@@ -486,10 +487,10 @@ mod tests {
         wp0.position = [0.0, 0.0];
         let mut wp1 = Waypoint::default();
         wp1.position = [1.0, 0.0];
-        wp1.arrival_action = Process {
+        wp1.arrival_process = ProcessSpec {
             executor_type: "bt_cpp".to_string(),
-            body: "unhandled_action".to_string(),
-            on_error: Process::ON_ERROR_CANCEL_TRAJECTORY,
+            body: "unhandled_process".to_string(),
+            on_error: ProcessSpec::ON_ERROR_CANCEL_TRAJECTORY,
             progress_timeout: RosDuration {
                 sec: 0,
                 nanosec: 150_000_000,
@@ -510,35 +511,35 @@ mod tests {
         ros_node.handle_plan("robot_1", plan.clone());
         ros_node.handle_progress("robot_1", progress);
 
-        // Wait for Action to arrive on robot_1/plan/action (with no executor responding)
+        // Wait for Process to arrive on robot_1/plan/process (with no executor responding)
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && received_actions.lock().unwrap().is_empty() {
+        while Instant::now() < deadline && received_processes.lock().unwrap().is_empty() {
             executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
         }
-        assert_eq!(received_actions.lock().unwrap().len(), 1);
+        assert_eq!(received_processes.lock().unwrap().len(), 1);
 
         // Wait past the 150ms progress_timeout and trigger timeout check
         std::thread::sleep(Duration::from_millis(200));
-        ros_node.check_action_timeouts();
+        ros_node.check_process_timeouts();
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline
-            && (received_action_errors.lock().unwrap().is_empty()
+            && (received_process_errors.lock().unwrap().is_empty()
                 || received_plan_errors.lock().unwrap().is_empty())
         {
             executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
         }
 
-        let action_errs = received_action_errors.lock().unwrap();
-        assert_eq!(action_errs.len(), 1);
+        let process_errs = received_process_errors.lock().unwrap();
+        assert_eq!(process_errs.len(), 1);
         assert_eq!(
-            action_errs[0].error.code,
-            ActionError::CODE_PROGRESS_TIMEOUT
+            process_errs[0].error.code,
+            ProcessError::CODE_PROGRESS_TIMEOUT
         );
 
         let plan_errs = received_plan_errors.lock().unwrap();
         assert_eq!(plan_errs.len(), 1);
-        assert_eq!(plan_errs[0].error.code, ActionError::CODE_PROGRESS_TIMEOUT);
+        assert_eq!(plan_errs[0].error.code, ProcessError::CODE_PROGRESS_TIMEOUT);
         assert_eq!(plan_errs[0].plan_id, plan.plan_id);
     }
 }

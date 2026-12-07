@@ -18,7 +18,7 @@ TargetRegion[] regions
 TargetNode[] nodes
 
 # Optional process to be performed upon arrival at this destination.
-Process arrival_action
+ProcessSpec arrival_process
 
 # Optional process to be performed upon departure from this destination.
-Process departure_action
+ProcessSpec departure_process

@@ -30,7 +30,7 @@ let interactionMode = 'normal'; // 'normal', 'add-robot', 'set-goal'
 let systemMode = 'setup'; // 'setup', 'live'
 let pendingGoalReset = false;
 let pendingPassTrigger = false;
-let pendingActionPassTrigger = false;
+let pendingProcessPassTrigger = false;
 let eventSource = null;
 let mouseX = 0;
 let mouseY = 0;
@@ -110,8 +110,8 @@ function initSSE() {
           r.current_y = msg.y;
 
           // Update status based on destination progress
-          const isActionRunning = r.active_action && r.active_action.status === 1;
-          if (!isActionRunning && r.goal_x !== null && r.goal_y !== null) {
+          const isProcessRunning = r.active_process && r.active_process.status === 1;
+          if (!isProcessRunning && r.goal_x !== null && r.goal_y !== null) {
             const dist = Math.hypot(r.current_x - r.goal_x, r.current_y - r.goal_y);
             if (dist < 0.2) {
               r.status = 'Reached';
@@ -152,46 +152,46 @@ function initSSE() {
         if (r) {
           r.progress = msg.progress;
         }
-      } else if (msg.type === 'action') {
+      } else if (msg.type === 'process') {
         const r = robots.find(robot => robot.name === msg.name);
         if (r) {
-          r.active_action = {
-            ...(r.active_action || {}),
+          r.active_process = {
+            ...(r.active_process || {}),
             plan_version: msg.plan_version,
             waypoint_id: msg.waypoint_id,
             phase: msg.phase,
-            action: msg.action,
+            process: msg.process,
           };
           updateRobotListUI();
         }
-      } else if (msg.type === 'action_progress') {
+      } else if (msg.type === 'process_progress') {
         const r = robots.find(robot => robot.name === msg.name);
         if (r) {
-          const prevAction = (r.active_action && r.active_action.action) || '';
-          r.active_action = {
+          const prevProcess = (r.active_process && r.active_process.process) || '';
+          r.active_process = {
             plan_version: msg.plan_version,
             waypoint_id: msg.waypoint_id,
             phase: msg.phase,
             status: msg.status,
             error: msg.error,
-            action: prevAction,
+            process: prevProcess,
           };
           const phaseLabel = msg.phase === 1 ? 'Arr' : 'Dep';
           if (msg.status === 1) {
-            r.status = `Action (${phaseLabel})`;
-            if (pendingActionPassTrigger && msg.name === 'robot_1') {
-              pendingActionPassTrigger = false;
+            r.status = `Process (${phaseLabel})`;
+            if (pendingProcessPassTrigger && msg.name === 'robot_1') {
+              pendingProcessPassTrigger = false;
               const r2 = robots.find(bot => bot.name === 'robot_2');
               if (r2) {
                 r2.goal_x = 3;
                 r2.goal_y = 0;
                 r2.goals = [{ x: 3, y: 0 }];
-                r2.arrival_action = '';
-                r2.departure_action = '';
+                r2.arrival_process = '';
+                r2.departure_process = '';
                 r2.status = 'Planning';
                 sendGoalRequest(r2);
                 showInstruction(
-                  `robot_1 executing ${phaseLabel} action (${prevAction || 'wait'}) at (1, 0) [replan blocked!] — dispatched robot_2 to (3, 0) around robot_1!`
+                  `robot_1 executing ${phaseLabel} process (${prevProcess || 'wait'}) at (1, 0) [replan blocked!] — dispatched robot_2 to (3, 0) around robot_1!`
                 );
               }
             }
@@ -201,8 +201,8 @@ function initSSE() {
               r.status = dist < 0.2 ? 'Reached' : 'Moving';
             }
           } else if (msg.status === 3) {
-            r.status = 'Action Failed';
-            r.errorMessage = msg.error || 'Process action failed';
+            r.status = 'Process Failed';
+            r.errorMessage = msg.error || 'Process failed';
           }
           updateRobotListUI();
         }
@@ -371,17 +371,17 @@ function sendGoalRequest(robot) {
   } else {
     url = `/destination?name=${robot.name}&x=${robot.goal_x}&y=${robot.goal_y}`;
   }
-  const arrAct = robot.arrival_action !== undefined
-    ? robot.arrival_action
-    : (document.getElementById('input-arrival-action')?.value || '').trim();
-  const depAct = robot.departure_action !== undefined
-    ? robot.departure_action
-    : (document.getElementById('input-departure-action')?.value || '').trim();
-  if (arrAct) {
-    url += `&arrival_action=${encodeURIComponent(arrAct)}`;
+  const arrProc = robot.arrival_process !== undefined
+    ? robot.arrival_process
+    : (document.getElementById('input-arrival-process')?.value || '').trim();
+  const depProc = robot.departure_process !== undefined
+    ? robot.departure_process
+    : (document.getElementById('input-departure-process')?.value || '').trim();
+  if (arrProc) {
+    url += `&arrival_process=${encodeURIComponent(arrProc)}`;
   }
-  if (depAct) {
-    url += `&departure_action=${encodeURIComponent(depAct)}`;
+  if (depProc) {
+    url += `&departure_process=${encodeURIComponent(depProc)}`;
   }
   return fetch(url)
     .then(res => res.json())
@@ -427,19 +427,19 @@ function updateRobotListUI() {
     }
     
     let statusClass = '';
-    if (r.status && r.status.startsWith('Action (')) statusClass = 'action-running';
+    if (r.status && r.status.startsWith('Process (')) statusClass = 'process-running';
     else if (r.status === 'Moving') statusClass = 'moving';
     else if (r.status === 'Reached') statusClass = 'reached';
-    else if (r.status === 'Unreachable' || r.status === 'Action Failed') statusClass = 'unreachable';
+    else if (r.status === 'Unreachable' || r.status === 'Process Failed') statusClass = 'unreachable';
 
-    let actionRow = '';
-    if (r.active_action && r.active_action.status) {
-      const phaseName = r.active_action.phase === 1 ? 'ARRIVAL' : 'DEPARTURE';
-      const spec = r.active_action.action || 'action';
-      if (r.active_action.status === 1) {
-        actionRow = `<div class="robot-item-action"><i class="fa-solid fa-gears"></i> ${phaseName}: ${spec} [RUNNING]</div>`;
-      } else if (r.active_action.status === 2) {
-        actionRow = `<div class="robot-item-action done"><i class="fa-solid fa-check"></i> ${phaseName}: ${spec} [DONE]</div>`;
+    let processRow = '';
+    if (r.active_process && r.active_process.status) {
+      const phaseName = r.active_process.phase === 1 ? 'ARRIVAL' : 'DEPARTURE';
+      const spec = r.active_process.process || 'process';
+      if (r.active_process.status === 1) {
+        processRow = `<div class="robot-item-process"><i class="fa-solid fa-gears"></i> ${phaseName}: ${spec} [RUNNING]</div>`;
+      } else if (r.active_process.status === 2) {
+        processRow = `<div class="robot-item-process done"><i class="fa-solid fa-check"></i> ${phaseName}: ${spec} [DONE]</div>`;
       }
     }
 
@@ -461,7 +461,7 @@ function updateRobotListUI() {
           <span><span class="coord-label">Goal:</span> ${goalStr}</span>
           <span><span class="coord-label">Plan:</span> ${r.plan_version !== undefined ? `v${r.plan_version}` : '--'}${(r.plan_count || 0) > 1 ? ` (${r.plan_count}x)` : ''}</span>
         </div>
-        ${actionRow}
+        ${processRow}
         ${errorRow}
       </div>
     `;
@@ -688,7 +688,7 @@ function resetScenarioUI() {
   systemMode = 'setup';
   pendingGoalReset = false;
   pendingPassTrigger = false;
-  pendingActionPassTrigger = false;
+  pendingProcessPassTrigger = false;
   showInstruction(null);
   document.getElementById('mode-badge').textContent = 'Setup Mode';
   document.getElementById('mode-badge').classList.remove('live');
@@ -774,7 +774,7 @@ document.getElementById('btn-preset-dock-pass')?.addEventListener('click', async
   await fetch('/send_scenario');
 });
 
-document.getElementById('btn-preset-action-pass')?.addEventListener('click', async () => {
+document.getElementById('btn-preset-process-pass')?.addEventListener('click', async () => {
   if (!isConnected) {
     alert('Not connected to backend server yet.');
     return;
@@ -783,7 +783,7 @@ document.getElementById('btn-preset-action-pass')?.addEventListener('click', asy
   await fetch('/reset').catch(() => {});
   resetScenarioUI();
 
-  // robot_1 moves from (-1, 0) to (1, 0) and executes arrival_action=wait:5000 & departure_action=wait:1500
+  // robot_1 moves from (-1, 0) to (1, 0) and executes arrival_process=wait:5000 & departure_process=wait:1500
   const r1 = {
     idNum: 1,
     name: 'robot_1',
@@ -795,8 +795,8 @@ document.getElementById('btn-preset-action-pass')?.addEventListener('click', asy
     goal_x: 1,
     goal_y: 0,
     goals: [{ x: 1, y: 0 }],
-    arrival_action: 'wait:5000',
-    departure_action: 'wait:1500',
+    arrival_process: 'wait:5000',
+    departure_process: 'wait:1500',
     status: 'Planning',
     waypoints: [],
     progress: 0.0,
@@ -816,8 +816,8 @@ document.getElementById('btn-preset-action-pass')?.addEventListener('click', asy
     goal_x: -2,
     goal_y: 0,
     goals: [{ x: -2, y: 0 }],
-    arrival_action: '',
-    departure_action: '',
+    arrival_process: '',
+    departure_process: '',
     status: 'Planning',
     waypoints: [],
     progress: 0.0,
@@ -825,14 +825,14 @@ document.getElementById('btn-preset-action-pass')?.addEventListener('click', asy
   };
 
   robots.push(r1, r2);
-  pendingActionPassTrigger = true;
+  pendingProcessPassTrigger = true;
   systemMode = 'live';
   document.getElementById('mode-badge').textContent = 'Live Mode';
   document.getElementById('mode-badge').classList.add('live');
   document.getElementById('btn-add-robot').disabled = true;
   document.getElementById('btn-send').disabled = true;
   showInstruction(
-    'Preset running: robot_1 heading to (1, 0) with arrival_action=wait:5000 & departure_action=wait:1500; robot_2 will pass to (3, 0) while robot_1 action is RUNNING.'
+    'Preset running: robot_1 heading to (1, 0) with arrival_process=wait:5000 & departure_process=wait:1500; robot_2 will pass to (3, 0) while robot_1 process is RUNNING.'
   );
   updateRobotListUI();
 
@@ -1230,7 +1230,7 @@ function drawGrid() {
         ctx.beginPath();
         ctx.arc(wpPix.x, wpPix.y, 4, 0, 2 * Math.PI);
         ctx.fill();
-        if (wp.arrival_action || wp.departure_action) {
+        if (wp.arrival_process || wp.departure_process) {
           ctx.strokeStyle = '#ffea00';
           ctx.lineWidth = 1.8;
           ctx.beginPath();
@@ -1440,8 +1440,8 @@ function drawGrid() {
     ctx.textBaseline = 'bottom';
     ctx.fillText(`R_${r.idNum}`, pix.x, pix.y - 12);
 
-    // Draw live action execution halo + floating badge if STATUS_RUNNING
-    if (r.active_action && r.active_action.status === 1) {
+    // Draw live process execution halo + floating badge if STATUS_RUNNING
+    if (r.active_process && r.active_process.status === 1) {
       ctx.save();
       ctx.strokeStyle = '#ffea00';
       ctx.lineWidth = 2.5;
@@ -1452,10 +1452,10 @@ function drawGrid() {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      const phaseStr = r.active_action.phase === 1 ? 'ARR' : 'DEP';
-      const actLabel = `⚡ ${phaseStr}: ${r.active_action.action || 'action'}`;
+      const phaseStr = r.active_process.phase === 1 ? 'ARR' : 'DEP';
+      const procLabel = `⚡ ${phaseStr}: ${r.active_process.process || 'process'}`;
       ctx.font = '600 10px JetBrains Mono';
-      const tw = ctx.measureText(actLabel).width;
+      const tw = ctx.measureText(procLabel).width;
       const bw = tw + 12;
       const bh = 18;
       const bx = pix.x - bw / 2;
@@ -1472,7 +1472,7 @@ function drawGrid() {
       ctx.fillStyle = '#ffea00';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(actLabel, pix.x, by + bh / 2);
+      ctx.fillText(procLabel, pix.x, by + bh / 2);
       ctx.restore();
     }
   });
