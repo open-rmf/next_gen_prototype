@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
 import os
 
 from ament_index_python.packages import get_package_share_directory
@@ -23,10 +24,24 @@ from launch.conditions import IfCondition
 from launch.substitutions import EqualsSubstitution
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch.substitutions import NotEqualsSubstitution
-from launch_ros.actions import LoadComposableNodes, SetParameter
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetParameter
 from launch_ros.descriptions import ComposableNode, ParameterFile
 from nav2_common.launch import RewrittenYaml
+
+
+def _load_retrying_composable_nodes_cls():
+    module_path = os.path.join(
+        os.path.dirname(__file__), 'retrying_load_composable_nodes.py'
+    )
+    spec = importlib.util.spec_from_file_location(
+        'sp_demo_nav2_bringup_retrying_load_composable_nodes', module_path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.RetryingLoadComposableNodes
+
+
+LoadComposableNodes = _load_retrying_composable_nodes_cls()
 
 
 def generate_launch_description():

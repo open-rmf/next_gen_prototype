@@ -1,7 +1,8 @@
-use bevy::{log::LogPlugin, prelude::*};
+use bevy::{app::ScheduleRunnerPlugin, log::LogPlugin, prelude::*};
 use clap::Parser;
 use nav2_traffic::*;
 use std::fs;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(author, version, about = "RMF Nav2 Traffic manager")]
@@ -29,7 +30,10 @@ fn main() {
 
     let mut app = App::new();
     app.insert_resource(configured_agents);
-    app.add_plugins((MinimalPlugins, LogPlugin::default()));
+    app.add_plugins((
+        MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(Duration::from_millis(20))),
+        LogPlugin::default(),
+    ));
     app.add_plugins(Nav2TrafficPlugin::default());
     app.run();
 }

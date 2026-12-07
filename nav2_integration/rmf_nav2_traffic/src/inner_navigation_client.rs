@@ -1,4 +1,11 @@
-use crate::Nav2Agent;
+use crate::{
+    agent::AmclPose,
+    safe_zone::{
+        build_progress_status, CurrentSafeZone, LatestProgress, PlanErrorPublisher,
+        ProgressPublisher, ProgressTracker,
+    },
+    Nav2Agent,
+};
 use bevy::prelude::*;
 use bevy_ros2::{RclrsExecutorCommands, RclrsNode, RosActionClient};
 use crossflow::{prelude::*, service::Service};
@@ -9,7 +16,7 @@ use ros_env::{
     builtin_interfaces::msg::Time as RosTime,
     geometry_msgs::msg::{Point, Pose, PoseStamped, Quaternion},
     nav2_msgs::action::{NavigateToPose, NavigateToPose_Feedback, NavigateToPose_Goal},
-    rmf_prototype_msgs::msg::SafeZoneId,
+    rmf_prototype_msgs::msg::{Progress, SafeZoneId},
     std_msgs::msg::Header,
 };
 use std::{future::Future, sync::Arc};
@@ -40,6 +47,7 @@ impl InnerNavigationTarget {
 pub struct ActiveInnerGoal {
     pub goal_client: GoalClient<NavigateToPose>,
     pub safe_zone_id: SafeZoneId,
+    superseded: bool,
 }
 
 impl ActiveInnerGoal {
@@ -47,6 +55,7 @@ impl ActiveInnerGoal {
         Self {
             goal_client,
             safe_zone_id,
+            superseded: false,
         }
     }
 
@@ -60,6 +69,14 @@ impl ActiveInnerGoal {
 
     pub fn id(&self) -> &SafeZoneId {
         &self.safe_zone_id
+    }
+
+    pub fn is_superseded(&self) -> bool {
+        self.superseded
+    }
+
+    pub fn mark_superseded(&mut self) {
+        self.superseded = true;
     }
 }
 
@@ -280,8 +297,10 @@ impl InnerNavigationServices {
                 async_monitor_new_navigation_request.input,
             );
 
-            // On completed navigation request, check goal status code and process accordingly
-            // Aborted -> retry, Cancelled -> publish cancellation to outer workflow, Succeeded -> do nothing
+            // On completed navigation request, check goal status code and process accordingly:
+            // Aborted -> publish CODE_PATH_BLOCKED to trigger replanning,
+            // Cancelled -> publish cancellation to outer workflow,
+            // Succeeded -> advance progress when target pose is satisfied.
             // Then connect to cleanup existing goal client data
             builder.connect(
                 async_monitor_new_navigation_request.output,
@@ -289,10 +308,7 @@ impl InnerNavigationServices {
             );
             let (post_nav_fork_result_input, post_nav_fork_result) = builder.create_fork_result();
             builder.connect(post_nav_processing.output, post_nav_fork_result_input);
-            // If goal was aborted, retry navigation by requesting new goal
-            // Goal client will be updated in a downstream node
             builder.connect(post_nav_fork_result.ok, async_request_new_goal.input);
-            // Otherwise, cleanup goal client
             builder.connect(post_nav_fork_result.err, cleanup_goal_client.input);
 
             // Connect errors to logging node
@@ -377,7 +393,7 @@ fn await_external_cancellation(
     srv: ContinuousService<(), (), StreamOf<CancelInnerNavigation>>,
     mut orders: ContinuousQuery<(), (), StreamOf<CancelInnerNavigation>>,
     mut cancel_requests: EventReader<CancelInnerForAgent>,
-    inner_nav_clients: Query<&InnerNavigationClient>,
+    mut inner_nav_clients: Query<&mut InnerNavigationClient>,
 ) {
     let Some(mut orders) = orders.get_mut(&srv.key) else {
         return;
@@ -391,14 +407,14 @@ fn await_external_cancellation(
             "Received external cancellation request for agent {:?}",
             request.agent.index()
         );
-        let Some(existing_goal) = inner_nav_clients
-            .get(request.agent)
-            .ok()
-            .and_then(|inner_client| inner_client.goal().as_ref())
-        else {
+        let Ok(mut inner_client) = inner_nav_clients.get_mut(request.agent) else {
             continue;
         };
-        let client = existing_goal.client();
+        let Some(existing_goal) = inner_client.goal_mut().as_mut() else {
+            continue;
+        };
+        existing_goal.mark_superseded();
+        let client = existing_goal.client().clone();
         orders.for_each(|order| {
             order.streams().send(CancelInnerNavigation {
                 agent: request.agent,
@@ -409,6 +425,7 @@ fn await_external_cancellation(
     }
 }
 
+#[allow(dead_code)]
 enum CheckExistingGoalResult {
     ReplanAndCancel(CancelInnerNavigation),
     NoExistingGoal(InnerNavigationRequest),
@@ -423,16 +440,15 @@ enum CheckExistingGoalResult {
 /// workflow can proceed to request a new goal without cancellation.
 fn check_existing_goal(
     Blocking { request, .. }: Blocking<InnerNavigationRequest>,
-    inner_nav_clients: Query<&InnerNavigationClient>,
+    mut inner_nav_clients: Query<&mut InnerNavigationClient>,
 ) -> Result<CheckExistingGoalResult, InnerNavigationError> {
     // TODO(@xiyuoh) Create a replan mechanism instead of cancelling goal on every
     // new request
     let mut replan_and_cancel = false;
-    let Some(existing_goal) = inner_nav_clients
-        .get(request.agent)
-        .ok()
-        .and_then(|inner_client| inner_client.goal().as_ref())
-    else {
+    let Ok(mut inner_client) = inner_nav_clients.get_mut(request.agent) else {
+        return Ok(CheckExistingGoalResult::NoExistingGoal(request));
+    };
+    let Some(existing_goal) = inner_client.goal_mut().as_mut() else {
         // No existing goal, proceed to request for new goal
         return Ok(CheckExistingGoalResult::NoExistingGoal(request));
     };
@@ -453,16 +469,14 @@ fn check_existing_goal(
         replan_and_cancel = true;
     }
 
-    let client = existing_goal.client();
-
     if replan_and_cancel {
-        return Ok(CheckExistingGoalResult::ReplanAndCancel(
-            CancelInnerNavigation {
-                agent: request.agent,
-                new_request: Some(request),
-                cancel_client: client.clone(),
-            },
-        ));
+        // Do not treat preemption of this goal as a new blockage.
+        // Send the new goal directly so Nav2's SimpleActionServer smoothly
+        // preempts the active goal in accept_pending_goal() without calling
+        // terminate_all() (which would abort a pending new goal if cancel() is
+        // still in flight).
+        existing_goal.mark_superseded();
+        return Ok(CheckExistingGoalResult::NoExistingGoal(request));
     }
 
     // There is an existing goal but the new request is duplicate or outdated,
@@ -545,8 +559,21 @@ fn async_cancel_goal(
 fn async_request_new_goal(
     Async { request, .. }: Async<InnerNavigationRequest>,
     mut inner_nav_clients: Query<&mut InnerNavigationClient>,
+    current_safe_zones: Query<&CurrentSafeZone>,
     executor_commands: Res<RclrsExecutorCommands>,
 ) -> impl Future<Output = Result<CurrentInnerNavigationGoal, InnerNavigationError>> {
+    let is_stale = current_safe_zones
+        .get(request.agent)
+        .ok()
+        .and_then(|csz| csz.0.as_ref())
+        .is_some_and(|sz| sz.id != request.safe_zone_id);
+    if is_stale {
+        return std::future::ready(Err(InnerNavigationError {
+            handle: None,
+            kind: InnerNavigationErrorKind::DuplicateOrOutdatedRequestError,
+        }))
+        .left_future();
+    }
     let inner_nav_client_result = inner_nav_clients.get_mut(request.agent);
     if inner_nav_client_result.is_err() {
         return std::future::ready(Err(InnerNavigationError {
@@ -600,8 +627,30 @@ fn update_goal_client(
         request: handle, ..
     }: Blocking<CurrentInnerNavigationGoal>,
     mut inner_nav_clients: Query<&mut InnerNavigationClient>,
+    current_safe_zones: Query<&CurrentSafeZone>,
 ) -> CurrentInnerNavigationGoal {
+    let is_stale = current_safe_zones
+        .get(handle.request.agent)
+        .ok()
+        .and_then(|csz| csz.0.as_ref())
+        .is_some_and(|sz| sz.id != handle.request.safe_zone_id);
+    if is_stale {
+        return handle;
+    }
     if let Ok(mut inner_nav_client) = inner_nav_clients.get_mut(handle.request.agent) {
+        if let Some(existing) = inner_nav_client.goal() {
+            if existing.id().plan_id.destination_session.uuid
+                != handle.request.safe_zone_id.plan_id.destination_session.uuid
+                || existing.id().plan_id.plan_version
+                    > handle.request.safe_zone_id.plan_id.plan_version
+                || (existing.id().plan_id.plan_version
+                    == handle.request.safe_zone_id.plan_id.plan_version
+                    && existing.id().safe_zone_version
+                        > handle.request.safe_zone_id.safe_zone_version)
+            {
+                return handle;
+            }
+        }
         *inner_nav_client.goal_mut() = Some(ActiveInnerGoal::new(
             handle.goal_client.clone(),
             handle.request.safe_zone_id.clone(),
@@ -716,44 +765,136 @@ fn async_monitor_ongoing_navigation(
 }
 
 /// Evaluates the outcome of a completed or failed navigation goal.
-/// If a goal is aborted (and is not stale), it retries the goal.
-/// If a goal is cancelled via external request, it marks the cancellation as
-/// successful and publish to external navigation workflow.
+/// If a current goal is aborted, it publishes `PlanError::CODE_PATH_BLOCKED` so
+/// the path server can replan. If a goal is cancelled via external request, it
+/// marks the cancellation as successful for the outer navigation workflow.
 fn process_navigation_result(
     Blocking {
         request: result, ..
     }: Blocking<InnerNavigationResult>,
     mut cancelling_inner: Query<&mut CancellingInnerNavigation>,
     inner_nav_clients: Query<&InnerNavigationClient>,
+    plan_error_publishers: Query<&PlanErrorPublisher>,
+    mut progress_query: Query<(
+        &ProgressTracker,
+        &ProgressPublisher,
+        &mut LatestProgress,
+        Option<&CurrentSafeZone>,
+        Option<&AmclPose>,
+    )>,
 ) -> Result<InnerNavigationRequest, InnerNavigationResult> {
     match result {
-        Ok(_) => return Err(result),
+        Ok(ref success) => {
+            let target = &success.handle.request;
+            let is_current = inner_nav_clients
+                .get(target.agent)
+                .ok()
+                .and_then(|c| c.goal().as_ref())
+                .is_some_and(|goal| goal.id() == &target.safe_zone_id && !goal.is_superseded());
+            if is_current {
+                if let Ok((
+                    tracker,
+                    progress_pub,
+                    mut latest_progress,
+                    current_safe_zone,
+                    amcl_pose,
+                )) = progress_query.get_mut(target.agent)
+                {
+                    let matches_current_sz = current_safe_zone
+                        .and_then(|csz| csz.0.as_ref())
+                        .map(|sz| sz.id == target.safe_zone_id)
+                        .unwrap_or(true);
+                    if matches_current_sz
+                        && tracker.plan_id.as_ref() == Some(&target.safe_zone_id.plan_id)
+                    {
+                        let current_pose = amcl_pose.map(|p| p.xy_yaw());
+                        if !tracker.is_target_pose_satisfied(current_pose) {
+                            warn!(
+                                "[{:?}] Nav2 reported goal succeeded before target pose was satisfied (current={:?}); retrying goal {:?}.",
+                                target.agent.index(),
+                                current_pose,
+                                target.safe_zone_id,
+                            );
+                            return Ok(target.clone());
+                        }
+                        if let Some(reached_prog) =
+                            tracker.mark_target_reached(latest_progress.0.as_ref())
+                        {
+                            let pose = amcl_pose
+                                .map(|p| PoseStamped {
+                                    header: p.0.header.clone(),
+                                    pose: p.0.pose.pose.clone(),
+                                })
+                                .unwrap_or_default();
+                            let sz_id = current_safe_zone
+                                .and_then(|csz| csz.0.as_ref().map(|sz| &sz.id))
+                                .or(Some(&target.safe_zone_id));
+                            let progress_msg = build_progress_status(
+                                pose,
+                                Progress::MODE_NAVIGATING,
+                                Some(&reached_prog),
+                                sz_id,
+                            );
+                            if latest_progress.0.as_ref() != Some(&progress_msg) {
+                                let _ = progress_pub.publisher.publish(progress_msg.clone());
+                                latest_progress.0 = Some(progress_msg);
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(result);
+        }
         Err(ref err) => match err.kind {
             InnerNavigationErrorKind::GoalAbortedError => {
                 let Some(ref handle) = err.handle else {
                     return Err(result);
                 };
                 let target = &handle.request;
-                let target_pose = target.target_pose.clone();
+                let active_goal = inner_nav_clients
+                    .get(target.agent)
+                    .ok()
+                    .and_then(|inner_client| inner_client.goal().as_ref());
 
-                if let Ok(inner_nav_client) = inner_nav_clients.get(target.agent) {
-                    if let Some(active_goal) = inner_nav_client.goal() {
-                        if active_goal.id() != &target.safe_zone_id {
-                            debug!(
-                                "[{:?}] Aborted goal is stale, not retrying",
+                if !should_publish_path_blocked(
+                    &target.safe_zone_id,
+                    active_goal.map(|goal| (goal.id(), goal.is_superseded())),
+                ) {
+                    info!(
+                        "[{:?}] Ignoring stale Nav2 abort {:?}",
+                        target.agent.index(),
+                        target.safe_zone_id,
+                    );
+                    return Err(result);
+                }
+
+                if let Ok(publisher) = plan_error_publishers.get(target.agent) {
+                    let plan_error = ros_env::rmf_prototype_msgs::msg::PlanError {
+                        error: ros_env::rmf_prototype_msgs::msg::Error {
+                            code: ros_env::rmf_prototype_msgs::msg::PlanError::CODE_PATH_BLOCKED,
+                            message: format!(
+                                "Nav2 goal aborted for agent {:?}: path blocked within safe zone",
                                 target.agent.index()
-                            );
-                            return Err(result);
-                        }
+                            ),
+                            parameters: String::new(),
+                        },
+                        plan_id: handle.request.safe_zone_id.plan_id.clone(),
+                    };
+                    if let Err(e) = publisher.publisher.publish(plan_error) {
+                        error!(
+                            "Failed to publish PlanError for agent {:?}: {:?}",
+                            target.agent.index(),
+                            e
+                        );
+                    } else {
+                        warn!(
+                            "[{:?}] Goal aborted by Nav2! Published PlanError CODE_PATH_BLOCKED to ~/plan/error.",
+                            target.agent.index()
+                        );
                     }
                 }
 
-                debug!("[{:?}] Goal aborted. Retrying", target.agent.index());
-                return Ok(InnerNavigationRequest {
-                    agent: target.agent,
-                    safe_zone_id: target.safe_zone_id.clone(),
-                    target_pose,
-                });
+                return Err(result);
             }
             InnerNavigationErrorKind::GoalCancelledError => {
                 // Only mark cancellation success for external cancellation
@@ -772,6 +913,16 @@ fn process_navigation_result(
         },
     }
     return Err(result);
+}
+
+fn should_publish_path_blocked(
+    completed_goal_id: &SafeZoneId,
+    active_goal: Option<(&SafeZoneId, bool)>,
+) -> bool {
+    matches!(
+        active_goal,
+        Some((active_goal_id, false)) if active_goal_id == completed_goal_id
+    )
 }
 
 /// Clears existing goal clients for this agent after verifying that the
@@ -803,9 +954,8 @@ fn cleanup_goal_client(
         if is_current {
             inner_nav_client.reset_goal();
         } else {
-            warn!(
-                "[{:?}] Found an incompatible SafeZoneId {:?} while attempting
-                to cleanup goal client!",
+            debug!(
+                "[{:?}] Ignoring stale Nav2 goal cleanup {:?}",
                 handle.request.agent.index(),
                 handle.request.safe_zone_id,
             );
@@ -815,5 +965,67 @@ fn cleanup_goal_client(
             "[{:?}] InnerNavigationClient not found!",
             handle.request.agent.index()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn safe_zone_id(session: u8, plan_version: u64, safe_zone_version: u64) -> SafeZoneId {
+        let mut id = SafeZoneId::default();
+        id.plan_id.destination_session.uuid[0] = session;
+        id.plan_id.plan_version = plan_version;
+        id.safe_zone_version = safe_zone_version;
+        id
+    }
+
+    #[test]
+    fn current_abort_publishes_path_blocked() {
+        let completed = safe_zone_id(1, 3, 7);
+
+        assert!(should_publish_path_blocked(
+            &completed,
+            Some((&completed, false)),
+        ));
+    }
+
+    #[test]
+    fn intentionally_superseded_abort_is_ignored() {
+        let completed = safe_zone_id(1, 3, 7);
+
+        assert!(!should_publish_path_blocked(
+            &completed,
+            Some((&completed, true)),
+        ));
+    }
+
+    #[test]
+    fn abort_from_older_plan_is_ignored() {
+        let completed = safe_zone_id(1, 3, 7);
+        let active = safe_zone_id(1, 4, 1);
+
+        assert!(!should_publish_path_blocked(
+            &completed,
+            Some((&active, false)),
+        ));
+    }
+
+    #[test]
+    fn abort_from_older_safe_zone_is_ignored() {
+        let completed = safe_zone_id(1, 3, 7);
+        let active = safe_zone_id(1, 3, 8);
+
+        assert!(!should_publish_path_blocked(
+            &completed,
+            Some((&active, false)),
+        ));
+    }
+
+    #[test]
+    fn abort_without_an_active_goal_is_ignored() {
+        let completed = safe_zone_id(1, 3, 7);
+
+        assert!(!should_publish_path_blocked(&completed, None));
     }
 }

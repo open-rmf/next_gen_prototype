@@ -20,27 +20,28 @@ import socketserver
 import subprocess
 import sys
 import threading
-import time
+from urllib.parse import parse_qs, urlparse
 
 from ament_index_python.packages import get_package_share_directory
-from geometry_msgs.msg import Point
-from nav_msgs.msg import Odometry, OccupancyGrid
+from nav_msgs.msg import OccupancyGrid, Odometry
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rmf_next_gen_reservation_msgs.msg import ReservationConfig
 from rmf_prototype_msgs.msg import (
     Destination,
     DestinationConstraints,
     DestinationError,
     DestinationGoal,
+    GraphElementKey,
     Participant,
     ParticipantList,
     Plan,
     Progress,
     Region,
+    TargetNode,
     TargetRegion,
 )
-from rmf_next_gen_reservation_msgs.msg import ReservationConfig
 
 
 # Global node reference for the HTTP request handler to access
@@ -53,12 +54,12 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, format, *args):
+    def log_message(self, fmt, *args):
         # Direct server logs to ROS logger instead of stderr
         if spawner_node:
-            spawner_node.get_logger().info(f"HTTP: {format % args}")
+            spawner_node.get_logger().info(f'HTTP: {fmt % args}')
         else:
-            super().log_message(format, *args)
+            super().log_message(fmt, *args)
 
     def do_GET(self):
         global spawner_node
@@ -79,15 +80,15 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
                 while True:
                     try:
                         data = q.get(timeout=5.0)
-                        self.wfile.write(f"data: {data}\n\n".encode('utf-8'))
+                        self.wfile.write(f'data: {data}\n\n'.encode('utf-8'))
                         self.wfile.flush()
                     except queue.Empty:
                         # Send keep-alive comment to prevent connection timeouts
-                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.write(b': keep-alive\n\n')
                         self.wfile.flush()
             except Exception as e:
                 if spawner_node:
-                    spawner_node.get_logger().info(f"SSE Client disconnected: {e}")
+                    spawner_node.get_logger().info(f'SSE Client disconnected: {e}')
             finally:
                 if spawner_node:
                     spawner_node.remove_client(q)
@@ -95,17 +96,26 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         elif self.path.startswith('/spawn'):
             # Parse query parameters
-            from urllib.parse import urlparse, parse_qs
             query = parse_qs(urlparse(self.path).query)
             name = query.get('name', [''])[0]
             x = float(query.get('x', [0.0])[0])
             y = float(query.get('y', [0.0])[0])
+            min_scale_str = query.get('min_action_scale', [None])[0]
+            max_scale_str = query.get('max_action_scale', [None])[0]
+            min_action_scale = float(min_scale_str) if min_scale_str is not None else None
+            max_action_scale = float(max_scale_str) if max_scale_str is not None else None
 
             if spawner_node and name:
-                spawner_node.spawn_robot(name, x, y)
-                self.send_ok_response({"status": "spawned", "name": name, "radius": 0.49})
+                spawner_node.spawn_robot(
+                    name,
+                    x,
+                    y,
+                    min_action_scale=min_action_scale,
+                    max_action_scale=max_action_scale,
+                )
+                self.send_ok_response({'status': 'spawned', 'name': name, 'radius': 0.49})
             else:
-                self.send_error_response("Missing name or spawner node inactive")
+                self.send_error_response('Missing name or spawner node inactive')
             return
 
         elif self.path.startswith('/reservation_config'):
@@ -119,11 +129,19 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
         elif self.path.startswith('/config'):
             use_dest = spawner_node.use_destination_server if spawner_node else False
-            self.send_ok_response({"default_radius": 0.49, "use_destination_server": use_dest})
+            site_file = spawner_node.site_file if spawner_node else ''
+            docks = spawner_node.site_docks if spawner_node else []
+            lanes = spawner_node.site_lanes if spawner_node else []
+            self.send_ok_response({
+                'default_radius': 0.49,
+                'use_destination_server': use_dest,
+                'site_file': site_file,
+                'docks': docks,
+                'lanes': lanes,
+            })
             return
 
         elif self.path.startswith('/destination'):
-            from urllib.parse import urlparse, parse_qs
             query = parse_qs(urlparse(self.path).query)
             name = query.get('name', [''])[0]
             x_str = query.get('x', [''])[0]
@@ -133,25 +151,25 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
                 xs = [float(val) for val in x_str.split(',')] if x_str else []
                 ys = [float(val) for val in y_str.split(',')] if y_str else []
                 spawner_node.set_goals(name, xs, ys)
-                self.send_ok_response({"status": "goals_set", "name": name})
+                self.send_ok_response({'status': 'goals_set', 'name': name})
             else:
-                self.send_error_response("Missing name or spawner node inactive")
+                self.send_error_response('Missing name or spawner node inactive')
             return
 
         elif self.path.startswith('/send_scenario'):
             if spawner_node:
                 spawner_node.send_scenario()
-                self.send_ok_response({"status": "scenario_sent"})
+                self.send_ok_response({'status': 'scenario_sent'})
             else:
-                self.send_error_response("Spawner node inactive")
+                self.send_error_response('Spawner node inactive')
             return
 
         elif self.path.startswith('/reset'):
             if spawner_node:
                 spawner_node.reset_scenario()
-                self.send_ok_response({"status": "reset"})
+                self.send_ok_response({'status': 'reset'})
             else:
-                self.send_error_response("Spawner node inactive")
+                self.send_error_response('Spawner node inactive')
             return
 
         # Otherwise serve static files
@@ -169,17 +187,22 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header('Content-Type', 'application/json')
         self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
-        self.wfile.write(json.dumps({"error": message}).encode('utf-8'))
+        self.wfile.write(json.dumps({'error': message}).encode('utf-8'))
 
 
 class RobotSpawnerNode(Node):
     def __init__(self):
         super().__init__('robot_spawner')
-        self.get_logger().info("Initializing Robot Spawner & HTTP Bridge Node...")
+        self.get_logger().info('Initializing Robot Spawner & HTTP Bridge Node...')
 
         # Parameters
         self.declare_parameter('use_destination_server', False)
         self.use_destination_server = self.get_parameter('use_destination_server').value
+        self.declare_parameter('port', 8080)
+        self.port = int(self.get_parameter('port').value)
+        self.declare_parameter('site_file', '')
+        self.site_file = str(self.get_parameter('site_file').value)
+        self.site_docks, self.site_lanes = self._load_site_docks(self.site_file)
 
         self.current_map = None
         self.active_processes = {}
@@ -243,25 +266,26 @@ class RobotSpawnerNode(Node):
             share_dir = get_package_share_directory('rmf_path_server_demo')
             self.web_dir = os.path.join(share_dir, 'www')
         except Exception as e:
-            self.get_logger().error(f"Failed to locate share directory: {e}")
-            self.web_dir = "./www"
+            self.get_logger().error(f'Failed to locate share directory: {e}')
+            self.web_dir = './www'
 
         # Start the HTTP server
-        self.start_http_server(port=8080)
+        self.start_http_server(port=self.port)
 
     def start_http_server(self, port):
         def serve():
-            handler = lambda *args, **kwargs: DemoRequestHandler(
-                *args, directory=self.web_dir, **kwargs
-            )
+            def handler(*args, **kwargs):
+                return DemoRequestHandler(
+                    *args, directory=self.web_dir, **kwargs
+                )
             try:
-                with ThreadingHTTPServer(("", port), handler) as httpd:
+                with ThreadingHTTPServer(('', port), handler) as httpd:
                     self.get_logger().info(
-                        f"Web server running on http://localhost:{port}/ serving {self.web_dir}"
+                        f'Web server running on http://localhost:{port}/ serving {self.web_dir}'
                     )
                     httpd.serve_forever()
             except Exception as e:
-                self.get_logger().error(f"HTTP Server error: {e}")
+                self.get_logger().error(f'HTTP Server error: {e}')
 
         self.web_thread = threading.Thread(target=serve, daemon=True)
         self.web_thread.start()
@@ -270,13 +294,15 @@ class RobotSpawnerNode(Node):
     def add_client(self, q):
         with self.sse_clients_lock:
             self.sse_clients.append(q)
-            self.get_logger().info(f"New SSE Client registered. Total clients: {len(self.sse_clients)}")
+            self.get_logger().info(
+                f'New SSE Client registered. Total clients: {len(self.sse_clients)}')
 
     def remove_client(self, q):
         with self.sse_clients_lock:
             if q in self.sse_clients:
                 self.sse_clients.remove(q)
-                self.get_logger().info(f"SSE Client removed. Total clients: {len(self.sse_clients)}")
+                self.get_logger().info(
+                    f'SSE Client removed. Total clients: {len(self.sse_clients)}')
 
     def broadcast(self, data):
         with self.sse_clients_lock:
@@ -290,24 +316,24 @@ class RobotSpawnerNode(Node):
     def reservation_config_callback(self, msg):
         def region_to_dict(region):
             return {
-                "hint": int(region.hint),
-                "points": [float(point) for point in region.points],
+                'hint': int(region.hint),
+                'points': [float(point) for point in region.points],
             }
 
         config = {
-            "type": "reservation_config",
-            "grid_size": float(msg.grid_size),
-            "safe_sets": [
+            'type': 'reservation_config',
+            'grid_size': float(msg.grid_size),
+            'safe_sets': [
                 {
-                    "name": safe_set.name,
-                    "region": region_to_dict(safe_set.region),
+                    'name': safe_set.name,
+                    'region': region_to_dict(safe_set.region),
                 }
                 for safe_set in msg.safe_sets
             ],
-            "parking_spots": [
+            'parking_spots': [
                 {
-                    "name": spot.name,
-                    "region": region_to_dict(spot.region),
+                    'name': spot.name,
+                    'region': region_to_dict(spot.region),
                 }
                 for spot in msg.parking_spots
             ],
@@ -322,31 +348,125 @@ class RobotSpawnerNode(Node):
     def map_callback(self, msg):
         data_list = list(msg.data)
         map_dict = {
-            "type": "map",
-            "info": {
-                "resolution": float(msg.info.resolution),
-                "width": int(msg.info.width),
-                "height": int(msg.info.height),
-                "origin": {
-                    "position": {
-                        "x": float(msg.info.origin.position.x),
-                        "y": float(msg.info.origin.position.y),
-                        "z": float(msg.info.origin.position.z)
+            'type': 'map',
+            'info': {
+                'resolution': float(msg.info.resolution),
+                'width': int(msg.info.width),
+                'height': int(msg.info.height),
+                'origin': {
+                    'position': {
+                        'x': float(msg.info.origin.position.x),
+                        'y': float(msg.info.origin.position.y),
+                        'z': float(msg.info.origin.position.z)
                     },
-                    "orientation": {
-                        "x": float(msg.info.origin.orientation.x),
-                        "y": float(msg.info.origin.orientation.y),
-                        "z": float(msg.info.origin.orientation.z),
-                        "w": float(msg.info.origin.orientation.w)
+                    'orientation': {
+                        'x': float(msg.info.origin.orientation.x),
+                        'y': float(msg.info.origin.orientation.y),
+                        'z': float(msg.info.origin.orientation.z),
+                        'w': float(msg.info.origin.orientation.w)
                     }
                 }
             },
-            "data": data_list
+            'data': data_list
         }
         self.current_map = map_dict
         self.broadcast(json.dumps(map_dict))
+
+    def _load_site_docks(self, site_file_path):
+        if not site_file_path or not os.path.exists(site_file_path):
+            return [], []
+        try:
+            with open(site_file_path, 'r', encoding='utf-8') as f:
+                site_data = json.load(f)
+        except Exception as e:
+            self.get_logger().error(f"Failed to read site_file '{site_file_path}': {e}")
+            return [], []
+
+        def extract_anchor_xy(pose):
+            if isinstance(pose, list) and len(pose) >= 2:
+                return (float(pose[0]), float(pose[1]))
+            if isinstance(pose, dict):
+                t2d = pose.get('Translate2D')
+                if isinstance(t2d, list) and len(t2d) >= 2:
+                    return (float(t2d[0]), float(t2d[1]))
+            return None
+
+        anchors = {}
+        for anchor_id, pose in site_data.get('anchors', {}).items():
+            xy = extract_anchor_xy(pose)
+            if xy is not None:
+                anchors[str(anchor_id)] = xy
+        for level_data in site_data.get('levels', {}).values():
+            if not isinstance(level_data, dict):
+                continue
+            for anchor_id, pose in level_data.get('anchors', {}).items():
+                xy = extract_anchor_xy(pose)
+                if xy is not None:
+                    anchors[str(anchor_id)] = xy
+
+        docks = []
+        nav_lanes = []
+        neighbors = {}
+        guided = site_data.get('navigation', {}).get('guided', {})
+        lanes = guided.get('lanes', {})
+        for lane_id, lane_data in lanes.items():
+            if not isinstance(lane_data, dict):
+                continue
+            lane_anchors = lane_data.get('anchors')
+            if isinstance(lane_anchors, list) and len(lane_anchors) >= 2:
+                left_id = str(lane_anchors[0])
+                right_id = str(lane_anchors[1])
+            else:
+                left_id = str(lane_data.get('left', ''))
+                right_id = str(lane_data.get('right', ''))
+            if left_id not in anchors or right_id not in anchors:
+                continue
+            lx, ly = anchors[left_id]
+            rx, ry = anchors[right_id]
+            neighbors.setdefault(left_id, []).append((rx, ry))
+            neighbors.setdefault(right_id, []).append((lx, ly))
+            forward = lane_data.get('forward', {})
+            is_dock = isinstance(forward, dict) and isinstance(forward.get('dock'), dict)
+            nav_lanes.append({
+                'x1': lx,
+                'y1': ly,
+                'x2': rx,
+                'y2': ry,
+                'is_dock': is_dock,
+            })
+
+        locations = guided.get('locations', {})
+        for loc_id, loc_data in locations.items():
+            if not isinstance(loc_data, dict):
+                continue
+            anchor_id = str(loc_data.get('anchor', ''))
+            if anchor_id not in anchors:
+                continue
+            tags = loc_data.get('tags', [])
+            if isinstance(tags, list) and any(
+                t == 'ParkingSpot' or (isinstance(t, dict) and 'ParkingSpot' in t)
+                for t in tags
+            ):
+                continue
+            anchor_neighbors = neighbors.get(anchor_id, [])
+            if len(anchor_neighbors) != 1:
+                continue
+            rx, ry = anchors[anchor_id]
+            lx, ly = anchor_neighbors[0]
+            dock_name = str(loc_data.get('name', f'location_{loc_id}'))
+            duration = float(loc_data.get('dock_duration', 3.0))
+            docks.append({
+                'name': dock_name,
+                'entry_x': lx,
+                'entry_y': ly,
+                'x': rx,
+                'y': ry,
+                'duration': duration,
+            })
+        return docks, nav_lanes
+
     # Spawns a mock simulator node
-    def spawn_robot(self, name, x, y):
+    def spawn_robot(self, name, x, y, min_action_scale=None, max_action_scale=None):
         if name in self.active_processes:
             poll = self.active_processes[name].poll()
             if poll is None:
@@ -363,6 +483,12 @@ class RobotSpawnerNode(Node):
             '-p', f'initial_y:={y}',
             '-p', 'publish_discovery:=false'
         ]
+        if self.site_file:
+            cmd.extend(['-p', f'site_file:={self.site_file}'])
+        if min_action_scale is not None:
+            cmd.extend(['-p', f'action_time_min_scale:={float(min_action_scale)}'])
+        if max_action_scale is not None:
+            cmd.extend(['-p', f'action_time_max_scale:={float(max_action_scale)}'])
 
         try:
             os.makedirs('mock_sim_logs', exist_ok=True)
@@ -386,7 +512,7 @@ class RobotSpawnerNode(Node):
             self.subscribe_to_destination_error(name)
 
         except Exception as e:
-            self.get_logger().error(f"Failed to spawn robot process: {e}")
+            self.get_logger().error(f'Failed to spawn robot process: {e}')
 
     def subscribe_to_odom(self, name):
         if name in self.odom_subs:
@@ -399,10 +525,10 @@ class RobotSpawnerNode(Node):
             x = msg.pose.pose.position.x
             y = msg.pose.pose.position.y
             data = json.dumps({
-                "type": "odom",
-                "name": r_name,
-                "x": x,
-                "y": y
+                'type': 'odom',
+                'name': r_name,
+                'x': x,
+                'y': y
             })
             self.broadcast(data)
 
@@ -425,19 +551,20 @@ class RobotSpawnerNode(Node):
                 blockers = []
                 for blocker in wp.departure_blockers:
                     blockers.append({
-                        "name": blocker.name,
-                        "required_progress": float(blocker.required_progress)
+                        'name': blocker.name,
+                        'required_progress': float(blocker.required_progress)
                     })
                 wps.append({
-                    "x": float(wp.position[0]),
-                    "y": float(wp.position[1]),
-                    "progress": float(wp.progress),
-                    "departure_blockers": blockers
+                    'x': float(wp.position[0]),
+                    'y': float(wp.position[1]),
+                    'progress': float(wp.progress),
+                    'departure_blockers': blockers
                 })
             data = json.dumps({
-                "type": "plan",
-                "name": r_name,
-                "waypoints": wps
+                'type': 'plan',
+                'name': r_name,
+                'plan_version': int(msg.plan_id.plan_version),
+                'waypoints': wps
             })
             self.broadcast(data)
 
@@ -456,9 +583,9 @@ class RobotSpawnerNode(Node):
 
         def progress_callback(msg, r_name=name):
             data = json.dumps({
-                "type": "progress",
-                "name": r_name,
-                "progress": float(msg.progress)
+                'type': 'progress',
+                'name': r_name,
+                'progress': float(msg.progress)
             })
             self.broadcast(data)
 
@@ -479,18 +606,19 @@ class RobotSpawnerNode(Node):
             try:
                 if msg.constraints.regions:
                     region = msg.constraints.regions[0].region
-                    if region.hint == Region.HINT_AXIS_ALIGNED_RECTANGLE and len(region.points) >= 2:
+                    if (region.hint == Region.HINT_AXIS_ALIGNED_RECTANGLE
+                            and len(region.points) >= 2):
                         gx = region.points[0]
                         gy = region.points[1]
                         data = json.dumps({
-                            "type": "active_destination",
-                            "name": r_name,
-                            "x": gx,
-                            "y": gy
+                            'type': 'active_destination',
+                            'name': r_name,
+                            'x': gx,
+                            'y': gy
                         })
                         self.broadcast(data)
             except Exception as e:
-                self.get_logger().error(f"Error parsing destination message: {e}")
+                self.get_logger().error(f'Error parsing destination message: {e}')
 
         self.destination_subs[name] = self.create_subscription(
             Destination,
@@ -508,10 +636,10 @@ class RobotSpawnerNode(Node):
 
         def error_callback(msg, r_name=name):
             data = json.dumps({
-                "type": "destination_error",
-                "name": r_name,
-                "code": int(msg.error.code),
-                "message": msg.error.message,
+                'type': 'destination_error',
+                'name': r_name,
+                'code': int(msg.error.code),
+                'message': msg.error.message,
             })
             self.get_logger().warn(
                 f"Destination rejected for '{r_name}': {msg.error.message}")
@@ -558,6 +686,12 @@ class RobotSpawnerNode(Node):
             topic = f'{name}/destination'
         return self.count_subscribers(topic) >= 1
 
+    def _find_dock_node_name(self, gx, gy):
+        for dock in self.site_docks:
+            if abs(dock['x'] - float(gx)) < 0.35 and abs(dock['y'] - float(gy)) < 0.35:
+                return dock['name']
+        return None
+
     def publish_destination(self, name):
         import uuid
         goals = self.robot_goals.get(name, [])
@@ -581,12 +715,20 @@ class RobotSpawnerNode(Node):
                     float(gy + 1.0)
                 ]
                 constraint.regions.append(target_region)
+                dock_name = self._find_dock_node_name(gx, gy)
+                if dock_name:
+                    target_node = TargetNode()
+                    target_node.key = GraphElementKey(name=[str(dock_name)])
+                    constraint.nodes.append(target_node)
                 goal_msg.one_of.append(constraint)
 
             goal_msg.cost_bias = [0.0] * len(goals)
 
             self.dest_goal_publishers[name].publish(goal_msg)
-            self.get_logger().info(f"Published DestinationGoal for '{name}' with {len(goals)} options, session {goal_msg.session.uuid}")
+            self.get_logger().info(
+                f"Published DestinationGoal for '{name}' with {len(goals)} options, "
+                f'session {goal_msg.session.uuid}'
+            )
 
         else:
             gx, gy = goals[0]
@@ -603,13 +745,21 @@ class RobotSpawnerNode(Node):
                 float(gy + 1.0)
             ]
             constraint.regions.append(target_region)
+            dock_name = self._find_dock_node_name(gx, gy)
+            if dock_name:
+                target_node = TargetNode()
+                target_node.key = GraphElementKey(name=[str(dock_name)])
+                constraint.nodes.append(target_node)
             dest_msg.constraints = constraint
 
             self.dest_publishers[name].publish(dest_msg)
-            self.get_logger().info(f"Published Destination for '{name}' to ({gx}, {gy}) with UUID {dest_msg.session.uuid}")
+            self.get_logger().info(
+                f"Published Destination for '{name}' to ({gx}, {gy}) with UUID "
+                f'{dest_msg.session.uuid}'
+            )
 
     def send_scenario(self):
-        self.get_logger().info("Broadcasting scenario goals and discovery...")
+        self.get_logger().info('Broadcasting scenario goals and discovery...')
 
         # 1. Publish discovery list containing all active robots
         discovery_msg = ParticipantList()
@@ -652,8 +802,9 @@ class RobotSpawnerNode(Node):
             0.1, publish_initial_goals_when_ready)
 
     def reset_scenario(self):
-        self.get_logger().info("Resetting scenario, shutting down all simulator processes...")
-        
+        self.get_logger().info(
+            'Resetting scenario, shutting down all simulator processes...')
+
         # Stop discovery timer
         if self.discovery_timer:
             self.discovery_timer.cancel()
@@ -674,7 +825,11 @@ class RobotSpawnerNode(Node):
 
         # Also run a clean pkill to kill any orphaned or untracked mock robot sims
         try:
-            subprocess.run(['pkill', '-f', 'rmf_mock_robot_sim'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(
+                ['pkill', '-f', 'rmf_mock_robot_sim'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
         except Exception:
             pass
 
@@ -716,7 +871,7 @@ class RobotSpawnerNode(Node):
             self.destroy_publisher(pub)
         self.dest_goal_publishers.clear()
 
-        self.get_logger().info("Reset complete.")
+        self.get_logger().info('Reset complete.')
 
     def shutdown(self):
         self.reset_scenario()

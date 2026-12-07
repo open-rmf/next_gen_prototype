@@ -29,11 +29,12 @@ from launch.actions import (
     LogInfo,
     OpaqueFunction,
     RegisterEventHandler,
+    SetEnvironmentVariable,
 )
-from launch.conditions import IfCondition
-from launch.event_handlers import OnShutdown
+from launch.conditions import IfCondition, UnlessCondition
+from launch.event_handlers import OnProcessExit, OnShutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, TextSubstitution
+from launch.substitutions import LaunchConfiguration, PythonExpression, TextSubstitution
 from launch_ros.actions import Node
 from nav2_common.launch import ParseMultiRobotPose
 
@@ -63,6 +64,9 @@ def generate_launch_description():
     rviz_config_file = LaunchConfiguration('rviz_config')
     use_robot_state_pub = LaunchConfiguration('use_robot_state_pub')
     use_rviz = LaunchConfiguration('use_rviz')
+    use_navigation = LaunchConfiguration('use_navigation')
+    staged_startup = LaunchConfiguration('staged_startup')
+    robot_sdf = LaunchConfiguration('robot_sdf')
     log_settings = LaunchConfiguration('log_settings', default='true')
 
     # Declare the launch arguments
@@ -108,29 +112,83 @@ def generate_launch_description():
         'use_rviz', default_value='True', description='Whether to start RVIZ'
     )
 
+    declare_use_navigation_cmd = DeclareLaunchArgument(
+        'use_navigation',
+        default_value='True',
+        description='Whether to enable the Nav2 planning and control stack',
+    )
+
+    declare_staged_startup_cmd = DeclareLaunchArgument(
+        'staged_startup',
+        default_value='False',
+        description='Start each robot stack after its transforms are ready.',
+    )
+
+    declare_use_simulator_cmd = DeclareLaunchArgument(
+        'use_simulator',
+        default_value='True',
+        description='Whether to start the Gazebo simulation server',
+    )
+
+    declare_start_gazebo_cmd = DeclareLaunchArgument(
+        'start_gazebo',
+        default_value=LaunchConfiguration('use_simulator'),
+        description='Alias for use_simulator: whether to start the Gazebo simulation server',
+    )
+
+    start_sim = PythonExpression([
+        "str('", LaunchConfiguration('use_simulator'), "').lower() in ('true', '1') and ",
+        "str('", LaunchConfiguration('start_gazebo'), "').lower() in ('true', '1')"
+    ])
+
+    has_clock = LaunchConfiguration('has_clock')
+    declare_has_clock_cmd = DeclareLaunchArgument(
+        'has_clock',
+        default_value=start_sim,
+        description='Whether to bridge the simulation clock to /clock (defaults to true if starting simulator)',
+    )
+
+    declare_gz_partition_cmd = DeclareLaunchArgument(
+        'gz_partition',
+        default_value=os.environ.get('GZ_PARTITION', 'sim'),
+        description='Gazebo Transport partition name',
+    )
+
+    declare_robot_sdf_cmd = DeclareLaunchArgument(
+        'robot_sdf',
+        default_value=os.path.join(sim_dir, 'urdf', 'gz_waffle.sdf.xacro'),
+        description='Full path to robot sdf file to spawn the robot in gazebo',
+    )
+
     # Start Gazebo with plugin providing the robot spawning service
     world_sdf = tempfile.mktemp(prefix='nav2_', suffix='.sdf')
     world_sdf_xacro = ExecuteProcess(
+        condition=IfCondition(start_sim),
         cmd=['xacro', '-o', world_sdf, ['headless:=', 'False'], world])
     start_gazebo_cmd = ExecuteProcess(
+        condition=IfCondition(start_sim),
         cmd=['gz', 'sim', '-r', '-s', world_sdf],
         output='screen',
     )
 
-    remove_temp_sdf_file = RegisterEventHandler(event_handler=OnShutdown(
-        on_shutdown=[
-            OpaqueFunction(function=lambda _: os.remove(world_sdf))
-        ]))
+    remove_temp_sdf_file = RegisterEventHandler(
+        condition=IfCondition(start_sim),
+        event_handler=OnShutdown(
+            on_shutdown=[
+                OpaqueFunction(function=lambda _: os.path.exists(world_sdf) and os.remove(world_sdf))
+            ]))
 
     robots_list = ParseMultiRobotPose('robots').value()
 
     # Define commands for launching the navigation instances
     bringup_cmd_group = []
-    for robot_name in robots_list:
+    staged_groups = []
+    for robot_index, robot_name in enumerate(robots_list):
         init_pose = robots_list[robot_name]
         namespace = robot_name + '/inner'
-        group = GroupAction(
-            [
+
+        def make_group(robot_autostart, condition, ready_node=None):
+            actions = [
                 LogInfo(
                     msg=[
                         'Launching namespace=',
@@ -161,11 +219,18 @@ def generate_launch_description():
                         'map': map_yaml_file,
                         'use_sim_time': 'True',
                         'params_file': params_file,
-                        'autostart': autostart,
+                        'autostart': robot_autostart,
                         'use_rviz': 'False',
                         'use_simulator': 'False',
                         'headless': 'False',
                         'use_robot_state_pub': use_robot_state_pub,
+                        'use_navigation': use_navigation,
+                        'clock_topic': PythonExpression([
+                            "'/clock' if (str('",
+                            has_clock,
+                            "').lower() in ('true', '1') and ",
+                            f"{robot_index} == 0) else '/{namespace}/clock'",
+                        ]),
                         'x_pose': TextSubstitution(text=str(init_pose['x'])),
                         'y_pose': TextSubstitution(text=str(init_pose['y'])),
                         'z_pose': TextSubstitution(text=str(init_pose['z'])),
@@ -173,12 +238,32 @@ def generate_launch_description():
                         'pitch': TextSubstitution(text=str(init_pose['pitch'])),
                         'yaw': TextSubstitution(text=str(init_pose['yaw'])),
                         'robot_name': TextSubstitution(text=robot_name),
+                        'robot_sdf': robot_sdf,
                     }.items(),
                 ),
             ]
-        )
+            if ready_node is not None:
+                actions.append(ready_node)
+            return GroupAction(actions, condition=condition)
 
-        bringup_cmd_group.append(group)
+        bringup_cmd_group.append(
+            make_group(autostart, UnlessCondition(staged_startup))
+        )
+        staged_init = Node(
+            package='demo_world',
+            executable='staged_nav2_init',
+            arguments=[
+                str(init_pose['x']),
+                str(init_pose['y']),
+                str(init_pose['yaw']),
+            ],
+            namespace=namespace,
+            output='screen',
+            remappings=[('/tf', 'tf'), ('/tf_static', 'tf_static')],
+        )
+        staged_groups.append(
+            make_group('False', IfCondition(staged_startup), staged_init)
+        )
 
     set_env_vars_resources = AppendEnvironmentVariable(
         'GZ_SIM_RESOURCE_PATH', os.path.join(sim_dir, 'models'))
@@ -199,12 +284,21 @@ def generate_launch_description():
     ld.add_action(declare_autostart_cmd)
     ld.add_action(declare_rviz_config_file_cmd)
     ld.add_action(declare_use_robot_state_pub_cmd)
+    ld.add_action(declare_use_navigation_cmd)
+    ld.add_action(declare_staged_startup_cmd)
+    ld.add_action(declare_use_simulator_cmd)
+    ld.add_action(declare_start_gazebo_cmd)
+    ld.add_action(declare_has_clock_cmd)
+    ld.add_action(declare_gz_partition_cmd)
+    ld.add_action(SetEnvironmentVariable('GZ_PARTITION', LaunchConfiguration('gz_partition')))
+    ld.add_action(declare_robot_sdf_cmd)
 
     # initial localization node
     for robot_name in robots_list:
         init_pose = robots_list[robot_name]
         namespace = robot_name + '/inner'
         ld.add_action(Node(
+                      condition=UnlessCondition(staged_startup),
                       package='demo_world',
                       executable='set_init',
                       arguments=[str(init_pose['x']), str(init_pose['y']), str(init_pose['yaw'])],
@@ -213,7 +307,15 @@ def generate_launch_description():
 
     # Add the actions to start gazebo, robots and simulations
     ld.add_action(world_sdf_xacro)
-    ld.add_action(start_gazebo_cmd)
+    ld.add_action(
+        RegisterEventHandler(
+            condition=IfCondition(start_sim),
+            event_handler=OnProcessExit(
+                target_action=world_sdf_xacro,
+                on_exit=[start_gazebo_cmd],
+            ),
+        )
+    )
     ld.add_action(remove_temp_sdf_file)
 
     ld.add_action(LogInfo(msg=['number_of_robots=', str(len(robots_list))]))
@@ -242,5 +344,8 @@ def generate_launch_description():
 
     for cmd in bringup_cmd_group:
         ld.add_action(cmd)
+
+    for group in staged_groups:
+        ld.add_action(group)
 
     return ld

@@ -12,25 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use rclrs::{Context, CreateBasicExecutor, IntoPrimitiveOptions, SpinOptions};
-use rmf_plan_executor::PlanExecutor;
-use ros_env::nav_msgs::msg::Odometry;
-use ros_env::rmf_prototype_msgs::msg::{ParticipantList, Plan};
+use rclrs::{Context, CreateBasicExecutor, IntoPrimitiveOptions, ParameterRange, SpinOptions};
+use rmf_plan_executor::{PlanExecutorConfig, PlanExecutorRosNode};
+use ros_env::geometry_msgs::msg::Pose;
+use ros_env::nav_msgs::msg::OccupancyGrid;
+use ros_env::rmf_prototype_msgs::msg::{ParticipantList, Plan, Progress};
 use std::collections::HashMap;
+use std::env;
 
 struct RobotConnections {
-    _odom_subscription: rclrs::WorkerSubscription<Odometry, PlanExecutor>,
-    _plan_subscription: rclrs::WorkerSubscription<Plan, PlanExecutor>,
+    _progress_subscription: rclrs::WorkerSubscription<Progress, PlanExecutorRosNode>,
+    _plan_subscription: rclrs::WorkerSubscription<Plan, PlanExecutorRosNode>,
 }
 
 struct ExecutorDiscoveryServer {
     node: rclrs::Node,
     active_robots: HashMap<String, RobotConnections>,
-    executor_worker: rclrs::Worker<PlanExecutor>,
+    executor_worker: rclrs::Worker<PlanExecutorRosNode>,
 }
 
 impl ExecutorDiscoveryServer {
-    fn new(node: rclrs::Node, executor_worker: rclrs::Worker<PlanExecutor>) -> Self {
+    fn new(node: rclrs::Node, executor_worker: rclrs::Worker<PlanExecutorRosNode>) -> Self {
         Self {
             node,
             active_robots: HashMap::new(),
@@ -44,8 +46,161 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut executor = context.create_basic_executor();
     let node = executor.create_node("plan_executor")?;
 
+    let param_grid_width = node
+        .declare_parameter("grid_width")
+        .default(20i64)
+        .mandatory()
+        .map(|p| u32::try_from(p.get()).expect("grid_width must be a non-negative u32"))
+        .unwrap_or(20);
+
+    let param_grid_height = node
+        .declare_parameter("grid_height")
+        .default(20i64)
+        .mandatory()
+        .map(|p| u32::try_from(p.get()).expect("grid_height must be a non-negative u32"))
+        .unwrap_or(20);
+
+    let param_grid_resolution = node
+        .declare_parameter("grid_resolution")
+        .default(1.0f64)
+        .mandatory()
+        .map(|p| p.get() as f32)
+        .unwrap_or(1.0);
+
+    let param_grid_size = node
+        .declare_parameter("grid_size")
+        .default(1.0f64)
+        .mandatory()
+        .map(|p| p.get() as f32)
+        .unwrap_or(1.0);
+
+    let param_grid_origin_x = node
+        .declare_parameter("grid_origin_x")
+        .default(0.0f64)
+        .mandatory()
+        .map(|p| p.get())
+        .unwrap_or(0.0);
+
+    let param_grid_origin_y = node
+        .declare_parameter("grid_origin_y")
+        .default(0.0f64)
+        .mandatory()
+        .map(|p| p.get())
+        .unwrap_or(0.0);
+
+    let param_grid_subdivision = node
+        .declare_parameter("grid_subdivision")
+        .default(1i64)
+        .range(ParameterRange {
+            lower: Some(1),
+            upper: Some(64),
+            step: None,
+        })
+        .description("Subdivision factor applied to /map cells for SafeZone Voronoi allocation")
+        .read_only()?
+        .get() as u32;
+
+    let param_blur_radius = node
+        .declare_parameter("blur_radius")
+        .default(1.0f64)
+        .range(ParameterRange {
+            lower: Some(0.0),
+            upper: Some(f32::MAX as f64),
+            step: None,
+        })
+        .description(
+            "Footprint dilation / blur radius in subdivided grid cells for SafeZone Voronoi allocation",
+        )
+        .read_only()?
+        .get() as f32;
+
+    let args: Vec<String> = env::args().collect();
+    let get_cli_arg = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|i| args.get(i + 1).cloned())
+            .or_else(|| {
+                let prefix = format!("{}=", flag);
+                args.iter()
+                    .find_map(|arg| arg.strip_prefix(&prefix).map(String::from))
+            })
+    };
+
+    let grid_width = get_cli_arg("--grid-width")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(param_grid_width);
+
+    let grid_height = get_cli_arg("--grid-height")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(param_grid_height);
+
+    let grid_resolution = get_cli_arg("--grid-resolution")
+        .or_else(|| get_cli_arg("--grid-size"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| {
+            if param_grid_size != 1.0 && param_grid_resolution == 1.0 {
+                param_grid_size
+            } else {
+                param_grid_resolution
+            }
+        });
+
+    let grid_origin_x = get_cli_arg("--grid-origin-x")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(param_grid_origin_x);
+
+    let grid_origin_y = get_cli_arg("--grid-origin-y")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(param_grid_origin_y);
+
+    let grid_subdivision = get_cli_arg("--grid-subdivision")
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|v| v.clamp(1, 64))
+        .unwrap_or(param_grid_subdivision);
+
+    let blur_radius = get_cli_arg("--blur-radius")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.max(0.0))
+        .unwrap_or(param_blur_radius);
+
+    let mut origin = Pose::default();
+    origin.position.x = grid_origin_x;
+    origin.position.y = grid_origin_y;
+    origin.orientation.w = 1.0;
+
+    let config = PlanExecutorConfig::new(grid_width, grid_height, grid_resolution, origin)
+        .with_subdivision(grid_subdivision)
+        .with_blur_radius(blur_radius);
+
+    rclrs::log!(
+        node.logger(),
+        "PlanExecutor initialized with grid: width={}, height={}, resolution={}, origin=({}, {}), subdivision={}, blur_radius={}",
+        config.grid_width,
+        config.grid_height,
+        config.grid_resolution,
+        config.grid_origin.position.x,
+        config.grid_origin.position.y,
+        config.grid_subdivision,
+        config.blur_radius
+    );
+
     // Create the executor worker
-    let executor_worker = node.create_worker(PlanExecutor::new(node.clone()));
+    let executor_worker =
+        node.create_worker(PlanExecutorRosNode::with_config(node.clone(), config));
+
+    // Subscribe to map to auto-reconfigure grid size, resolution, and origin
+    let _map_subscription = executor_worker.create_subscription::<OccupancyGrid, _>(
+        "/map".transient_local().reliable(),
+        move |executor: &mut PlanExecutorRosNode, msg: OccupancyGrid| {
+            executor.handle_map(msg);
+        },
+    )?;
 
     // Create the discovery worker
     let discovery_worker = node.create_worker(ExecutorDiscoveryServer::new(
@@ -60,7 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .transient_local()
             .reliable()
             .keep_last(10),
-        move |executor: &mut PlanExecutor, msg: ParticipantList| {
+        move |executor: &mut PlanExecutorRosNode, msg: ParticipantList| {
             let (added, removed) = tracker.update(&msg);
             for robot_id in removed {
                 executor.handle_robot_removed(&robot_id);
@@ -85,22 +240,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     robot_id
                 );
 
+                let register_id = robot_id.to_string();
+                std::mem::drop(server.executor_worker.run(
+                    move |executor: &mut PlanExecutorRosNode| {
+                        executor.handle_robot_added(&register_id, 0.49);
+                    },
+                ));
+
                 let robot_id_clone = robot_id.to_string();
                 let robot_id_clone2 = robot_id.to_string();
-                let odom_topic = robot_id.to_string() + "/odom";
+                let progress_topic = robot_id.to_string() + "/plan/progress";
                 let plan_topic = robot_id.to_string() + "/plan";
 
-                let odom_sub = match server.executor_worker.create_subscription::<Odometry, _>(
-                    odom_topic.as_str().reliable(),
-                    move |executor: &mut PlanExecutor, msg: Odometry| {
-                        executor.handle_odometry(&robot_id_clone, msg);
+                let progress_sub = match server.executor_worker.create_subscription::<Progress, _>(
+                    progress_topic.as_str().transient_local().reliable(),
+                    move |executor: &mut PlanExecutorRosNode, msg: Progress| {
+                        executor.handle_progress(&robot_id_clone, msg);
                     },
                 ) {
                     Ok(sub) => sub,
                     Err(err) => {
                         rclrs::log_error!(
                             server.node.logger(),
-                            "Failed to create odom subscription on executor_worker for {}: {:?}",
+                            "Failed to create progress subscription on executor_worker for {}: {:?}",
                             robot_id,
                             err
                         );
@@ -110,7 +272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let plan_sub = match server.executor_worker.create_subscription::<Plan, _>(
                     plan_topic.as_str().transient_local().reliable(),
-                    move |executor: &mut PlanExecutor, msg: Plan| {
+                    move |executor: &mut PlanExecutorRosNode, msg: Plan| {
                         executor.handle_plan(&robot_id_clone2, msg);
                     },
                 ) {
@@ -129,7 +291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 server.active_robots.insert(
                     robot_id.to_string(),
                     RobotConnections {
-                        _odom_subscription: odom_sub,
+                        _progress_subscription: progress_sub,
                         _plan_subscription: plan_sub,
                     },
                 );
