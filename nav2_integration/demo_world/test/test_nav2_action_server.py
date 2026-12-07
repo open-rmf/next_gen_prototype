@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -49,6 +50,7 @@ class TestNav2ActionServer(unittest.TestCase):
         self.nav2_traffic_proc = subprocess.Popen(
             ['ros2', 'run', 'rmf_nav2_traffic', 'nav2_traffic'],
             env=env,
+            start_new_session=True,
         )
         self.context = rclpy.context.Context()
         self.context.init(domain_id=domain_id)
@@ -86,12 +88,31 @@ class TestNav2ActionServer(unittest.TestCase):
         self.spin_thread.join(timeout=2.0)
         self.node.destroy_node()
         self.context.try_shutdown()
-        self.nav2_traffic_proc.terminate()
+        pgid = self.nav2_traffic_proc.pid
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         try:
             self.nav2_traffic_proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
-            self.nav2_traffic_proc.kill()
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             self.nav2_traffic_proc.wait(timeout=2.0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
     def make_safe_zone(self, session_uuid, plan_version, safe_zone_version, x, y, yaw=0.0):
         msg = SafeZone()
