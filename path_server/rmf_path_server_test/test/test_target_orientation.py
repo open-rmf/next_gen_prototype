@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import math
+import os
 import threading
 import time
 import unittest
 
+from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from launch import LaunchDescription
 import launch_ros.actions
@@ -67,6 +69,11 @@ def generate_test_description():
         package='rmf_nav2_traffic',
         executable='nav2_traffic',
         output='screen',
+        arguments=['--config', os.path.join(
+            get_package_share_directory('rmf_nav2_traffic'),
+            'config',
+            'config.yaml',
+        )],
     )
 
     return LaunchDescription([
