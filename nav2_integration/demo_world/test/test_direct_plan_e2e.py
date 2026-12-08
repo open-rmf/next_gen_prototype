@@ -19,6 +19,7 @@ import time
 import unittest
 
 from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from launch import LaunchDescription
 from launch.actions import SetEnvironmentVariable
@@ -61,10 +62,17 @@ def generate_test_description():
         output='screen',
     )
 
+    nav2_traffic_config = os.path.join(
+        get_package_share_directory('rmf_nav2_traffic'),
+        'config',
+        'config.yaml',
+    )
+
     nav2_traffic = launch_ros.actions.Node(
         package='rmf_nav2_traffic',
         executable='nav2_traffic',
         output='screen',
+        arguments=['--config', nav2_traffic_config],
     )
 
     return LaunchDescription([

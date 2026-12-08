@@ -20,6 +20,7 @@ import time
 import unittest
 
 from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.msg import Costmap
@@ -47,8 +48,20 @@ class TestNav2ActionServer(unittest.TestCase):
         type(self)._next_domain_id += 1
         env = os.environ.copy()
         env['ROS_DOMAIN_ID'] = str(domain_id)
+        nav2_traffic_config = os.path.join(
+            get_package_share_directory('rmf_nav2_traffic'),
+            'config',
+            'config.yaml',
+        )
         self.nav2_traffic_proc = subprocess.Popen(
-            ['ros2', 'run', 'rmf_nav2_traffic', 'nav2_traffic'],
+            [
+                'ros2',
+                'run',
+                'rmf_nav2_traffic',
+                'nav2_traffic',
+                '--config',
+                nav2_traffic_config,
+            ],
             env=env,
             start_new_session=True,
         )
