@@ -25,6 +25,7 @@ use ros_env::{
     },
     unique_identifier_msgs::msg::UUID as RosUuid,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc::{error::SendError, unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
@@ -45,18 +46,18 @@ pub struct NavigateToPoseServer {
 
 #[derive(Component, Clone, Debug, Default)]
 pub struct CancelledNavigationSessions {
-    sessions: Vec<RosUuid>,
+    // Store the raw 16-byte UUID array (`[u8; 16]`), which always implements `Eq + Hash`
+    // even if generated `RosUuid` (`unique_identifier_msgs::msg::UUID`) does not derive `Hash`.
+    sessions: HashSet<[u8; 16]>,
 }
 
 impl CancelledNavigationSessions {
     pub fn insert(&mut self, session: RosUuid) {
-        if !self.sessions.contains(&session) {
-            self.sessions.push(session);
-        }
+        self.sessions.insert(session.uuid);
     }
 
     pub fn contains(&self, session: &RosUuid) -> bool {
-        self.sessions.contains(session)
+        self.sessions.contains(&session.uuid)
     }
 }
 

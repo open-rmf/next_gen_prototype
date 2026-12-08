@@ -539,7 +539,9 @@ pub fn should_preempt_goal(
     current_action: &InnerNavigationAction,
 ) -> bool {
     is_safe_zone_newer(candidate_id, current_id)
-        || (candidate_id == current_id && candidate_action != current_action)
+        || (candidate_id == current_id
+            && matches!(current_action, InnerNavigationAction::NavigateToPose)
+            && !matches!(candidate_action, InnerNavigationAction::NavigateToPose))
 }
 
 /// Step 1 (Blocking): Preempts any older active goal and routes the target into
@@ -1389,8 +1391,23 @@ mod tests {
         let dock = InnerNavigationAction::DockRobot {
             navigate_to_staging_pose: false,
         };
+        let undock = InnerNavigationAction::UndockRobot;
 
+        // Same action on same SafeZoneId does not preempt.
         assert!(!should_preempt_goal(&sz, &nav, &sz, &nav));
+        assert!(!should_preempt_goal(&sz, &dock, &sz, &dock));
+        assert!(!should_preempt_goal(&sz, &undock, &sz, &undock));
+
+        // Action upgrades (NavigateToPose -> DockRobot / UndockRobot) preempt on the same SafeZoneId.
         assert!(should_preempt_goal(&sz, &dock, &sz, &nav));
+        assert!(should_preempt_goal(&sz, &undock, &sz, &nav));
+
+        // Action downgrades (DockRobot / UndockRobot -> NavigateToPose) do NOT preempt on the same SafeZoneId.
+        assert!(!should_preempt_goal(&sz, &nav, &sz, &dock));
+        assert!(!should_preempt_goal(&sz, &nav, &sz, &undock));
+
+        // Newer SafeZoneId always preempts, even from DockRobot -> NavigateToPose.
+        let newer_sz = safe_zone_id(1, 2, 4);
+        assert!(should_preempt_goal(&newer_sz, &nav, &sz, &dock));
     }
 }
