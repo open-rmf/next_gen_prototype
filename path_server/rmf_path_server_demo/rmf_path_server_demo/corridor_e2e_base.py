@@ -16,6 +16,8 @@ import math
 import time
 import unittest
 
+from lifecycle_msgs.msg import State
+from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.msg import Costmap
 from nav_msgs.msg import OccupancyGrid
@@ -32,7 +34,6 @@ from rmf_prototype_msgs.msg import (
     SafeZone,
 )
 from std_msgs.msg import Header
-from std_srvs.srv import Trigger
 
 
 def stamp_to_seq(stamp) -> int:
@@ -89,8 +90,8 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
                 latched_qos,
             )
             cls.lifecycle_clients[robot] = cls.node.create_client(
-                Trigger,
-                f'/{robot}/inner/lifecycle_manager_navigation/is_active',
+                GetState,
+                f'/{robot}/inner/bt_navigator/get_state',
             )
             cls.inner_nav_clients[robot] = ActionClient(
                 cls.node,
@@ -165,7 +166,10 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
                     fut, sent_at = entry
                     if fut.done():
                         try:
-                            if fut.result().success:
+                            if (
+                                fut.result().current_state.id
+                                == State.PRIMARY_STATE_ACTIVE
+                            ):
                                 nav2_active.add(robot)
                         except Exception:
                             pass
@@ -180,7 +184,7 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
                     and client.service_is_ready()
                 ):
                     pending_futures[robot] = (
-                        client.call_async(Trigger.Request()),
+                        client.call_async(GetState.Request()),
                         now,
                     )
 
