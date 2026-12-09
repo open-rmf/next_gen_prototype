@@ -131,3 +131,13 @@ We would appreciate community input on several open design questions:
 1. **Error recovery boundaries**: Keeping `ProcessSpec.on_error` minimal (`ON_ERROR_CANCEL_TRAJECTORY` vs. `ON_ERROR_CONTINUE`) delegates fleet-wide reactions (stalling other robots, parking detours, retries, or operator escalation) to higher-level listeners on `~/plan/process/error` and `~/plan/error`. Does this boundary feel right, or are there local recovery strategies (such as automatic retries incrementing `process_version`) that belong inside the Plan Executor?
 2. **Interruptible process semantics**: `ProcessSpec.msg` includes an `interruptible` flag, which currently returns `ProcessError.CODE_UNSUPPORTED`. When we implement preemption, should interruption be triggered implicitly by a superseded `plan_id` or via an explicit cancel signal, and how should executors report partial rollback/unwinding?
 3. **Default `progress_timeout` and executor discovery**: `ProcessSpec.progress_timeout` catches missing or crashed executors via `CODE_PROGRESS_TIMEOUT`, but should deployments also have a separate startup/acknowledgment timeout distinct from the running heartbeat timeout, or an explicit executor discovery topic?
+4. **Progress heartbeat vs. `SessionRefresh`**: In the [interface taxonomy](https://discourse.openrobotics.org/t/taxonomy-of-interfaces-for-the-next-generation/44310), `-/session_refresh` lets a restarted node reset upstream sessions after a crash, whereas `ProcessSpec.progress_timeout` + periodic `STATUS_RUNNING` heartbeats act as a silence/liveness watchdog on the Plan Executor side:
+
+   | Failure mode | Caught by `SessionRefresh`? | Caught by `progress_timeout` + heartbeat? |
+   | --- | --- | --- |
+   | **No matching executor running** (wrong `executor_type` or not launched) | No | Yes |
+   | **Executor crashes and stays dead** (no auto-restart or crash-looping) | No | Yes |
+   | **Executor hangs, deadlocks, or is network-partitioned** | No | Yes |
+   | **Executor crashes and restarts cleanly** | Yes (faster than waiting for timeout) | Yes (after `progress_timeout` elapses) |
+
+   We currently treat these as complementary—`progress_timeout` catches silent failures and applies per-process `on_error` policies without resetting unrelated sessions or blindly re-dispatching non-idempotent physical processes. Should `rmf_process_executor` also publish `SessionRefresh` on restart, or is the progress heartbeat + `on_error` boundary sufficient?
