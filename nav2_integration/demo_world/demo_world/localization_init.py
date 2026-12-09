@@ -10,6 +10,7 @@ from rclpy.task import Future
 
 
 class ReadyInitialPoseClient(Node):
+
     def __init__(self, x, y, yaw):
         super().__init__('ready_init_pose_client')
         self.future = Future()

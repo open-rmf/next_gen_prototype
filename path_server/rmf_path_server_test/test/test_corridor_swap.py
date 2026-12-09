@@ -104,6 +104,7 @@ def generate_test_description():
 
 
 class TestCorridorSwap(unittest.TestCase):
+
     @classmethod
     def setUpClass(cls):
         rclpy.init()

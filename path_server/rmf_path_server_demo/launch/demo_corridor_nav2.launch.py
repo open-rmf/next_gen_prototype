@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -24,7 +25,37 @@ from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
-from nav2_common.launch import ParseMultiRobotPose, RewrittenYaml
+from nav2_common.launch import RewrittenYaml
+import yaml
+
+
+class ParseMultiRobotPose:
+    """Parse multi-robot poses from launch CLI arguments (replaced in Lyrical nav2_common)."""
+
+    def __init__(self, target_argument):
+        self.target_argument = target_argument
+
+    def value(self):
+        prefix = f'{self.target_argument}:='
+        raw = next(
+            (arg[len(prefix):] for arg in sys.argv if arg.startswith(prefix)),
+            '',
+        )
+        if not raw:
+            return {}
+        robots = {}
+        for entry in raw.split(';'):
+            entry = entry.strip()
+            if not entry or '=' not in entry:
+                continue
+            name, pose_yaml = entry.split('=', 1)
+            pose = {
+                'x': 0.0, 'y': 0.0, 'z': 0.0,
+                'roll': 0.0, 'pitch': 0.0, 'yaw': 0.0,
+            }
+            pose.update(yaml.safe_load(pose_yaml) or {})
+            robots[name.strip()] = pose
+        return robots
 
 
 def generate_launch_description():

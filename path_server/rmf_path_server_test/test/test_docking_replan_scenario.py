@@ -109,6 +109,7 @@ def generate_test_description():
 
 
 class TestDockingReplanScenario(unittest.TestCase):
+
     @classmethod
     def setUpClass(cls):
         rclpy.init()
