@@ -23,6 +23,7 @@ use futures::FutureExt;
 use rmf_participant_discovery::ParticipantTracker;
 use ros_env::rmf_prototype_msgs::msg::{
     Error as RmfError, ParticipantList, Process, ProcessError, ProcessId, ProcessProgress,
+    SessionRefresh,
 };
 pub use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -57,6 +58,11 @@ pub struct ProcessProgressPublisher {
 #[derive(Component)]
 pub struct ProcessErrorPublisher {
     pub publisher: Arc<RosPublisher<ProcessError>>,
+}
+
+#[derive(Component)]
+pub struct ProcessSessionRefreshPublisher {
+    pub publisher: Arc<RosPublisher<SessionRefresh>>,
 }
 
 pub type ProcessKey = ProcessId;
@@ -613,6 +619,7 @@ fn setup_agent_io(
     mut commands: Commands,
     agents: Query<&ProcessAgent>,
     node: Res<RclrsNode>,
+    config: Res<ProcessExecutorConfig>,
 ) {
     let e = trigger.target();
     let Ok(agent) = agents.get(e) else {
@@ -621,6 +628,7 @@ fn setup_agent_io(
     let process_topic = format!("{}/plan/process", agent.name);
     let progress_topic = format!("{}/plan/process/progress", agent.name);
     let error_topic = format!("{}/plan/process/error", agent.name);
+    let session_refresh_topic = format!("{}/plan/process/session_refresh", agent.name);
 
     let sub = Arc::new(RosSubscription::<Process>::new(&node, process_topic));
     let pub_ = Arc::new(RosPublisher::<ProcessProgress>::new_transient_local(
@@ -631,11 +639,22 @@ fn setup_agent_io(
         &node,
         error_topic,
     ));
+    let session_refresh_pub = Arc::new(RosPublisher::<SessionRefresh>::new_transient_local(
+        &node,
+        session_refresh_topic,
+    ));
+    let _ = session_refresh_pub.publish(SessionRefresh {
+        requested_by: config.executor_type.clone(),
+        reason: "Process executor discovered agent".to_string(),
+    });
 
     commands.entity(e).insert((
         ProcessSubscription { subscriber: sub },
         ProcessProgressPublisher { publisher: pub_ },
         ProcessErrorPublisher { publisher: err_pub },
+        ProcessSessionRefreshPublisher {
+            publisher: session_refresh_pub,
+        },
         ProcessAgentState::default(),
     ));
 }

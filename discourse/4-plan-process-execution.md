@@ -13,10 +13,11 @@ This post proposes the `~/plan/process` component for the Next Generation of Ope
   * `uint8 on_error`: declares the local failure behavior (`ON_ERROR_CANCEL_TRAJECTORY` or `ON_ERROR_CONTINUE`); higher-level fleet reactions (such as stalling other robots or diverting to parking) can be implemented by external listeners subscribing to `~/plan/process/error` or `~/plan/error`
   * `builtin_interfaces/Duration progress_timeout`: liveness watchdog; if no `ProcessProgress` heartbeat is received within this duration (e.g., no matching executor is listening or the executor crashed), the Plan Executor itself emits `ProcessError.CODE_PROGRESS_TIMEOUT` and applies `on_error`
 * Introduces [`ProcessId.msg`](../rmf_prototype_msgs/msg/ProcessId.msg) (`plan_id`, `waypoint_id`, `phase`, `process_version`), parallel to `PlanId` and `SafeZoneId`
-* Adds three component topics under `~/plan`:
+* Adds four component topics under `~/plan`:
   * `~/plan/process` ([`Process.msg`](../rmf_prototype_msgs/msg/Process.msg)) — published by the Plan Executor to trigger a waypoint's `arrival_process` or `departure_process`
   * `~/plan/process/progress` ([`ProcessProgress.msg`](../rmf_prototype_msgs/msg/ProcessProgress.msg)) — published by a Process Executor to report running, succeeded, or failed lifecycle status
   * `~/plan/process/error` ([`ProcessError.msg`](../rmf_prototype_msgs/msg/ProcessError.msg)) — published by a Process Executor with structured error details when a process fails or cannot be executed
+  * `~/plan/process/session_refresh` ([`SessionRefresh.msg`](../rmf_prototype_msgs/msg/SessionRefresh.msg)) — published by a Process Executor upon discovering an agent (e.g. on startup or after a crash/restart) with `requested_by` set to its `executor_type`; if a matching process is active, the Plan Executor cancels/fails it and emits `ProcessError.CODE_SESSION_REFRESH` and `PlanError`
 * Decouples process execution from traffic release management (`rmf_plan_executor`), allowing deployments to swap in or run multiple process executors side-by-side
 * Supports populating waypoint processes either on `DestinationConstraints` or from the site navigation graph (`site.json`)
 * Provides a reference `rmf_process_executor` built on `bevy_ros2` and `crossflow` that can run full Crossflow JSON diagrams and custom registered nodes
@@ -70,7 +71,8 @@ Following the [interface taxonomy](https://discourse.openrobotics.org/t/taxonomy
   * `builtin_interfaces/Duration progress_timeout`: Maximum duration the Plan Executor will wait without `ProcessProgress` feedback before raising `ProcessError.CODE_PROGRESS_TIMEOUT` and triggering `on_error`. A zero duration disables the timeout.
 * `~/plan/process` — [`Process.msg`](../rmf_prototype_msgs/msg/Process.msg): `ProcessId process_id`, `ProcessSpec spec`.
 * `~/plan/process/progress` — [`ProcessProgress.msg`](../rmf_prototype_msgs/msg/ProcessProgress.msg): `ProcessId process_id`, `uint8 status` (`STATUS_RUNNING = 1`, `STATUS_SUCCEEDED = 2`, `STATUS_FAILED = 3`). Process executors periodically re-publish `STATUS_RUNNING` as a heartbeat for long-running processes so healthy processes keep resetting `progress_timeout`.
-* `~/plan/process/error` — [`ProcessError.msg`](../rmf_prototype_msgs/msg/ProcessError.msg): `Error error`, `ProcessId process_id`, with codes `CODE_UNSUPPORTED = 3001`, `CODE_PARSE_ERROR = 3002`, `CODE_EXECUTION_FAILED = 3003`, and `CODE_PROGRESS_TIMEOUT = 3004`.
+* `~/plan/process/error` — [`ProcessError.msg`](../rmf_prototype_msgs/msg/ProcessError.msg): `Error error`, `ProcessId process_id`, with codes `CODE_UNSUPPORTED = 3001`, `CODE_PARSE_ERROR = 3002`, `CODE_EXECUTION_FAILED = 3003`, `CODE_PROGRESS_TIMEOUT = 3004`, and `CODE_SESSION_REFRESH = 3005`.
+* `~/plan/process/session_refresh` — [`SessionRefresh.msg`](../rmf_prototype_msgs/msg/SessionRefresh.msg): Published by a Process Executor when it discovers an agent (`requested_by` set to its `executor_type`). If the Plan Executor has an active process matching `requested_by`, it cancels/fails that process and emits `ProcessError.CODE_SESSION_REFRESH` and `PlanError` so a new `Destination`/plan is triggered.
 
 Both [`Waypoint.msg`](../rmf_prototype_msgs/msg/Waypoint.msg) and [`DestinationConstraints.msg`](../rmf_prototype_msgs/msg/DestinationConstraints.msg) use `ProcessSpec` for their `arrival_process` and `departure_process` fields.
 
@@ -95,6 +97,7 @@ When a process fails, the Process Executor publishes structured error details on
 | `CODE_PARSE_ERROR` (`3002`) | `spec.body` cannot be parsed (e.g. malformed JSON or invalid Crossflow diagram) | Process Executor | `~/plan/process/error`, `~/plan/process/progress` (`STATUS_FAILED`) |
 | `CODE_EXECUTION_FAILED` (`3003`) | Process fails during execution | Process Executor | `~/plan/process/error`, `~/plan/process/progress` (`STATUS_FAILED`) |
 | `CODE_PROGRESS_TIMEOUT` (`3004`) | `progress_timeout > 0` elapses with no `ProcessProgress` feedback — covers both **missing/unmatched executors** (no executor matches `executor_type`) and **stalled/crashed executors** | Plan Executor | `~/plan/process/error` |
+| `CODE_SESSION_REFRESH` (`3005`) | A matching Process Executor publishes `SessionRefresh` on `~/plan/process/session_refresh` (e.g. after restarting) while a process is active | Plan Executor | `~/plan/process/error`, `~/plan/error` (`PlanError`) |
 
 *(If `progress_timeout` is zero, the watchdog is disabled: a missing or unmatched executor will leave `~/plan/release` held at the waypoint until an executor responds or a new `Destination` supersedes the plan.)*
 

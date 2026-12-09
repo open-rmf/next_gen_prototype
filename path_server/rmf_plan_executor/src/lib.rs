@@ -36,7 +36,7 @@ use ros_env::rmf_prototype_msgs;
 use ros_env::rmf_prototype_msgs::msg::{
     DestinationConstraints, Error as RmfError, Plan, PlanError, PlanId, PlanRelease, Process,
     ProcessError, ProcessId, ProcessProgress, ProcessSpec, Progress, SafeZone, SafeZoneId,
-    TargetOrientation, TrafficDependency,
+    SessionRefresh, TargetOrientation, TrafficDependency,
 };
 use ros_env::std_msgs;
 use std::{
@@ -595,6 +595,98 @@ impl PlanExecutor {
         msg: ProcessError,
     ) -> ExecutionStepOutput {
         self.apply_process_failure(robot_id, msg.process_id, msg.error, true)
+    }
+
+    pub fn handle_process_session_refresh(
+        &mut self,
+        robot_id: &str,
+        msg: SessionRefresh,
+    ) -> ExecutionStepOutput {
+        let Some(state) = self.active_robots.get_mut(robot_id) else {
+            return ExecutionStepOutput::default();
+        };
+        let Some(plan) = &state.plan else {
+            return ExecutionStepOutput::default();
+        };
+        let Some(process_id) = state.active_process_id.clone() else {
+            return ExecutionStepOutput::default();
+        };
+        if plan.plan_id != process_id.plan_id {
+            return ExecutionStepOutput::default();
+        }
+        let key = (process_id.waypoint_id, process_id.phase);
+        if state.completed_processes.contains(&key) || state.failed_process == Some(key) {
+            return ExecutionStepOutput::default();
+        }
+
+        let active_executor_type = plan
+            .waypoints
+            .get(process_id.waypoint_id as usize)
+            .map(|wp| {
+                if process_id.phase == ProcessId::PHASE_ARRIVAL {
+                    wp.arrival_process.executor_type.as_str()
+                } else {
+                    wp.departure_process.executor_type.as_str()
+                }
+            })
+            .unwrap_or("");
+
+        let requested_by = msg.requested_by.trim();
+        if !requested_by.is_empty()
+            && !active_executor_type.trim().is_empty()
+            && !requested_by.eq_ignore_ascii_case(active_executor_type.trim())
+        {
+            return ExecutionStepOutput::default();
+        }
+
+        state.active_process = None;
+        state.active_process_id = None;
+        state.active_process_last_feedback = None;
+        state.active_process_timeout = None;
+        state.failed_process = Some(key);
+        state.failed_process_had_details = true;
+
+        let reason = msg.reason.trim();
+        let error = RmfError {
+            code: ProcessError::CODE_SESSION_REFRESH,
+            message: if reason.is_empty() {
+                format!(
+                    "Process session refresh requested by '{}' for waypoint {} (phase {})",
+                    if requested_by.is_empty() {
+                        "unknown"
+                    } else {
+                        requested_by
+                    },
+                    process_id.waypoint_id,
+                    process_id.phase
+                )
+            } else {
+                format!(
+                    "Process session refresh requested by '{}' ({}) for waypoint {} (phase {})",
+                    if requested_by.is_empty() {
+                        "unknown"
+                    } else {
+                        requested_by
+                    },
+                    reason,
+                    process_id.waypoint_id,
+                    process_id.phase
+                )
+            },
+            parameters: String::new(),
+        };
+
+        ExecutionStepOutput {
+            process_error: Some(ProcessError {
+                error: error.clone(),
+                process_id: process_id.clone(),
+            }),
+            plan_error: Some(PlanError {
+                error,
+                plan_id: process_id.plan_id,
+            }),
+            ..Default::default()
+        }
     }
 
     pub fn handle_process_progress(
@@ -2842,5 +2934,87 @@ mod tests {
                 .waypoint_id,
             2
         );
+    }
+
+    #[test]
+    fn test_process_session_refresh_cancels_active_process_and_emits_plan_error() {
+        use crate::{ProcessError, ProcessSpec, SessionRefresh};
+
+        let mut exec = PlanExecutor::new();
+        exec.handle_robot_added("r1", 0.5);
+
+        let mut plan = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan.plan_id.destination_session.uuid = [55; 16];
+        plan.waypoints[1].arrival_process = ProcessSpec {
+            executor_type: "crossflow".to_string(),
+            body: "wait:10.0".to_string(),
+            on_error: ProcessSpec::ON_ERROR_CANCEL_TRAJECTORY,
+            ..Default::default()
+        };
+        let pid = plan.plan_id.clone();
+        exec.handle_plan("r1", plan);
+
+        // 1. Session refresh before any process is active is a no-op
+        let idle_out = exec.handle_process_session_refresh(
+            "r1",
+            SessionRefresh {
+                requested_by: "crossflow".to_string(),
+                reason: "Process executor discovered agent".to_string(),
+            },
+        );
+        assert!(idle_out.process_error.is_none());
+        assert!(idle_out.plan_error.is_none());
+
+        // 2. Arrive at waypoint 1 to dispatch the active process
+        let out = exec
+            .handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
+            .unwrap();
+        assert!(out.process.is_some());
+
+        // 3. Session refresh from a different executor_type is ignored
+        let other_out = exec.handle_process_session_refresh(
+            "r1",
+            SessionRefresh {
+                requested_by: "bt_cpp".to_string(),
+                reason: "Other executor restarted".to_string(),
+            },
+        );
+        assert!(other_out.process_error.is_none());
+        assert!(other_out.plan_error.is_none());
+
+        // 4. Session refresh from the matching executor_type cancels the active process and emits PlanError
+        let refresh_out = exec.handle_process_session_refresh(
+            "r1",
+            SessionRefresh {
+                requested_by: "crossflow".to_string(),
+                reason: "Process executor discovered agent".to_string(),
+            },
+        );
+        assert_eq!(
+            refresh_out
+                .process_error
+                .as_ref()
+                .expect("Expected ProcessError on session refresh")
+                .error
+                .code,
+            ProcessError::CODE_SESSION_REFRESH
+        );
+        assert_eq!(
+            refresh_out
+                .plan_error
+                .as_ref()
+                .expect("Expected PlanError on session refresh")
+                .error
+                .code,
+            ProcessError::CODE_SESSION_REFRESH
+        );
+        assert_eq!(refresh_out.plan_error.as_ref().unwrap().plan_id, pid);
+
+        // 5. Subsequent progress keeps PlanRelease held at wp 1 and does not re-dispatch
+        let after = exec
+            .handle_progress("r1", progress_with_progress(1.0, 0.0, &pid, 1, 1.0))
+            .unwrap();
+        assert_eq!(after.plan_release.unwrap().waypoint_id, 1);
+        assert!(after.process.is_none());
     }
 }

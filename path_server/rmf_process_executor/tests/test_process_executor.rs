@@ -23,7 +23,7 @@ use rmf_process_executor::{
 };
 use ros_env::rmf_prototype_msgs::msg::{
     Participant, ParticipantList, PlanId, Process, ProcessError, ProcessId, ProcessProgress,
-    ProcessSpec,
+    ProcessSpec, SessionRefresh,
 };
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -488,5 +488,70 @@ fn test_interruptible_process_returns_unsupported_error() {
     assert!(
         unsupported_failed,
         "Expected STATUS_FAILED on ~/plan/process/progress and CODE_UNSUPPORTED on ~/plan/process/error"
+    );
+}
+
+#[test]
+fn test_process_executor_publishes_session_refresh_on_discovery() {
+    let mut app = App::new();
+    app.add_plugins(ProcessExecutorPlugin::with_config(ProcessExecutorConfig {
+        default_process_duration_sec: 0.1,
+        discovery_topic: "/test_proc_exec_4/discovery".to_string(),
+        executor_type: "crossflow".to_string(),
+    }));
+
+    let context = Context::default_from_env().unwrap();
+    let mut ros_exec = context.create_basic_executor();
+    let test_node = ros_exec
+        .create_node("test_process_executor_session_refresh_driver")
+        .unwrap();
+
+    let discovery_pub = test_node
+        .create_publisher::<ParticipantList>(
+            "/test_proc_exec_4/discovery".transient_local().reliable(),
+        )
+        .unwrap();
+
+    let observed_refreshes = Arc::new(Mutex::new(Vec::<SessionRefresh>::new()));
+    let observed_clone = Arc::clone(&observed_refreshes);
+    let _refresh_sub = test_node
+        .create_subscription::<SessionRefresh, _>(
+            "robot_sr_1/plan/process/session_refresh"
+                .transient_local()
+                .reliable(),
+            move |msg: SessionRefresh| {
+                observed_clone.lock().unwrap().push(msg);
+            },
+        )
+        .unwrap();
+
+    let discovery_msg = ParticipantList {
+        participants: vec![Participant {
+            name: "robot_sr_1".to_string(),
+            components: vec![],
+        }],
+    };
+    discovery_pub.publish(&discovery_msg).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_refresh = false;
+    while Instant::now() < deadline {
+        discovery_pub.publish(&discovery_msg).unwrap();
+        app.update();
+        ros_exec.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+
+        let refreshes = observed_refreshes.lock().unwrap();
+        if refreshes
+            .iter()
+            .any(|r| r.requested_by == "crossflow" && !r.reason.is_empty())
+        {
+            got_refresh = true;
+            break;
+        }
+    }
+
+    assert!(
+        got_refresh,
+        "Expected SessionRefresh with requested_by='crossflow' on ~/plan/process/session_refresh"
     );
 }

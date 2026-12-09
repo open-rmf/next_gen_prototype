@@ -17,7 +17,7 @@ use rmf_plan_executor::{PlanExecutorConfig, PlanExecutorRosNode};
 use ros_env::geometry_msgs::msg::Pose;
 use ros_env::nav_msgs::msg::OccupancyGrid;
 use ros_env::rmf_prototype_msgs::msg::{
-    ParticipantList, Plan, ProcessError, ProcessProgress, Progress,
+    ParticipantList, Plan, ProcessError, ProcessProgress, Progress, SessionRefresh,
 };
 use std::collections::HashMap;
 use std::env;
@@ -27,6 +27,8 @@ struct RobotConnections {
     _progress_subscription: rclrs::WorkerSubscription<Progress, PlanExecutorRosNode>,
     _process_progress_subscription: rclrs::WorkerSubscription<ProcessProgress, PlanExecutorRosNode>,
     _process_error_subscription: rclrs::WorkerSubscription<ProcessError, PlanExecutorRosNode>,
+    _process_session_refresh_subscription:
+        rclrs::WorkerSubscription<SessionRefresh, PlanExecutorRosNode>,
     _plan_subscription: rclrs::WorkerSubscription<Plan, PlanExecutorRosNode>,
 }
 
@@ -256,9 +258,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let robot_id_clone2 = robot_id.to_string();
                 let robot_id_clone3 = robot_id.to_string();
                 let robot_id_clone4 = robot_id.to_string();
+                let robot_id_clone5 = robot_id.to_string();
                 let progress_topic = robot_id.to_string() + "/plan/progress";
                 let process_progress_topic = robot_id.to_string() + "/plan/process/progress";
                 let process_error_topic = robot_id.to_string() + "/plan/process/error";
+                let process_session_refresh_topic =
+                    robot_id.to_string() + "/plan/process/session_refresh";
                 let plan_topic = robot_id.to_string() + "/plan";
 
                 let progress_sub = match server.executor_worker.create_subscription::<Progress, _>(
@@ -319,6 +324,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
+                let process_session_refresh_sub = match server
+                    .executor_worker
+                    .create_subscription::<SessionRefresh, _>(
+                        process_session_refresh_topic
+                            .as_str()
+                            .transient_local()
+                            .reliable(),
+                        move |executor: &mut PlanExecutorRosNode, msg: SessionRefresh| {
+                            executor.handle_process_session_refresh(&robot_id_clone5, msg);
+                        },
+                    ) {
+                    Ok(sub) => sub,
+                    Err(err) => {
+                        rclrs::log_error!(
+                            server.node.logger(),
+                            "Failed to create process session_refresh subscription on executor_worker for {}: {:?}",
+                            robot_id,
+                            err
+                        );
+                        return;
+                    }
+                };
+
                 let plan_sub = match server.executor_worker.create_subscription::<Plan, _>(
                     plan_topic.as_str().transient_local().reliable(),
                     move |executor: &mut PlanExecutorRosNode, msg: Plan| {
@@ -343,6 +371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _progress_subscription: progress_sub,
                         _process_progress_subscription: process_progress_sub,
                         _process_error_subscription: process_error_sub,
+                        _process_session_refresh_subscription: process_session_refresh_sub,
                         _plan_subscription: plan_sub,
                     },
                 );

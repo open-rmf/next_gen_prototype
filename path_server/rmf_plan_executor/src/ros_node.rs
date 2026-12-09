@@ -17,6 +17,7 @@ use rclrs::{IntoPrimitiveOptions, Node, ToLogParams};
 use ros_env::nav_msgs::msg::OccupancyGrid;
 use ros_env::rmf_prototype_msgs::msg::{
     Plan, PlanError, PlanRelease, Process, ProcessError, ProcessProgress, Progress, SafeZone,
+    SessionRefresh,
 };
 use std::collections::HashMap;
 
@@ -148,6 +149,11 @@ impl PlanExecutorRosNode {
 
     pub fn handle_process_error(&mut self, robot_id: &str, msg: ProcessError) {
         let output = self.executor.handle_process_error(robot_id, msg);
+        self.publish_step_output(robot_id, output);
+    }
+
+    pub fn handle_process_session_refresh(&mut self, robot_id: &str, msg: SessionRefresh) {
+        let output = self.executor.handle_process_session_refresh(robot_id, msg);
         self.publish_step_output(robot_id, output);
     }
 

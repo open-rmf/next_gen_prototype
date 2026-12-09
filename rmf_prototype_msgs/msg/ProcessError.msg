@@ -17,6 +17,10 @@ uint32 CODE_EXECUTION_FAILED = 3003
 # (e.g. no matching executor is listening or the process executor crashed).
 uint32 CODE_PROGRESS_TIMEOUT = 3004
 
+# A process executor requested a session refresh (e.g. after restarting) while
+# this process was active.
+uint32 CODE_SESSION_REFRESH = 3005
+
 # Description of the error.
 Error error
 
