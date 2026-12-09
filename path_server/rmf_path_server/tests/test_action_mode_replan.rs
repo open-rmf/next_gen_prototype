@@ -189,7 +189,7 @@ fn test_action_mode_robot_excluded_from_replan_and_cross_plan_dependencies_compu
         r1_progress_pub.publish(&r1_progress)?;
         let observed_clone = Arc::clone(&observed_action_mode);
         let _ = path_server_guard.destinations_worker.run(move |server| {
-            if server.is_executing_action("robot1") {
+            if server.is_executing_process("robot1") {
                 observed_clone.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         });
@@ -331,6 +331,213 @@ fn test_cancelled_snapshot_preserves_in_flight_destination(
     assert_eq!(snapshot2.goals.len(), 2);
     assert_eq!(snapshot2.goals["robot1"].session.uuid, [21; 16]);
     assert_eq!(snapshot2.goals["robot2"].session.uuid, [22; 16]);
+
+    Ok(())
+}
+
+#[test]
+fn test_process_progress_status_running_blocks_replan_until_succeeded(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ros_env::rmf_prototype_msgs::msg::{PlanId, ProcessId, ProcessProgress};
+
+    let context = common::isolated_context()?;
+    let executor = context.create_basic_executor();
+    let server_node = executor.create_node("path_server_process_progress")?;
+
+    let received_map = Arc::new(Mutex::new(None));
+    let planner = TestPlanner { received_map };
+    let footprints = Arc::new(Mutex::new(HashMap::new()));
+    let mut server = rmf_path_server::PlanServer::new(server_node, planner, footprints);
+
+    // Note: Progress.mode stays MODE_IDLE (no fleet-adapter MODE_ACTION);
+    // replan prevention comes strictly from ProcessProgress::STATUS_RUNNING.
+    let mut progress = Progress::default();
+    progress.mode = Progress::MODE_IDLE;
+    server.handle_progress("robot1", progress.clone());
+    server.handle_progress("robot2", progress);
+
+    server.handle_process_progress(
+        "robot1",
+        ProcessProgress {
+            process_id: ProcessId {
+                plan_id: PlanId::default(),
+                waypoint_id: 1,
+                phase: ProcessId::PHASE_ARRIVAL,
+                process_version: 0,
+            },
+            status: ProcessProgress::STATUS_RUNNING,
+        },
+    );
+    assert!(server.is_executing_process("robot1"));
+
+    // Send destinations for both robot1 (executing arrival_process) and robot2
+    let mut dest1 = Destination::default();
+    dest1.session.uuid = [31; 16];
+    server.handle_destination("robot1", dest1);
+
+    let mut dest2 = Destination::default();
+    dest2.session.uuid = [32; 16];
+    server.handle_destination("robot2", dest2);
+
+    // Snapshot while robot1's ProcessProgress is STATUS_RUNNING must exclude robot1!
+    let snapshot_running = server
+        .take_snapshot()
+        .expect("Expected snapshot for robot2 while robot1 is STATUS_RUNNING");
+    assert_eq!(snapshot_running.robot_ids, vec!["robot2".to_string()]);
+    assert!(!snapshot_running.goals.contains_key("robot1"));
+
+    // Once rmf_process_executor reports STATUS_SUCCEEDED, robot1 is no longer blocked
+    server.is_planning = false;
+    server.handle_process_progress(
+        "robot1",
+        ProcessProgress {
+            process_id: ProcessId {
+                plan_id: PlanId::default(),
+                waypoint_id: 1,
+                phase: ProcessId::PHASE_ARRIVAL,
+                process_version: 0,
+            },
+            status: ProcessProgress::STATUS_SUCCEEDED,
+        },
+    );
+    assert!(!server.is_executing_process("robot1"));
+
+    let snapshot_done = server
+        .take_snapshot()
+        .expect("Expected snapshot including robot1 after STATUS_SUCCEEDED");
+    assert!(snapshot_done.goals.contains_key("robot1"));
+
+    Ok(())
+}
+
+#[test]
+fn test_process_progress_status_failed_halts_replan_until_new_destination(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ros_env::rmf_prototype_msgs::msg::{PlanId, ProcessId, ProcessProgress};
+
+    let context = common::isolated_context()?;
+    let executor = context.create_basic_executor();
+    let server_node = executor.create_node("path_server_process_failed")?;
+
+    let received_map = Arc::new(Mutex::new(None));
+    let planner = TestPlanner { received_map };
+    let footprints = Arc::new(Mutex::new(HashMap::new()));
+    let mut server = rmf_path_server::PlanServer::new(server_node, planner, footprints);
+
+    let mut progress = Progress::default();
+    progress.mode = Progress::MODE_IDLE;
+    server.handle_progress("robot1", progress.clone());
+    server.handle_progress("robot2", progress);
+
+    let mut dest1 = Destination::default();
+    dest1.session.uuid = [41; 16];
+    server.handle_destination("robot1", dest1);
+
+    // robot1's process fails on destination [41; 16]
+    server.handle_process_progress(
+        "robot1",
+        ProcessProgress {
+            process_id: ProcessId {
+                plan_id: PlanId::default(),
+                waypoint_id: 1,
+                phase: ProcessId::PHASE_ARRIVAL,
+                process_version: 0,
+            },
+            status: ProcessProgress::STATUS_FAILED,
+        },
+    );
+    assert!(server.has_failed_process("robot1"));
+
+    // While robot1 is halted on its failed process, robot2 requests a plan:
+    // robot1 must be excluded from replanning its failed destination!
+    let mut dest2 = Destination::default();
+    dest2.session.uuid = [42; 16];
+    server.handle_destination("robot2", dest2);
+
+    let snapshot_while_failed = server
+        .take_snapshot()
+        .expect("Expected snapshot for robot2 while robot1 is halted on STATUS_FAILED");
+    assert_eq!(snapshot_while_failed.robot_ids, vec!["robot2".to_string()]);
+    assert!(!snapshot_while_failed.goals.contains_key("robot1"));
+
+    // Sending a NEW destination session [43; 16] to robot1 clears its failed state and replans it
+    server.is_planning = false;
+    let mut dest1_new = Destination::default();
+    dest1_new.session.uuid = [43; 16];
+    server.handle_destination("robot1", dest1_new);
+    assert!(!server.has_failed_process("robot1"));
+
+    let snapshot_recovered = server
+        .take_snapshot()
+        .expect("Expected snapshot including robot1 after new destination session");
+    assert!(snapshot_recovered.goals.contains_key("robot1"));
+    assert_eq!(snapshot_recovered.goals["robot1"].session.uuid, [43; 16]);
+
+    Ok(())
+}
+
+#[test]
+fn test_process_progress_status_failed_with_on_error_continue_does_not_halt_replan(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ros_env::rmf_prototype_msgs::msg::{
+        Plan, PlanId, ProcessId, ProcessProgress, ProcessSpec, Waypoint,
+    };
+
+    let context = common::isolated_context()?;
+    let executor = context.create_basic_executor();
+    let server_node = executor.create_node("path_server_process_continue")?;
+
+    let received_map = Arc::new(Mutex::new(None));
+    let planner = TestPlanner { received_map };
+    let footprints = Arc::new(Mutex::new(HashMap::new()));
+    let mut server = rmf_path_server::PlanServer::new(server_node, planner, footprints);
+
+    let mut progress = Progress::default();
+    progress.mode = Progress::MODE_IDLE;
+    server.handle_progress("robot1", progress);
+
+    let mut dest1 = Destination::default();
+    dest1.session.uuid = [51; 16];
+    server.handle_destination("robot1", dest1);
+
+    let mut plan = Plan::default();
+    plan.plan_id = PlanId {
+        destination_session: ros_env::unique_identifier_msgs::msg::UUID { uuid: [51; 16] },
+        plan_version: 1,
+    };
+    let wp0 = Waypoint::default();
+    let mut wp1 = Waypoint::default();
+    wp1.arrival_process = ProcessSpec {
+        body: "optional_chime".to_string(),
+        on_error: ProcessSpec::ON_ERROR_CONTINUE,
+        ..Default::default()
+    };
+    let wp2 = Waypoint::default();
+    plan.waypoints = vec![wp0, wp1, wp2];
+    server
+        .plan_registry
+        .insert_plan("robot1".to_string(), plan.clone());
+
+    // Process fails with ON_ERROR_CONTINUE: no PlanError is emitted and robot1 must NOT be halted.
+    server.handle_process_progress(
+        "robot1",
+        ProcessProgress {
+            process_id: ProcessId {
+                plan_id: plan.plan_id.clone(),
+                waypoint_id: 1,
+                phase: ProcessId::PHASE_ARRIVAL,
+                process_version: 0,
+            },
+            status: ProcessProgress::STATUS_FAILED,
+        },
+    );
+    assert!(!server.has_failed_process("robot1"));
+
+    let snapshot = server
+        .take_snapshot()
+        .expect("Expected snapshot including robot1 after ON_ERROR_CONTINUE failure");
+    assert!(snapshot.goals.contains_key("robot1"));
+    assert_eq!(snapshot.goals["robot1"].session.uuid, [51; 16]);
 
     Ok(())
 }

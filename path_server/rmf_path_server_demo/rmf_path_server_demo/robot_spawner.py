@@ -37,6 +37,9 @@ from rmf_prototype_msgs.msg import (
     Participant,
     ParticipantList,
     Plan,
+    Process,
+    ProcessProgress,
+    ProcessSpec,
     Progress,
     Region,
     TargetNode,
@@ -146,11 +149,19 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
             name = query.get('name', [''])[0]
             x_str = query.get('x', [''])[0]
             y_str = query.get('y', [''])[0]
+            arrival_process = query.get('arrival_process', [''])[0]
+            departure_process = query.get('departure_process', [''])[0]
 
             if spawner_node and name:
                 xs = [float(val) for val in x_str.split(',')] if x_str else []
                 ys = [float(val) for val in y_str.split(',')] if y_str else []
-                spawner_node.set_goals(name, xs, ys)
+                spawner_node.set_goals(
+                    name,
+                    xs,
+                    ys,
+                    arrival_process=arrival_process,
+                    departure_process=departure_process,
+                )
                 self.send_ok_response({'status': 'goals_set', 'name': name})
             else:
                 self.send_error_response('Missing name or spawner node inactive')
@@ -210,9 +221,12 @@ class RobotSpawnerNode(Node):
         self.sse_clients = []
         self.sse_clients_lock = threading.Lock()
         self.robot_goals = {}
+        self.robot_processes = {}
         self.odom_subs = {}
         self.plan_subs = {}
         self.progress_subs = {}
+        self.process_subs = {}
+        self.process_progress_subs = {}
         self.destination_subs = {}
         self.destination_error_subs = {}
         self.discovery_timer = None
@@ -240,6 +254,11 @@ class RobotSpawnerNode(Node):
         self.discovery_pub = self.create_publisher(
             ParticipantList,
             '/destination/discovery',
+            qos_profile=self.discovery_qos
+        )
+        self.plan_discovery_pub = self.create_publisher(
+            ParticipantList,
+            '/plan/discovery',
             qos_profile=self.discovery_qos
         )
         self.dest_publishers = {}
@@ -508,6 +527,8 @@ class RobotSpawnerNode(Node):
             self.subscribe_to_odom(name)
             self.subscribe_to_plan(name)
             self.subscribe_to_progress(name)
+            self.subscribe_to_process(name)
+            self.subscribe_to_process_progress(name)
             self.subscribe_to_destination(name)
             self.subscribe_to_destination_error(name)
 
@@ -558,7 +579,9 @@ class RobotSpawnerNode(Node):
                     'x': float(wp.position[0]),
                     'y': float(wp.position[1]),
                     'progress': float(wp.progress),
-                    'departure_blockers': blockers
+                    'departure_blockers': blockers,
+                    'arrival_process': str(wp.arrival_process.body),
+                    'departure_process': str(wp.departure_process.body),
                 })
             data = json.dumps({
                 'type': 'plan',
@@ -593,6 +616,59 @@ class RobotSpawnerNode(Node):
             Progress,
             f'{name}/plan/progress',
             progress_callback,
+            qos_profile=self.reliable_transient_qos
+        )
+
+    def subscribe_to_process(self, name):
+        if name in self.process_subs:
+            return
+
+        self.get_logger().info(f"Subscribing to dynamic process topic for '{name}'")
+
+        def process_callback(msg, r_name=name):
+            data = json.dumps({
+                'type': 'process',
+                'name': r_name,
+                'plan_version': int(msg.process_id.plan_id.plan_version),
+                'waypoint_id': int(msg.process_id.waypoint_id),
+                'phase': int(msg.process_id.phase),
+                'process': str(msg.spec.body),
+                'executor_type': str(msg.spec.executor_type),
+                'interruptible': bool(msg.spec.interruptible),
+            })
+            self.broadcast(data)
+
+        self.process_subs[name] = self.create_subscription(
+            Process,
+            f'{name}/plan/process',
+            process_callback,
+            qos_profile=self.reliable_transient_qos
+        )
+
+    def subscribe_to_process_progress(self, name):
+        if name in self.process_progress_subs:
+            return
+
+        self.get_logger().info(
+            f"Subscribing to dynamic process progress topic for '{name}'"
+        )
+
+        def process_progress_callback(msg, r_name=name):
+            data = json.dumps({
+                'type': 'process_progress',
+                'name': r_name,
+                'plan_version': int(msg.process_id.plan_id.plan_version),
+                'waypoint_id': int(msg.process_id.waypoint_id),
+                'phase': int(msg.process_id.phase),
+                'status': int(msg.status),
+                'error': '',
+            })
+            self.broadcast(data)
+
+        self.process_progress_subs[name] = self.create_subscription(
+            ProcessProgress,
+            f'{name}/plan/process/progress',
+            process_progress_callback,
             qos_profile=self.reliable_transient_qos
         )
 
@@ -652,13 +728,23 @@ class RobotSpawnerNode(Node):
             qos_profile=self.reliable_volatile_qos
         )
 
-    def set_goal(self, name, x, y):
-        self.set_goals(name, [x], [y])
+    def set_goal(self, name, x, y, arrival_process='', departure_process=''):
+        self.set_goals(
+            name,
+            [x],
+            [y],
+            arrival_process=arrival_process,
+            departure_process=departure_process,
+        )
 
-    def set_goals(self, name, xs, ys):
+    def set_goals(self, name, xs, ys, arrival_process='', departure_process=''):
         goals = list(zip(xs, ys))
-        self.get_logger().info(f"Setting goals for '{name}' to {goals}")
+        self.get_logger().info(
+            f"Setting goals for '{name}' to {goals} "
+            f"(arrival_process='{arrival_process}', departure_process='{departure_process}')"
+        )
         self.robot_goals[name] = goals
+        self.robot_processes[name] = (str(arrival_process or ''), str(departure_process or ''))
         if self.discovery_timer:
             self.publish_destination(name)
 
@@ -700,6 +786,8 @@ class RobotSpawnerNode(Node):
 
         self.ensure_destination_publisher(name)
 
+        arrival_process, departure_process = self.robot_processes.get(name, ('', ''))
+
         if self.use_destination_server:
             goal_msg = DestinationGoal()
             goal_msg.session.uuid = list(uuid.uuid4().bytes)
@@ -720,6 +808,14 @@ class RobotSpawnerNode(Node):
                     target_node = TargetNode()
                     target_node.key = GraphElementKey(name=[str(dock_name)])
                     constraint.nodes.append(target_node)
+                constraint.arrival_process = ProcessSpec(
+                    executor_type='crossflow' if arrival_process else '',
+                    body=arrival_process,
+                )
+                constraint.departure_process = ProcessSpec(
+                    executor_type='crossflow' if departure_process else '',
+                    body=departure_process,
+                )
                 goal_msg.one_of.append(constraint)
 
             goal_msg.cost_bias = [0.0] * len(goals)
@@ -750,6 +846,14 @@ class RobotSpawnerNode(Node):
                 target_node = TargetNode()
                 target_node.key = GraphElementKey(name=[str(dock_name)])
                 constraint.nodes.append(target_node)
+            constraint.arrival_process = ProcessSpec(
+                executor_type='crossflow' if arrival_process else '',
+                body=arrival_process,
+            )
+            constraint.departure_process = ProcessSpec(
+                executor_type='crossflow' if departure_process else '',
+                body=departure_process,
+            )
             dest_msg.constraints = constraint
 
             self.dest_publishers[name].publish(dest_msg)
@@ -770,6 +874,7 @@ class RobotSpawnerNode(Node):
             discovery_msg.participants.append(p)
 
         self.discovery_pub.publish(discovery_msg)
+        self.plan_discovery_pub.publish(discovery_msg)
 
         # Set up a periodic timer in the ROS node to maintain the discovery heartbeats
         if self.discovery_timer:
@@ -777,6 +882,7 @@ class RobotSpawnerNode(Node):
 
         def timer_callback():
             self.discovery_pub.publish(discovery_msg)
+            self.plan_discovery_pub.publish(discovery_msg)
 
         self.discovery_timer = self.create_timer(1.0, timer_callback)
 
@@ -841,6 +947,7 @@ class RobotSpawnerNode(Node):
                 pass
         self.active_log_files.clear()
         self.robot_goals.clear()
+        self.robot_processes.clear()
 
         # Destroy subscriptions and publishers
         for sub in self.odom_subs.values():
@@ -854,6 +961,14 @@ class RobotSpawnerNode(Node):
         for sub in self.progress_subs.values():
             self.destroy_subscription(sub)
         self.progress_subs.clear()
+
+        for sub in self.process_subs.values():
+            self.destroy_subscription(sub)
+        self.process_subs.clear()
+
+        for sub in self.process_progress_subs.values():
+            self.destroy_subscription(sub)
+        self.process_progress_subs.clear()
 
         for sub in self.destination_subs.values():
             self.destroy_subscription(sub)

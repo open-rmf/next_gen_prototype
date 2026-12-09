@@ -16,3 +16,9 @@ TargetRegion[] regions
 #
 # This can be used to set the destination to a named location.
 TargetNode[] nodes
+
+# Optional process to be performed upon arrival at this destination.
+ProcessSpec arrival_process
+
+# Optional process to be performed upon departure from this destination.
+ProcessSpec departure_process
