@@ -12,7 +12,7 @@ jobs:
     name: Colcon Overlay Build & Test Suite (${{ matrix.rmw_implementation }})
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/open-rmf/ros2_rust_base:lyrical
+      image: ghcr.io/cardboardcode/ros2_rust_base:lyrical
 
     strategy:
       fail-fast: false
