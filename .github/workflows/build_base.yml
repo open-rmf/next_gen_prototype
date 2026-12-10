@@ -2,7 +2,7 @@ name: Build and Publish Base Container
 
 on:
   push:
-    branches: [ main, gary/chore/migrate_lyrical ]
+    branches: [ main, arc/chore/bump_lyrical ]
     paths:
       - 'docker/Dockerfile.base'
       - 'docker/base.repos'
