@@ -14,7 +14,7 @@ on discourse.
 
 ## Pre-requisites
 
-* ROS 2 jazzy
+* ROS 2 Lyrical
 * The latest Rust compiler.
 * Cargo extensions for colcon
 
@@ -27,7 +27,7 @@ on discourse.
 <details>
    <summary><b>Method 1: On your local system (click here)</b></summary>
 
-> a. [Install ROS 2 Jazzy](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html). Make sure to [install the development tools](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html#install-development-tools-optional).
+> a. [Install ROS 2 Lyrical](https://docs.ros.org/en/lyrical/Installation/Ubuntu-Install-Debs.html). Make sure to [install the development tools](https://docs.ros.org/en/lyrical/Installation/Ubuntu-Install-Debs.html#install-development-tools-optional).
 >
 > b. Install `rust`:
 >    ```bash
@@ -52,7 +52,7 @@ on discourse.
 
 > We pre-build base containers with all the dependencies you can use `rocker`, `distrobox`, `podman` or any other oci compliant tool to get a base dev environment. For the purposes of this set of instructions we use distrobox:
 > ```bash
-> distrobox create --image ghcr.io/open-rmf/ros2_rust_base:jazzy -n ros2_rust_base
+> distrobox create --image ghcr.io/open-rmf/ros2_rust_base:lyrical -n ros2_rust_base
 > distrobox enter ros2_rust_base
 > ```
 </details>
@@ -69,13 +69,13 @@ cd ..
 ### 3. Install ROS package dependencies
 ```bash
 rosdep update
-rosdep install --from-paths src --ignore-src --rosdistro jazzy -yr
+rosdep install --from-paths src --ignore-src --rosdistro lyrical -yr
 ```
 
 ### 4. Build the PR Packages
-Ensure you are at the workspace root inside the `jazzy` distrobox container, then build the relevant packages:
+Ensure you are at the workspace root inside the `lyrical` distrobox container, then build the relevant packages:
 ```bash
-source /opt/ros/jazzy/setup.bash
+source /opt/ros/lyrical/setup.bash
 colcon build
 ```
 

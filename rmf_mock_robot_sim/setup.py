@@ -31,7 +31,11 @@ setup(
     maintainer_email='arjoc@intrinsic.ai',
     description='Python mock robot simulator that follows RMF plans.',
     license='Apache License 2.0',
-    tests_require=['pytest'],
+    extras_require={
+        'test': [
+            'pytest',
+        ],
+    },
     entry_points={
         'console_scripts': [
             'rmf_mock_robot_sim = rmf_mock_robot_sim.mock_robot_sim_node:main',

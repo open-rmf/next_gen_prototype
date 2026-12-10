@@ -91,6 +91,7 @@ def generate_test_description():
 
 
 class TestPathServerScenario(unittest.TestCase):
+
     @classmethod
     def setUpClass(cls):
         rclpy.init()

@@ -2,7 +2,7 @@ name: Build and Publish Base Container
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, gary/chore/migrate_lyrical ]
     paths:
       - 'docker/Dockerfile.base'
       - 'docker/base.repos'
@@ -37,7 +37,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=jazzy
+            type=raw,value=lyrical
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

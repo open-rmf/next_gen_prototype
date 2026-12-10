@@ -27,7 +27,7 @@ crossflow = { git = "https://github.com/open-rmf/crossflow" }
 futures = "0.3"
 mapf = { git = "https://github.com/open-rmf/mapf" }
 nalgebra = "0.34"
-rclrs = "0.7.0"
+rclrs = "0.8.0"
 reqwest = { version = "0.13", features = ["json", "blocking"] }
 ros-env = "=0.2.0"
 rosidl_runtime_rs = "0.6"

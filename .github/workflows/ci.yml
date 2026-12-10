@@ -12,7 +12,7 @@ jobs:
     name: Colcon Overlay Build & Test Suite (${{ matrix.rmw_implementation }})
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/open-rmf/ros2_rust_base:jazzy
+      image: ghcr.io/cardboardcode/ros2_rust_base:lyrical
 
     strategy:
       fail-fast: false
@@ -30,11 +30,11 @@ jobs:
       - name: Build Prototype Packages (Overlay Workspace)
         working-directory: next_gen_ws
         run: |
-          source /opt/ros/jazzy/setup.bash
+          source /opt/ros/lyrical/setup.bash
           rosdep update
           apt update
           if [ "${{ matrix.rmw_implementation }}" = "rmw_cyclonedds_cpp" ]; then
-            apt install -y ros-jazzy-rmw-cyclonedds-cpp
+            apt install -y ros-lyrical-rmw-cyclonedds-cpp
           fi
           rosdep install --from-paths . --ignore-src -y --skip-keys="rclrs ament_cargo ament_python"
           colcon build
@@ -43,8 +43,8 @@ jobs:
       - name: Run Automated Verification Tests
         working-directory: next_gen_ws
         run: |
-          source /opt/ros/jazzy/setup.bash
-          export ROS_LOCALHOST_ONLY=1
+          source /opt/ros/lyrical/setup.bash
+          export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
           export RMW_IMPLEMENTATION=${{ matrix.rmw_implementation }}
           export FASTDDS_BUILTIN_TRANSPORTS=UDPv4
           colcon test --executor sequential --packages-select rmf_path_server rmf_plan_executor rmf_nav2_traffic --event-handlers console_direct+

@@ -37,7 +37,11 @@ setup(
     maintainer_email='arjoc@google.com',
     description='Launch tests for RMF reservation system.',
     license='Apache License 2.0',
-    tests_require=['pytest'],
+    extras_require={
+        'test': [
+            'pytest',
+        ],
+    },
     entry_points={
         'console_scripts': [
         ],

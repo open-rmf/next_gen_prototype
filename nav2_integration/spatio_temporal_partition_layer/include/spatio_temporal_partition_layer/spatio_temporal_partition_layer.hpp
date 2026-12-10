@@ -63,6 +63,9 @@ public:
     nav2_costmap_2d::Costmap2D & master_grid,
     int min_i, int min_j, int max_i, int max_j);
 
+  virtual void activate();
+  virtual void deactivate();
+
   virtual void reset()
   {
     return;
@@ -93,8 +96,8 @@ private:
   std::mutex mutex_;
   nav2_msgs::msg::Costmap::SharedPtr costmap_msg_;
   nav2_msgs::msg::Costmap::SharedPtr prepared_costmap_msg_;
-  rclcpp::Subscription<nav2_msgs::msg::Costmap>::SharedPtr costmap_sub_;
-  rclcpp::Publisher<std_msgs::msg::Header>::SharedPtr costmap_updated_pub_;
+  nav2::Subscription<nav2_msgs::msg::Costmap>::SharedPtr costmap_sub_;
+  nav2::Publisher<std_msgs::msg::Header>::SharedPtr costmap_updated_pub_;
 
   void costmap_cb(nav2_msgs::msg::Costmap::SharedPtr msg);
 };

@@ -54,6 +54,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
+
     def log_message(self, fmt, *args):
         # Direct server logs to ROS logger instead of stderr
         if spawner_node:
@@ -62,8 +63,6 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
             super().log_message(fmt, *args)
 
     def do_GET(self):
-        global spawner_node
-
         if self.path.startswith('/stream'):
             # Server-Sent Events (SSE) endpoint
             self.send_response(200)
@@ -191,6 +190,7 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
 
 
 class RobotSpawnerNode(Node):
+
     def __init__(self):
         super().__init__('robot_spawner')
         self.get_logger().info('Initializing Robot Spawner & HTTP Bridge Node...')
