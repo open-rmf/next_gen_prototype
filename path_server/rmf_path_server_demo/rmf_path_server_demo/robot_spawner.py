@@ -57,6 +57,10 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header('Cache-Control', 'no-store')
+        super().end_headers()
+
     def log_message(self, fmt, *args):
         # Direct server logs to ROS logger instead of stderr
         if spawner_node:
@@ -183,7 +187,10 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_error_response('Spawner node inactive')
             return
 
-        # Otherwise serve static files
+        # Otherwise serve static files (rewrite '/' to configured default_page)
+        if self.path == '/' or self.path.startswith('/?'):
+            default_page = spawner_node.default_page if spawner_node else 'index.html'
+            self.path = '/' + default_page.lstrip('/')
         super().do_GET()
 
     def send_ok_response(self, payload):
@@ -213,6 +220,8 @@ class RobotSpawnerNode(Node):
         self.port = int(self.get_parameter('port').value)
         self.declare_parameter('site_file', '')
         self.site_file = str(self.get_parameter('site_file').value)
+        self.declare_parameter('default_page', 'index.html')
+        self.default_page = str(self.get_parameter('default_page').value) or 'index.html'
         self.site_docks, self.site_lanes = self._load_site_docks(self.site_file)
 
         self.current_map = None
@@ -313,6 +322,11 @@ class RobotSpawnerNode(Node):
     def add_client(self, q):
         with self.sse_clients_lock:
             self.sse_clients.append(q)
+            if self.current_map is not None:
+                try:
+                    q.put_nowait(json.dumps(self.current_map))
+                except queue.Full:
+                    pass
             self.get_logger().info(
                 f'New SSE Client registered. Total clients: {len(self.sse_clients)}')
 

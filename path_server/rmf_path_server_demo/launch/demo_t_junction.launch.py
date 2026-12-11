@@ -56,6 +56,7 @@ def generate_launch_description():
                 'planner': planner,
                 'site_file': t_junction_site,
                 'map_yaml': t_junction_map,
+                'default_page': 't_junction.html',
             }.items(),
         ),
     ])

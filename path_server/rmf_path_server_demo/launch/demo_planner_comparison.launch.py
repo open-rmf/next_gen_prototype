@@ -34,6 +34,7 @@ def generate_launch_description():
     planner = LaunchConfiguration('planner')
     site_file = LaunchConfiguration('site_file')
     map_yaml = LaunchConfiguration('map_yaml')
+    default_page = LaunchConfiguration('default_page')
 
     declarations = [
         DeclareLaunchArgument(
@@ -54,6 +55,11 @@ def generate_launch_description():
             'map_yaml',
             default_value=default_map_yaml,
             description='Path to Nav2 occupancy grid YAML file.',
+        ),
+        DeclareLaunchArgument(
+            'default_page',
+            default_value='index.html',
+            description='Default HTML dashboard page served at http://localhost:8080/.',
         ),
     ]
 
@@ -98,7 +104,10 @@ def generate_launch_description():
         executable='robot_spawner',
         name='robot_spawner',
         output='both',
-        parameters=[{'site_file': site_file}],
+        parameters=[{
+            'site_file': site_file,
+            'default_page': default_page,
+        }],
     )
 
     plan_executor = Node(

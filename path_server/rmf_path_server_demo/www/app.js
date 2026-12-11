@@ -77,6 +77,24 @@ function initSSE() {
     statusText.textContent = 'Connected';
     statusIcon.className = 'fa-solid fa-circle-dot status-icon online';
     console.log('Connected to SSE stream successfully.');
+    fetch('/config')
+      .then(r => r.json())
+      .then(data => {
+        if (data && typeof data === 'object') {
+          Object.assign(config, data);
+        }
+      })
+      .catch(() => {});
+    fetch('/map')
+      .then(r => r.json())
+      .then(data => {
+        if (data && data.info && data.data) {
+          mapData = data;
+          fitViewToConfig();
+          mapFitted = true;
+        }
+      })
+      .catch(() => {});
     updateRobotListUI();
   };
 
