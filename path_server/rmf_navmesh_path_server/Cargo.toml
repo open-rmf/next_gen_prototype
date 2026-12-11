@@ -1,0 +1,12 @@
+[package]
+name = "rmf_navmesh_path_server"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+mapf_post = { git = "https://github.com/arjo129/mapf_post", rev = "50759780f9fe5f40a1218415405bc7c3f402cf36" }
+rclrs = "0.7.0"
+rmf_path_server = { path = "../rmf_path_server" }
+rmf_site_nav_adapter = { path = "../rmf_site_nav_adapter" }
+ros-env = "=0.2.0"
