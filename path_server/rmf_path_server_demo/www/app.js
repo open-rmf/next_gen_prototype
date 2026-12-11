@@ -897,17 +897,20 @@ document.getElementById('btn-preset-t-junction')?.addEventListener('click', asyn
 
   robots.push(...created);
   systemMode = 'setup';
-  document.getElementById('btn-send').disabled = false;
-  showInstruction(
-    'T-Junction 5-robot swap staged in setup mode. Click "Send Scenario" to trigger planning.'
-  );
+  document.getElementById('btn-send').disabled = true;
+  showInstruction('Staging 5 robots on the T-Junction...');
   updateRobotListUI();
-  render();
 
   for (const r of created) {
     await sendSpawnRequest(r);
     await sendGoalRequest(r);
   }
+
+  document.getElementById('btn-send').disabled = false;
+  showInstruction(
+    'T-Junction 5-robot swap staged in setup mode. Click "Send Scenario" to trigger planning.'
+  );
+  updateRobotListUI();
 });
 
 
