@@ -384,3 +384,23 @@ fn load_site_json_with_extra_process_fields_succeeds() {
     assert_eq!(extracted.graph.vertices.len(), 2);
     assert!(extracted.find_location("station_1").is_some());
 }
+
+#[test]
+fn corridor_planners_demo_site_extracts_both_guided_and_polygon_nav() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let site_path = manifest_dir.join("../rmf_path_server_demo/maps/corridor_planners.site.json");
+    let site = rmf_site_nav_adapter::load_site(&site_path)
+        .expect("corridor_planners.site.json should load cleanly");
+
+    let guided = extract_guided_graph(&site, &GuidedGraphFilter::default())
+        .expect("guided graph extraction should succeed");
+    assert!(guided.graph.vertices.len() >= 24);
+    assert!(guided.find_location("parking_west").is_some());
+    assert!(guided.find_location("parking_east").is_some());
+    assert!(guided.find_location("dock_north_1").is_some());
+
+    let poly = extract_polygon_nav(&site, &PolygonNavFilter::default())
+        .expect("polygon nav extraction should succeed");
+    assert_eq!(poly.nav_graph.polygons.len(), 24);
+    assert!(poly.nav_graph.connections.iter().all(|c| !c.is_empty()));
+}
