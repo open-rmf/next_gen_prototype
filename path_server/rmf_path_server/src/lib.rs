@@ -17,7 +17,7 @@ use ros_env::{
     nav_msgs::msg::OccupancyGrid,
     rmf_prototype_msgs::{
         self,
-        msg::{Destination, Plan, PlanError, PlanId, Progress},
+        msg::{Destination, DestinationError, Error, Plan, PlanError, PlanId, Progress},
     },
 };
 use std::{
@@ -95,7 +95,6 @@ impl<P: MapfPlanner> PlanningSnapshot<P> {
         ) {
             Ok(plan) => plan,
             Err(err) => {
-                // TODO(arjoc): publish an error on the {robot}/destination/errors
                 return Some(PlanResult::Failure {
                     session_id: self.session_id,
                     error: format!("{:?}", err),
@@ -138,6 +137,8 @@ pub struct PlanServer<P: MapfPlanner> {
     pub pending_replans: HashSet<String>,
     pub planner: Arc<P>,
     pub plan_publishers: HashMap<String, rclrs::Publisher<Plan>>,
+    pub destination_error_publishers: HashMap<String, rclrs::Publisher<DestinationError>>,
+    pub current_planning_goals: HashMap<String, Destination>,
     pub plan_receiver: std::sync::Mutex<std::sync::mpsc::Receiver<PlanResult>>,
     pub plan_sender: std::sync::mpsc::Sender<PlanResult>,
     pub is_planning: bool,
@@ -189,6 +190,8 @@ impl<P: MapfPlanner> PlanServer<P> {
             pending_replans: HashSet::new(),
             planner: Arc::new(planner),
             plan_publishers: HashMap::new(),
+            destination_error_publishers: HashMap::new(),
+            current_planning_goals: HashMap::new(),
             plan_sender,
             plan_receiver: std::sync::Mutex::new(plan_receiver),
             is_planning: false,
@@ -362,6 +365,7 @@ impl<P: MapfPlanner> PlanServer<P> {
         self.planning_session_id += 1;
         let session_id = self.planning_session_id;
         self.current_planning_session = Some(session_id);
+        self.current_planning_goals = goals.clone();
         self.is_planning = true;
 
         let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -397,6 +401,7 @@ impl<P: MapfPlanner> PlanServer<P> {
                     self.is_planning = false;
                     self.current_cancellation = None;
                     self.current_planning_session = None;
+                    self.current_planning_goals.clear();
 
                     let PlanSuccess { goals, plans, .. } = success;
 
@@ -467,13 +472,13 @@ impl<P: MapfPlanner> PlanServer<P> {
                     }
                 }
                 PlanResult::Failure { session_id, error } => {
-                    // TODO(arjoc): Publish error message
                     if Some(session_id) != self.current_planning_session {
                         continue;
                     }
                     self.is_planning = false;
                     self.current_cancellation = None;
                     self.current_planning_session = None;
+                    let failed_goals = std::mem::take(&mut self.current_planning_goals);
                     let committed: HashSet<String> = self
                         .pending_replans
                         .iter()
@@ -481,6 +486,49 @@ impl<P: MapfPlanner> PlanServer<P> {
                         .cloned()
                         .collect();
                     self.pending_replans = committed;
+
+                    for (robot_id, destination) in &failed_goals {
+                        let publisher = match self
+                            .destination_error_publishers
+                            .entry(robot_id.clone())
+                        {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let topic = format!("{}/destination/error", robot_id);
+                                match self.node.create_publisher::<DestinationError>(
+                                    topic.as_str().transient_local().reliable(),
+                                ) {
+                                    Ok(pub_) => entry.insert(pub_),
+                                    Err(err) => {
+                                        rclrs::log_error!(
+                                            self.node.logger(),
+                                            "Failed to create destination error publisher for {}: {:?}",
+                                            robot_id,
+                                            err
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+
+                        let error_msg = DestinationError {
+                            error: Error {
+                                code: DestinationError::CODE_UNREACHABLE,
+                                message: error.clone(),
+                                parameters: String::new(),
+                            },
+                            session: destination.session.clone(),
+                        };
+                        if let Err(err) = publisher.publish(&error_msg) {
+                            rclrs::log_error!(
+                                self.node.logger(),
+                                "Failed to publish destination error for {}: {:?}",
+                                robot_id,
+                                err
+                            );
+                        }
+                    }
 
                     rclrs::log_error!(self.node.logger(), "Background planner failed: {}", error);
                 }
