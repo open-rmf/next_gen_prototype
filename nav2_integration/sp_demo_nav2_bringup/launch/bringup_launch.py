@@ -158,6 +158,8 @@ def generate_launch_description():
                 arguments=['--ros-args', '--log-level', log_level],
                 remappings=remappings,
                 output='screen',
+                sigterm_timeout='2',
+                sigkill_timeout='2',
             ),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(

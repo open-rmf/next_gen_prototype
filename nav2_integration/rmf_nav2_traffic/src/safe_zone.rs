@@ -440,7 +440,7 @@ fn resolve_target_orientation(safe_zone: &SafeZone) -> Option<&TargetOrientation
 impl ProgressTracker {
     const MAX_SEGMENT_LOOKAHEAD: usize = 3;
     const MAX_CROSS_TRACK_DIST: f32 = 1.0;
-    const WAYPOINT_PASS_TOLERANCE: f32 = 0.5;
+    const WAYPOINT_PASS_TOLERANCE: f32 = 0.48;
     const DEFAULT_MAX_STEP_DIST: f32 = 1.5;
 
     pub fn with_dock_registry(dock_registry: DockRegistry) -> Self {
@@ -963,7 +963,7 @@ impl ProgressTracker {
                 let pre_final_cap = (self.target_progress - 1e-3).max(start_prog);
                 let max_cross_track = self.target_tolerance.max(Self::MAX_CROSS_TRACK_DIST);
                 let max_cross_track_sq = max_cross_track * max_cross_track;
-                let pass_tol = (self.target_tolerance * 2.0).max(Self::WAYPOINT_PASS_TOLERANCE);
+                let pass_tol = self.target_tolerance.max(Self::WAYPOINT_PASS_TOLERANCE);
                 let pass_tol_sq = pass_tol * pass_tol;
 
                 if pos_reached && !ori_reached {
@@ -980,45 +980,70 @@ impl ProgressTracker {
                         .min(self.plan_waypoints.len().saturating_sub(1));
                     let cur = (idx as usize).min(target_idx);
                     if cur < target_idx {
-                        let local_match = Self::find_segment(
+                        // Prefer staying on the current segment while strictly within
+                        // pass_tol before its endpoint so overlapping/backtracking legs
+                        // (e.g. a PIBT pocket jog [3,0]->[2,0]->[3,0]->[3,1]) do not
+                        // prematurely advance progress and hand over the robot's cell.
+                        let current_seg_match = Self::find_segment(
                             &self.plan_waypoints,
-                            cur..target_idx,
+                            cur..(cur + 1),
                             rx,
                             ry,
-                            max_cross_track_sq,
-                            Some(Self::MAX_SEGMENT_LOOKAHEAD),
-                        );
-                        let matched_seg = match local_match {
-                            Some((_, _, d_sq)) if d_sq <= pass_tol_sq => local_match,
-                            _ => Self::find_segment(
-                                &self.plan_waypoints,
-                                cur..target_idx,
-                                rx,
-                                ry,
-                                pass_tol_sq,
-                                None,
-                            )
-                            .or(local_match),
-                        };
+                            pass_tol_sq,
+                            Some(1),
+                        )
+                        .filter(|&(_, t, _)| t < 1.0 - 1e-4);
 
-                        if let Some((seg_idx, t, dist_sq)) = matched_seg {
-                            let within_pass_tol = dist_sq <= pass_tol_sq;
-                            let candidate_wp = if t >= 1.0 - 1e-4 && within_pass_tol {
+                        let pass_match = current_seg_match
+                            .or_else(|| {
+                                Self::find_segment(
+                                    &self.plan_waypoints,
+                                    cur..target_idx,
+                                    rx,
+                                    ry,
+                                    pass_tol_sq,
+                                    Some(Self::MAX_SEGMENT_LOOKAHEAD),
+                                )
+                            })
+                            .or_else(|| {
+                                Self::find_segment(
+                                    &self.plan_waypoints,
+                                    cur..target_idx,
+                                    rx,
+                                    ry,
+                                    pass_tol_sq,
+                                    None,
+                                )
+                            });
+
+                        if let Some((seg_idx, t, _dist_sq)) = pass_match {
+                            let candidate_wp = if t >= 1.0 - 1e-4 {
                                 (seg_idx + 1) as u64
-                            } else if within_pass_tol || (seg_idx > cur && t > 0.25) {
-                                seg_idx as u64
                             } else {
-                                idx
+                                seg_idx as u64
                             };
                             idx = idx.max(candidate_wp.min(self.target_waypoint.saturating_sub(1)));
 
                             let prog0 = self.plan_waypoints[seg_idx].1;
                             let prog1 = self.plan_waypoints[seg_idx + 1].1;
-                            let rough_prog = if !within_pass_tol && t >= 1.0 - 1e-4 {
-                                (prog1 - 1e-3).max(prog0)
-                            } else {
-                                prog0 + t * (prog1 - prog0)
-                            };
+                            let rough_prog = prog0 + t * (prog1 - prog0);
+                            est_progress = est_progress.max(rough_prog.min(pre_final_cap));
+                        } else if let Some((seg_idx, t, _dist_sq)) = Self::find_segment(
+                            &self.plan_waypoints,
+                            cur..(cur + 1),
+                            rx,
+                            ry,
+                            max_cross_track_sq,
+                            Some(1),
+                        ) {
+                            // Moderate detour (pass_tol < dist <= max_cross_track) on
+                            // the current segment: estimate progress strictly below the
+                            // next waypoint without advancing reached_waypoint or
+                            // unblocking downstream traffic dependencies prematurely.
+                            let prog0 = self.plan_waypoints[seg_idx].1;
+                            let prog1 = self.plan_waypoints[seg_idx + 1].1;
+                            let max_detour_prog = (prog1 - 1e-3).max(prog0);
+                            let rough_prog = (prog0 + t * (prog1 - prog0)).min(max_detour_prog);
                             est_progress = est_progress.max(rough_prog.min(pre_final_cap));
                         }
                     }
@@ -1030,7 +1055,8 @@ impl ProgressTracker {
                     if chord_dist_sq <= max_cross_track_sq {
                         let wp_span = (self.target_waypoint - self.start_waypoint) as f32;
                         let prog_span = (self.target_progress - start_prog).max(0.0);
-                        if chord_dist_sq <= pass_tol_sq
+                        let within_pass_tol = chord_dist_sq <= pass_tol_sq;
+                        if within_pass_tol
                             && self.target_waypoint > self.start_waypoint + 1
                             && wp_span > 0.0
                         {
@@ -1039,7 +1065,11 @@ impl ProgressTracker {
                                 .min(self.target_waypoint.saturating_sub(1));
                             idx = idx.max(candidate_wp);
                         }
-                        let rough_prog = (start_prog + t * prog_span).min(pre_final_cap);
+                        let mut rough_prog = (start_prog + t * prog_span).min(pre_final_cap);
+                        if !within_pass_tol {
+                            let next_wp_cap = (self.index_progress(idx + 1) - 1e-3).max(start_prog);
+                            rough_prog = rough_prog.min(next_wp_cap);
+                        }
                         est_progress = est_progress.max(rough_prog);
                     }
                 }
@@ -2810,5 +2840,146 @@ mod tests {
             tracker.compute_progress(Some((-1.0, 2.0, std::f32::consts::FRAC_PI_2)), Some(&p0));
         assert_eq!(p_held.reached_waypoint, 1);
         assert!((p_held.progress - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn progress_tracker_does_not_release_corridor_lane_while_cutting_pocket_corner() {
+        // Reproduces the corridor-swap failure where robot1's PIBT plan has a pocket
+        // backtrack [3,0] -> [2,0] -> [3,0] -> [3,1] -> [2,1] and Nav2 cuts diagonally
+        // across (2.34, 0.41). robot1 must not report reached_waypoint >= 4 or
+        // progress >= 4.0/5.0 while still physically inside the y=0 lane (y <= 0.50),
+        // yet must still advance cleanly once it crosses into the north SafeZone lane
+        // even when NavfnPlanner hugs its inner edge (y = 0.56).
+        let coords = [
+            [5.0, 0.0],
+            [4.0, 0.0],
+            [3.0, 0.0],
+            [2.0, 0.0],
+            [3.0, 0.0],
+            [3.0, 1.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [-1.0, 1.0],
+            [-2.0, 1.0],
+            [-2.0, 0.0],
+        ];
+        let mut sz = safe_zone(9, 0, 1, -2.0, 0.0);
+        sz.last_waypoint = 0;
+        sz.target_waypoint = vec![11].try_into().unwrap();
+        sz.target_progress = 11.0;
+        sz.incremental_target.regions[0].tolerance = 0.25;
+
+        let mut plan = Plan::default();
+        plan.plan_id = sz.id.plan_id.clone();
+        plan.waypoints = coords
+            .iter()
+            .enumerate()
+            .map(|(i, &pos)| Waypoint {
+                position: pos,
+                progress: i as f32,
+                ..Default::default()
+            })
+            .collect();
+
+        // Case 1: Diagonal corner cut starting from (3.0, 0.0) through (2.34, 0.41)
+        let mut tracker = ProgressTracker::default();
+        let mut prev = tracker.on_safe_zone_with_plan(
+            &sz,
+            Some(&plan),
+            Some((5.0, 0.0, std::f32::consts::PI)),
+            None,
+        );
+        for pose in [
+            (4.0, 0.0, std::f32::consts::PI),
+            (3.0, 0.0, std::f32::consts::PI),
+            (2.95, 0.10, 2.85),
+            (2.70, 0.25, 2.80),
+            (2.34, 0.41, 2.79),
+            (2.34, 0.48, 2.79),
+        ] {
+            prev = tracker.compute_progress(Some(pose), Some(&prev));
+            assert!(
+                prev.reached_waypoint < 4 && prev.progress < 4.0,
+                "Robot at ({:.2}, {:.2}) still near y=0 lane must not advance past pocket (got wp={}, prog={})",
+                pose.0,
+                pose.1,
+                prev.reached_waypoint,
+                prev.progress
+            );
+        }
+
+        // Once robot1 crosses into the north passing lane (even hugging its inner
+        // SafeZone edge at y=0.56, 0.44m from y=1.0), it cleanly advances onto the
+        // north lane so robot0 is not held waiting.
+        let p_north = tracker.compute_progress(Some((2.10, 0.56, 3.0)), Some(&prev));
+        assert!(
+            p_north.reached_waypoint >= 5 && p_north.progress >= 5.0,
+            "Robot inside north lane at (2.10, 0.56) must advance to wp>=5 (got wp={}, prog={})",
+            p_north.reached_waypoint,
+            p_north.progress
+        );
+
+        // Case 2: Even if robot1 already reached wp 4 ([3,0]->[3,1]) at (3.0, 0.5),
+        // swinging out to (2.34, 0.41) (0.59m from seg 5 [3,1]->[2,1], > pass_tol)
+        // must not advance reached_waypoint to 5 or progress >= 5.0.
+        let mut tracker2 = ProgressTracker::default();
+        let p0 = tracker2.on_safe_zone_with_plan(
+            &sz,
+            Some(&plan),
+            Some((3.0, 0.0, std::f32::consts::PI)),
+            None,
+        );
+        let p_mid =
+            tracker2.compute_progress(Some((3.0, 0.5, std::f32::consts::FRAC_PI_2)), Some(&p0));
+        assert_eq!(p_mid.reached_waypoint, 4);
+        assert!((p_mid.progress - 4.5).abs() < 1e-3);
+
+        let p_corner = tracker2.compute_progress(Some((2.34, 0.41, 2.79)), Some(&p_mid));
+        assert_eq!(
+            p_corner.reached_waypoint, 4,
+            "Corner cut outside pass_tol must not advance reached_waypoint to 5"
+        );
+        assert!(
+            p_corner.progress < 5.0,
+            "Corner cut outside pass_tol must not report progress >= 5.0, got {}",
+            p_corner.progress
+        );
+
+        // Case 3: Straight-line moderate detour (y=0.75 > pass_tol) continuing past wp 1
+        // must not jump reached_waypoint or progress across wp 1 until rejoining.
+        let mut detour_tracker = ProgressTracker::default();
+        let mut detour_sz = safe_zone(10, 0, 1, 4.0, 0.0);
+        detour_sz.last_waypoint = 0;
+        detour_sz.target_waypoint = vec![2].try_into().unwrap();
+        detour_sz.target_progress = 2.0;
+        detour_sz.incremental_target.regions[0].tolerance = 0.25;
+
+        let mut detour_plan = Plan::default();
+        detour_plan.plan_id = detour_sz.id.plan_id.clone();
+        for (i, pos) in [[0.0, 0.0], [2.0, 0.0], [4.0, 0.0]].into_iter().enumerate() {
+            detour_plan.waypoints.push(Waypoint {
+                position: pos,
+                progress: i as f32,
+                ..Default::default()
+            });
+        }
+        let d0 = detour_tracker.on_safe_zone_with_plan(
+            &detour_sz,
+            Some(&detour_plan),
+            Some((0.0, 0.0, 0.0)),
+            None,
+        );
+        let d1 = detour_tracker.compute_progress(Some((1.5, 0.75, 0.0)), Some(&d0));
+        let d2 = detour_tracker.compute_progress(Some((2.6, 0.75, 0.0)), Some(&d1));
+        assert_eq!(
+            d2.reached_waypoint, 0,
+            "Detour at y=0.75 past wp 1 must not advance reached_waypoint to 1"
+        );
+        assert!(
+            d2.progress < 1.0,
+            "Detour at y=0.75 past wp 1 must keep progress < 1.0, got {}",
+            d2.progress
+        );
     }
 }

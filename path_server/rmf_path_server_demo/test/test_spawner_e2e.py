@@ -68,6 +68,7 @@ def generate_test_description():
 
 
 class TestRobotSpawnerE2E(unittest.TestCase):
+
     @classmethod
     def setUpClass(cls):
         cls.rclpy_ctx = rclpy.Context()

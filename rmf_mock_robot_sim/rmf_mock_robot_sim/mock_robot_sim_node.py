@@ -807,7 +807,7 @@ class MockRobotSimNode(Node):
             and not self.is_blocked()
         ):
             target_wp = self.current_path[self.current_waypoint_idx]
-            tx, ty = target_wp.position[0], target_wp.position[1]
+            tx, ty = float(target_wp.position[0]), float(target_wp.position[1])
             dx = tx - self.x
             dy = ty - self.y
             dist = math.hypot(dx, dy)

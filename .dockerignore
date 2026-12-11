@@ -3,4 +3,5 @@
 discourse/*
 docker/*
 scripts/*
+.git/*
 LICENSE

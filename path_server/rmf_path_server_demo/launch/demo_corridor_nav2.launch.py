@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import os
+import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -24,7 +26,80 @@ from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
-from nav2_common.launch import ParseMultiRobotPose, RewrittenYaml
+from nav2_common.launch import RewrittenYaml
+import yaml
+
+
+class ParseMultiRobotPose:
+    """Parse multi-robot poses from launch CLI arguments (removed in Lyrical nav2_common)."""
+
+    _VALID_KEYS = ('x', 'y', 'z', 'roll', 'pitch', 'yaw')
+
+    def __init__(self, target_argument):
+        self.target_argument = target_argument
+
+    def value(self):
+        prefix = f'{self.target_argument}:='
+        # Match ROS 2's last-argument-wins CLI precedence.
+        raw = next(
+            (
+                arg[len(prefix):]
+                for arg in reversed(sys.argv)
+                if arg.startswith(prefix)
+            ),
+            '',
+        )
+        if not raw:
+            return {}
+        robots = {}
+        for entry in raw.split(';'):
+            entry = entry.strip()
+            if not entry:
+                continue
+            if '=' not in entry:
+                raise ValueError(
+                    f'Invalid {self.target_argument} entry {entry!r}: '
+                    "expected 'name={x: ..., y: ..., yaw: ...}'"
+                )
+            name, pose_yaml = entry.split('=', 1)
+            name = name.strip()
+            if not name:
+                raise ValueError(
+                    f'Empty robot name in {self.target_argument} entry {entry!r}'
+                )
+            try:
+                parsed = yaml.safe_load(pose_yaml)
+            except yaml.YAMLError as exc:
+                raise ValueError(
+                    f"Invalid YAML pose for robot '{name}': {exc}"
+                ) from exc
+            if parsed is None:
+                parsed = {}
+            if not isinstance(parsed, dict):
+                raise ValueError(
+                    f"Pose for robot '{name}' must be a YAML mapping, "
+                    f'got {type(parsed).__name__}: {parsed!r}'
+                )
+            unknown = set(parsed) - set(self._VALID_KEYS)
+            if unknown:
+                raise ValueError(
+                    f'Unknown pose key(s) {sorted(unknown, key=str)} '
+                    f"for robot '{name}' (valid: {list(self._VALID_KEYS)})"
+                )
+            pose = dict.fromkeys(self._VALID_KEYS, 0.0)
+            for k, v in parsed.items():
+                if (
+                    isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(v)
+                ):
+                    raise ValueError(
+                        f"Pose field '{k}' for robot '{name}' must be a "
+                        f'finite number, got {v!r}'
+                    )
+                pose[k] = float(v)
+            robots[name] = pose
+        return robots
 
 
 def generate_launch_description():
@@ -270,6 +345,9 @@ def generate_launch_description():
     # 1. Start Gazebo + multi-robot TurtleBot3 Nav2 simulation in its own
     # 'ros2 launch' process so ParseMultiRobotPose sees 'robots:=' in argv
     # and LoadComposableNodes gets a fresh rclpy/ROSAdapter per test module.
+    # Give the nested 'ros2 launch' longer than its children's shutdown
+    # escalation timeouts so it is not terminated early and leaves orphaned
+    # Nav2 component containers running across sequential launch tests.
     nav2_simulation = ExecuteProcess(
         cmd=[
             'ros2',
@@ -286,6 +364,8 @@ def generate_launch_description():
             ['staged_startup:=', staged_startup],
         ],
         output='screen',
+        sigterm_timeout='15',
+        sigkill_timeout='5',
     )
 
     # 2. Start root map_server publishing the 1.0m planning grid on /map
