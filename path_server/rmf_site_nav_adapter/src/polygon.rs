@@ -78,11 +78,14 @@ impl ExtractedPolygonNav {
 
 fn polygon_hits_occupied_grid(poly: &Polygon, grid: &OccupancyGridView<'_>) -> bool {
     let ((min_x, min_y), (max_x, max_y)) = poly.aabb();
-    let min_cx = (((min_x - grid.origin[0]) / grid.resolution).floor() as isize).max(0);
-    let max_cx = (((max_x - grid.origin[0]) / grid.resolution).floor() as isize)
+    // Inset slightly so occupied wall cells that merely touch the outer boundary
+    // of a walkable polygon (zero interior overlap) do not mark the polygon blocked.
+    let eps = (grid.resolution * 1e-3).min(1e-3);
+    let min_cx = (((min_x + eps - grid.origin[0]) / grid.resolution).floor() as isize).max(0);
+    let max_cx = (((max_x - eps - grid.origin[0]) / grid.resolution).floor() as isize)
         .min(grid.width as isize - 1);
-    let min_cy = (((min_y - grid.origin[1]) / grid.resolution).floor() as isize).max(0);
-    let max_cy = (((max_y - grid.origin[1]) / grid.resolution).floor() as isize)
+    let min_cy = (((min_y + eps - grid.origin[1]) / grid.resolution).floor() as isize).max(0);
+    let max_cy = (((max_y - eps - grid.origin[1]) / grid.resolution).floor() as isize)
         .min(grid.height as isize - 1);
 
     if min_cx > max_cx || min_cy > max_cy {
@@ -95,7 +98,8 @@ fn polygon_hits_occupied_grid(poly: &Polygon, grid: &OccupancyGridView<'_>) -> b
                 continue;
             }
             let (cmin_x, cmin_y, cmax_x, cmax_y) = grid.cell_bounds(cx, cy);
-            if cell_intersects_polygon(cmin_x, cmin_y, cmax_x, cmax_y, poly) {
+            if cell_intersects_polygon(cmin_x + eps, cmin_y + eps, cmax_x - eps, cmax_y - eps, poly)
+            {
                 return true;
             }
         }

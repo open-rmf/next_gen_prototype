@@ -401,6 +401,35 @@ fn corridor_planners_demo_site_extracts_both_guided_and_polygon_nav() {
 
     let poly = extract_polygon_nav(&site, &PolygonNavFilter::default())
         .expect("polygon nav extraction should succeed");
-    assert_eq!(poly.nav_graph.polygons.len(), 24);
+    assert_eq!(poly.nav_graph.polygons.len(), 30);
     assert!(poly.nav_graph.connections.iter().all(|c| !c.is_empty()));
+
+    // Exact 14x9 corridor_grid.png occupancy layout (origin=[-5.5, -4.5], res=1.0):
+    // Adjacent wall cells touching polygon boundaries must NOT mark walkable polygons blocked.
+    let mut data = vec![100i8; 14 * 9];
+    // Open 3x8 corridor: cx in 3..11, cy in 3..6
+    for cy in 3..6 {
+        for cx in 3..11 {
+            data[cy * 14 + cx] = 0;
+        }
+    }
+    // Open 6 dock alcoves: cx in {4, 6, 8}, cy in {2, 6}
+    for cy in [2, 6] {
+        for cx in [4, 6, 8] {
+            data[cy * 14 + cx] = 0;
+        }
+    }
+    let grid = OccupancyGridView {
+        width: 14,
+        height: 9,
+        resolution: 1.0,
+        origin: [-5.5, -4.5],
+        data: &data,
+    };
+    let blocked = poly.compute_blocked_mask(Some(&grid), &[], &[]);
+    assert!(
+        blocked.iter().all(|&b| !b),
+        "adjacent wall cells must not block walkable polygons: {:?}",
+        blocked
+    );
 }

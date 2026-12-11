@@ -1,0 +1,61 @@
+# Copyright 2026 Open Source Robotics Foundation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import os
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+
+
+def generate_launch_description():
+    """Launch a 1-cell-wide T-junction world designed to exercise LaCAM with 5 robots.
+
+    Recommended 5-robot passing-siding swap (via web UI or robot_spawner HTTP API):
+      robot_1: (-4, 0) -> ( 4, 0)
+      robot_2: (-3, 0) -> ( 3, 0)
+      robot_3: (-2, 0) -> ( 2, 0)
+      robot_4: ( 3, 0) -> (-3, 0)
+      robot_5: ( 4, 0) -> (-4, 0)
+    """
+    demo_share = get_package_share_directory('rmf_path_server_demo')
+    comparison_launch = os.path.join(
+        demo_share, 'launch', 'demo_planner_comparison.launch.py'
+    )
+    t_junction_site = os.path.join(demo_share, 'maps', 't_junction.site.json')
+    t_junction_map = os.path.join(demo_share, 'maps', 't_junction_grid.yaml')
+
+    planner = LaunchConfiguration('planner')
+
+    return LaunchDescription([
+        DeclareLaunchArgument(
+            'planner',
+            default_value='navmesh',
+            description=(
+                'MAPF planner backend to run on the T-junction: '
+                'navmesh (LaCAM, default), pibt, navgraph (CCBS), or freespace (CCBS).'
+            ),
+            choices=['pibt', 'navmesh', 'navgraph', 'freespace'],
+        ),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(comparison_launch),
+            launch_arguments={
+                'planner': planner,
+                'site_file': t_junction_site,
+                'map_yaml': t_junction_map,
+            }.items(),
+        ),
+    ])

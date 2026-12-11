@@ -232,3 +232,187 @@ fn navmesh_planner_aborts_on_cancellation() {
     );
     assert!(res.is_err(), "pre-cancelled plan should return Err");
 }
+
+#[test]
+fn corridor_planners_site_with_corridor_grid_plans_swap_and_dock() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let site_path = manifest_dir.join("../rmf_path_server_demo/maps/corridor_planners.site.json");
+    let planner = NavMeshLacamPlanner::from_site_file(
+        &site_path,
+        &rmf_site_nav_adapter::PolygonNavFilter::default(),
+        NavMeshLacamConfig::default(),
+    )
+    .expect("corridor_planners.site.json should load");
+
+    // Exact 14x9 corridor_grid.png occupancy layout
+    let mut grid = OccupancyGrid::default();
+    grid.info.resolution = 1.0;
+    grid.info.width = 14;
+    grid.info.height = 9;
+    grid.info.origin.position.x = -5.5;
+    grid.info.origin.position.y = -4.5;
+    grid.data = vec![100; 14 * 9];
+    for cy in 3..6 {
+        for cx in 3..11 {
+            grid.data[cy * 14 + cx] = 0;
+        }
+    }
+    for cy in [2, 6] {
+        for cx in [4, 6, 8] {
+            grid.data[cy * 14 + cx] = 0;
+        }
+    }
+    let map = Map {
+        grid,
+        committed_paths: Vec::new(),
+    };
+
+    let mut starts = HashMap::new();
+    starts.insert("r1".to_string(), make_progress(-2.0, 0.0));
+    starts.insert("r2".to_string(), make_progress(5.0, 0.0));
+
+    let mut goals = HashMap::new();
+    goals.insert("r1".to_string(), make_point_dest(5.0, 0.0));
+    goals.insert("r2".to_string(), make_point_dest(-1.0, 2.0));
+
+    let trajectories = planner
+        .plan(
+            &starts,
+            &goals,
+            &HashMap::new(),
+            &["r1".to_string(), "r2".to_string()],
+            &map,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect(
+            "two robots should swap and dock on corridor_planners.site.json with corridor_grid",
+        );
+
+    assert_eq!(trajectories.len(), 2);
+    assert!(trajectories[0].len() >= 8);
+    let end0 = trajectories[0].last().unwrap().translation;
+    let end1 = trajectories[1].last().unwrap().translation;
+    assert!((end0.x - 5.0).abs() < 1e-4 && end0.y.abs() < 1e-4);
+    assert!((end1.x - -1.0).abs() < 1e-4 && (end1.y - 2.0).abs() < 1e-4);
+}
+
+#[test]
+fn t_junction_5_robots_exercising_lacam() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let site_path = manifest_dir.join("../rmf_path_server_demo/maps/t_junction.site.json");
+    let planner = NavMeshLacamPlanner::from_site_file(
+        &site_path,
+        &rmf_site_nav_adapter::PolygonNavFilter::default(),
+        NavMeshLacamConfig {
+            max_iterations: 200_000,
+            ..Default::default()
+        },
+    )
+    .expect("t_junction.site.json should load");
+
+    // Exact 11x7 t_junction_grid.png occupancy layout (origin=[-5.5, -1.5], res=1.0)
+    let mut grid = OccupancyGrid::default();
+    grid.info.resolution = 1.0;
+    grid.info.width = 11;
+    grid.info.height = 7;
+    grid.info.origin.position.x = -5.5;
+    grid.info.origin.position.y = -1.5;
+    grid.data = vec![100; 11 * 7];
+    // Horizontal corridor: x in -4..=4 (cx in 1..=9), y = 0 (cy = 1)
+    for cx in 1..=9 {
+        grid.data[1 * 11 + cx] = 0;
+    }
+    // North stem: x = 0 (cx = 5), y in 1..=4 (cy in 2..=5)
+    for cy in 2..=5 {
+        grid.data[cy * 11 + 5] = 0;
+    }
+
+    let map = Map {
+        grid,
+        committed_paths: Vec::new(),
+    };
+
+    // 3 Eastbound robots on West arm vs 2 Westbound robots on East arm
+    let pairs = [
+        ("robot_1", (-4.0, 0.0), (4.0, 0.0)),
+        ("robot_2", (-3.0, 0.0), (3.0, 0.0)),
+        ("robot_3", (-2.0, 0.0), (2.0, 0.0)),
+        ("robot_4", (3.0, 0.0), (-3.0, 0.0)),
+        ("robot_5", (4.0, 0.0), (-4.0, 0.0)),
+    ];
+
+    let mut starts = HashMap::new();
+    let mut goals = HashMap::new();
+    let mut robot_ids = Vec::new();
+    for (name, (sx, sy), (gx, gy)) in pairs {
+        starts.insert(name.to_string(), make_progress(sx, sy));
+        goals.insert(name.to_string(), make_point_dest(gx, gy));
+        robot_ids.push(name.to_string());
+    }
+
+    let trajectories = planner
+        .plan(
+            &starts,
+            &goals,
+            &HashMap::new(),
+            &robot_ids,
+            &map,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("LaCAM should solve 5-robot passing-siding swap on 1-cell-wide T-junction");
+
+    assert_eq!(trajectories.len(), 5);
+    let ticks = trajectories[0].len();
+    assert!(
+        ticks >= 10,
+        "expected non-trivial passing maneuver, got {ticks} ticks"
+    );
+
+    // Verify zero vertex collisions and zero head-on edge swaps at every tick
+    for t in 0..ticks {
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                let pi = trajectories[i][t].translation;
+                let pj = trajectories[j][t].translation;
+                assert!(
+                    (pi.x - pj.x).hypot(pi.y - pj.y) > 0.5,
+                    "vertex collision at tick {t} between {i} and {j}"
+                );
+                if t + 1 < ticks {
+                    let pi_next = trajectories[i][t + 1].translation;
+                    let pj_next = trajectories[j][t + 1].translation;
+                    let swapped = (pi_next.x - pj.x).hypot(pi_next.y - pj.y) < 0.1
+                        && (pj_next.x - pi.x).hypot(pj_next.y - pi.y) < 0.1;
+                    assert!(
+                        !swapped,
+                        "edge swap collision between ticks {t} and {} for agents {i} and {j}",
+                        t + 1
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify the North stem (y >= 1.0) was actually used as a passing pocket
+    let used_stem = trajectories
+        .iter()
+        .any(|traj| traj.iter().any(|p| p.translation.y >= 0.9));
+    assert!(
+        used_stem,
+        "robots must use the North stem to pass on a 1-cell-wide T-junction"
+    );
+
+    // Verify every robot reaches its exact goal
+    for (idx, (_, _, (gx, gy))) in pairs.iter().enumerate() {
+        let end = trajectories[idx].last().unwrap().translation;
+        assert!(
+            (end.x - gx).abs() < 1e-4 && (end.y - gy).abs() < 1e-4,
+            "robot {} ended at ({}, {}), expected ({}, {})",
+            idx + 1,
+            end.x,
+            end.y,
+            gx,
+            gy
+        );
+    }
+}
