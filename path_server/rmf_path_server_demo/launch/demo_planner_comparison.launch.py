@@ -98,6 +98,7 @@ def generate_launch_description():
         executable='robot_spawner',
         name='robot_spawner',
         output='both',
+        parameters=[{'site_file': site_file}],
     )
 
     plan_executor = Node(

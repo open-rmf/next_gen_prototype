@@ -843,6 +843,55 @@ document.getElementById('btn-preset-process-pass')?.addEventListener('click', as
   await fetch('/send_scenario');
 });
 
+document.getElementById('btn-preset-t-junction')?.addEventListener('click', async () => {
+  if (!isConnected) {
+    alert('Not connected to backend server yet.');
+    return;
+  }
+
+  await fetch('/reset').catch(() => {});
+  resetScenarioUI();
+
+  const specs = [
+    { idNum: 1, name: 'robot_1', sx: -4, sy: 0, gx: 4, gy: 0 },
+    { idNum: 2, name: 'robot_2', sx: -3, sy: 0, gx: 3, gy: 0 },
+    { idNum: 3, name: 'robot_3', sx: -2, sy: 0, gx: 2, gy: 0 },
+    { idNum: 4, name: 'robot_4', sx: 3, sy: 0, gx: -3, gy: 0 },
+    { idNum: 5, name: 'robot_5', sx: 4, sy: 0, gx: -4, gy: 0 }
+  ];
+
+  const created = specs.map((s, idx) => ({
+    idNum: s.idNum,
+    name: s.name,
+    color: robotColors[idx % robotColors.length],
+    start_x: s.sx,
+    start_y: s.sy,
+    current_x: s.sx,
+    current_y: s.sy,
+    goal_x: s.gx,
+    goal_y: s.gy,
+    goals: [{ x: s.gx, y: s.gy }],
+    status: 'Idle',
+    waypoints: [],
+    progress: 0.0,
+    radius: 0.45
+  }));
+
+  robots.push(...created);
+  systemMode = 'setup';
+  document.getElementById('btn-send').disabled = false;
+  showInstruction(
+    'T-Junction 5-robot swap staged in setup mode. Click "Send Scenario" to trigger planning.'
+  );
+  updateRobotListUI();
+  render();
+
+  for (const r of created) {
+    await sendSpawnRequest(r);
+    await sendGoalRequest(r);
+  }
+});
+
 
 // Helper to draw dependency arrow with optional dash animation
 function drawDependencyArrow(ctx, fromX, fromY, toX, toY, isBlocking) {
