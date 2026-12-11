@@ -364,9 +364,24 @@ fn t_junction_5_robots_exercising_lacam() {
     assert_eq!(trajectories.len(), 5);
     let ticks = trajectories[0].len();
     assert!(
-        ticks >= 10,
-        "expected non-trivial passing maneuver, got {ticks} ticks"
+        (10..=200).contains(&ticks),
+        "expected concise passing maneuver (10..=200 ticks), got {ticks} ticks"
     );
+
+    // Also verify mapf_post / PlanRegistry completes quickly on the 5-robot LaCAM solution
+    let footprints: HashMap<String, Arc<dyn mapf_post::shape::Shape>> = robot_ids
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                Arc::new(mapf_post::shape::Ball::new(0.45)) as Arc<dyn mapf_post::shape::Shape>,
+            )
+        })
+        .collect();
+    let registry = rmf_path_server::PlanRegistry::default();
+    let (plans, _, _) =
+        registry.build_session_plans(&trajectories, &goals, &robot_ids, &footprints, 1.0);
+    assert_eq!(plans.len(), 5);
 
     // Verify zero vertex collisions and zero head-on edge swaps at every tick
     for t in 0..ticks {
