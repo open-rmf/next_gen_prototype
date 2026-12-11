@@ -452,8 +452,20 @@ impl<P: MapfPlanner> PlanServer<P> {
         robot_ids.sort();
 
         let mut map = (*self.map).clone();
+        committed_robots.sort();
         for committed_id in &committed_robots {
-            map.mark(&self.occupied_path_of(committed_id));
+            let occupied_path = self.occupied_path_of(committed_id);
+            if !occupied_path.is_empty() {
+                let radius = self
+                    .footprints
+                    .lock()
+                    .ok()
+                    .and_then(|footprints| footprints.get(committed_id).copied())
+                    .unwrap_or(0.0);
+                map.mark_with_radius(&occupied_path, radius);
+                map.committed_paths
+                    .push((committed_id.clone(), occupied_path));
+            }
         }
 
         self.planning_session_id += 1;
@@ -648,7 +660,10 @@ pub fn start_path_server<P: MapfPlanner + 'static>(
         "/map".transient_local().reliable(),
         move |server: &mut PlanServer<P>, msg: OccupancyGrid| {
             rclrs::log!(server.node.logger(), "Received map message");
-            server.map = Arc::new(Map { grid: msg });
+            server.map = Arc::new(Map {
+                grid: msg,
+                committed_paths: Vec::new(),
+            });
         },
     )?;
 

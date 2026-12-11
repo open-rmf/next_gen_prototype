@@ -248,6 +248,13 @@ fn test_action_mode_robot_excluded_from_replan_and_cross_plan_dependencies_compu
             // Cell (2, 3) should be marked occupied (100) in the map passed to the planner
             let map = received_map.lock().unwrap().clone().unwrap();
             assert_eq!(map.grid.data[3 * 10 + 2], 100);
+            assert!(
+                map.committed_paths
+                    .iter()
+                    .any(|(id, path)| id == "robot1" && !path.is_empty()),
+                "expected robot1 in map.committed_paths, got {:?}",
+                map.committed_paths
+            );
 
             // And robot2's plan must have cross-plan traffic dependencies on robot1's Session 1 plan!
             let blockers = &r2_plan.waypoints[0].departure_blockers;
