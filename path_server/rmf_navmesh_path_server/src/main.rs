@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let max_iterations = node
         .declare_parameter::<i64>("max_iterations")
-        .default(50_000)
+        .default(200_000)
         .description("Maximum LaCAM search iterations")
         .mandatory()?
         .get()

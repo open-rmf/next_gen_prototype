@@ -262,11 +262,18 @@ impl MapfPlanner for FreeSpaceCcbsPlanner {
                 .regions
                 .first()
                 .ok_or_else(|| format!("Destination for agent {id} has no target regions"))?;
-            if region.region.points.len() < 2 {
+            let (gx_f, gy_f) = if region.region.hint == Region::HINT_AXIS_ALIGNED_RECTANGLE
+                && region.region.points.len() == 4
+            {
+                (
+                    0.5 * (region.region.points[0] + region.region.points[2]),
+                    0.5 * (region.region.points[1] + region.region.points[3]),
+                )
+            } else if region.region.points.len() >= 2 {
+                (region.region.points[0], region.region.points[1])
+            } else {
                 return Err(format!("Destination for agent {id} has invalid region points").into());
-            }
-            let gx_f = region.region.points[0];
-            let gy_f = region.region.points[1];
+            };
             let gx = ((gx_f as f64 - origin[0]) / cell_size).floor() as i64;
             let gy = ((gy_f as f64 - origin[1]) / cell_size).floor() as i64;
 

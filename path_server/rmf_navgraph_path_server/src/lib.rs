@@ -135,27 +135,31 @@ impl NavGraphCcbsPlanner {
         }
 
         if let Some(region) = dest.constraints.regions.first() {
-            if region.region.points.len() >= 2 {
-                let gx = region.region.points[0];
-                let gy = region.region.points[1];
-                let (v_idx, _) = self
-                    .extracted
-                    .nearest_vertex([gx as f64, gy as f64])
-                    .ok_or_else(|| {
-                        format!("Nav-graph is empty when resolving goal for {agent_id}")
-                    })?;
-                let clamp = if region.region.hint == Region::HINT_POINT
-                    && region.region.points.len() == 2
-                {
+            let (gx, gy) = if region.region.hint == Region::HINT_AXIS_ALIGNED_RECTANGLE
+                && region.region.points.len() == 4
+            {
+                (
+                    0.5 * (region.region.points[0] + region.region.points[2]),
+                    0.5 * (region.region.points[1] + region.region.points[3]),
+                )
+            } else if region.region.points.len() >= 2 {
+                (region.region.points[0], region.region.points[1])
+            } else {
+                return Err(
+                    format!("Destination for agent {agent_id} has invalid region points").into(),
+                );
+            };
+            let (v_idx, _) = self
+                .extracted
+                .nearest_vertex([gx as f64, gy as f64])
+                .ok_or_else(|| format!("Nav-graph is empty when resolving goal for {agent_id}"))?;
+            let clamp =
+                if region.region.hint == Region::HINT_POINT && region.region.points.len() == 2 {
                     Some([gx, gy])
                 } else {
                     None
                 };
-                return Ok((v_idx, clamp));
-            }
-            return Err(
-                format!("Destination for agent {agent_id} has invalid region points").into(),
-            );
+            return Ok((v_idx, clamp));
         }
 
         Err(format!(

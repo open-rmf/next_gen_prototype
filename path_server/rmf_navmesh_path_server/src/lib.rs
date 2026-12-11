@@ -39,7 +39,7 @@ pub struct NavMeshLacamConfig {
 impl Default for NavMeshLacamConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 50_000,
+            max_iterations: 200_000,
             anytime_budget: None,
             metric: DistanceMetric::Euclidean,
             bitmap_resolution: 0.5,
@@ -149,11 +149,18 @@ impl MapfPlanner for NavMeshLacamPlanner {
                 .regions
                 .first()
                 .ok_or_else(|| format!("Destination for agent {id} has no target regions"))?;
-            if region.region.points.len() < 2 {
+            let (gx, gy) = if region.region.hint == Region::HINT_AXIS_ALIGNED_RECTANGLE
+                && region.region.points.len() == 4
+            {
+                (
+                    0.5 * (region.region.points[0] + region.region.points[2]),
+                    0.5 * (region.region.points[1] + region.region.points[3]),
+                )
+            } else if region.region.points.len() >= 2 {
+                (region.region.points[0], region.region.points[1])
+            } else {
                 return Err(format!("Destination for agent {id} has invalid region points").into());
-            }
-            let gx = region.region.points[0];
-            let gy = region.region.points[1];
+            };
             goal_points.push((gx, gy));
 
             if region.region.hint == Region::HINT_POINT && region.region.points.len() == 2 {
