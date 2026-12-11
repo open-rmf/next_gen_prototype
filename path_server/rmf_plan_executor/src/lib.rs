@@ -20,12 +20,13 @@ pub use ros_node::PlanExecutorRosNode;
 
 use crate::{
     blockage_monitor::{route_intersects_map, BlockageMonitor},
-    plan_registry::PlanRegistry,
+    plan_registry::{ExecutionSnapshot, PlanRegistry},
 };
 use mapf_post::{
+    mapf_post,
     na::{Isometry2, Vector2},
     spatial_allocation::{CurrentPosition, Grid2D},
-    SemanticWaypoint,
+    SemanticPlan, SemanticWaypoint,
 };
 use ros_env::builtin_interfaces;
 use ros_env::geometry_msgs::msg::Pose;
@@ -142,6 +143,13 @@ impl PlanExecutorConfig {
     }
 }
 
+struct CachedSemanticPlan {
+    registry_revision: u64,
+    origin_offset: Vector2<f32>,
+    snapshot: ExecutionSnapshot,
+    semantic_plan: SemanticPlan,
+}
+
 pub struct PlanExecutor {
     // TODO(arjoc) The use of BTreeMap here is to make sure robots are ordered by their names
     // this helps with maintaining correspondence between their `mapf_post` ids and the input.
@@ -157,6 +165,9 @@ pub struct PlanExecutor {
     pub blur_radius: f32,
     pub latest_map: Option<OccupancyGrid>,
     plan_registry: PlanRegistry,
+    cached_semantic_plan: Option<CachedSemanticPlan>,
+    #[cfg(test)]
+    semantic_plan_rebuilds: u64,
 }
 
 impl Default for PlanExecutor {
@@ -292,6 +303,9 @@ impl PlanExecutor {
             blur_radius,
             latest_map: None,
             plan_registry: PlanRegistry::default(),
+            cached_semantic_plan: None,
+            #[cfg(test)]
+            semantic_plan_rebuilds: 0,
         }
     }
 
@@ -709,17 +723,43 @@ impl PlanExecutor {
         }
         // --- End dynamic grid resizing ---
 
-        // 2. Generate SafeZone using the DFS-reconstructed multi-plan snapshot
-        let mut snapshot = self.plan_registry.get_mapf_snapshot();
+        // 2. Generate SafeZone using the cached DFS-reconstructed snapshot and SemanticPlan
         let origin_offset = Vector2::new(
             self.grid_origin.position.x as f32,
             self.grid_origin.position.y as f32,
         );
-        for traj in &mut snapshot.mapf_result.trajectories {
-            for pose in &mut traj.poses {
-                pose.translation.vector -= origin_offset;
+        let registry_revision = self.plan_registry.revision();
+        let needs_rebuild = match &self.cached_semantic_plan {
+            Some(cached) => {
+                cached.registry_revision != registry_revision
+                    || cached.origin_offset != origin_offset
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let mut snapshot = self.plan_registry.get_mapf_snapshot();
+            for traj in &mut snapshot.mapf_result.trajectories {
+                for pose in &mut traj.poses {
+                    pose.translation.vector -= origin_offset;
+                }
+            }
+            let semantic_plan = mapf_post(&snapshot.mapf_result);
+            self.cached_semantic_plan = Some(CachedSemanticPlan {
+                registry_revision,
+                origin_offset,
+                snapshot,
+                semantic_plan,
+            });
+            #[cfg(test)]
+            {
+                self.semantic_plan_rebuilds += 1;
             }
         }
+        let cached = self
+            .cached_semantic_plan
+            .as_ref()
+            .expect("cached_semantic_plan populated above");
+        let snapshot = &cached.snapshot;
 
         let mut current_positions = Vec::new();
         for (idx, r_name) in snapshot.included_robots.iter().enumerate() {
@@ -762,9 +802,11 @@ impl PlanExecutor {
             });
         }
 
-        let allocation_field = self
-            .grid
-            .allocate_trajectory(&snapshot.mapf_result, &current_positions);
+        let allocation_field = self.grid.allocate_trajectory_with_plan(
+            &snapshot.mapf_result,
+            &cached.semantic_plan,
+            &current_positions,
+        );
 
         let Some(snapshot_agent_idx) = snapshot.get_agent_index(robot_id) else {
             return Ok(ExecutionStepOutput {
@@ -2008,5 +2050,51 @@ mod tests {
             .expect_err("Oversized grid should propagate costmap error");
         assert!(bounds_err.contains("exceeds maximum"));
         assert_eq!(executor.active_robots["robot_1"].safe_zone_version, 0);
+    }
+
+    #[test]
+    fn semantic_plan_cache_reused_across_progress_and_invalidated_on_plan_changes() {
+        let mut exec = PlanExecutor::new();
+        exec.handle_robot_added("r1", 0.4);
+        exec.handle_robot_added("r2", 0.4);
+
+        let mut plan1 = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan1.plan_id.destination_session.uuid = [10; 16];
+        plan1.plan_id.plan_version = 1;
+        let pid1 = plan1.plan_id.clone();
+        exec.handle_plan("r1", plan1);
+
+        // Stationary peer reports initial position
+        exec.handle_progress("r2", progress_at(5.0, 5.0)).unwrap();
+
+        // First progress tick builds the SemanticPlan once
+        exec.handle_progress("r1", progress_with_progress(0.0, 0.0, &pid1, 0, 0.0))
+            .unwrap();
+        assert_eq!(exec.semantic_plan_rebuilds, 1);
+
+        // Subsequent progress ticks along the active plan and stationary heartbeats reuse cache
+        exec.handle_progress("r1", progress_with_progress(0.5, 0.0, &pid1, 0, 0.5))
+            .unwrap();
+        exec.handle_progress("r1", progress_with_progress(1.0, 0.0, &pid1, 1, 1.0))
+            .unwrap();
+        exec.handle_progress("r2", progress_at(5.0, 5.0)).unwrap();
+        exec.handle_progress("r1", progress_with_progress(1.5, 0.0, &pid1, 1, 1.5))
+            .unwrap();
+        assert_eq!(exec.semantic_plan_rebuilds, 1);
+
+        // Adding a new plan for r2 invalidates the cache
+        let mut plan2 = plan_with_positions(&[[5.0, 5.0], [5.0, 6.0]]);
+        plan2.plan_id.destination_session.uuid = [20; 16];
+        plan2.plan_id.plan_version = 1;
+        exec.handle_plan("r2", plan2);
+        exec.handle_progress("r1", progress_with_progress(1.8, 0.0, &pid1, 1, 1.8))
+            .unwrap();
+        assert_eq!(exec.semantic_plan_rebuilds, 2);
+
+        // Retiring r1's completed plan invalidates the cache on the next tick
+        let mut done_prog = progress_with_progress(2.0, 0.0, &pid1, 2, 2.0);
+        done_prog.mode = Progress::MODE_IDLE;
+        exec.handle_progress("r1", done_prog).unwrap();
+        assert_eq!(exec.semantic_plan_rebuilds, 3);
     }
 }

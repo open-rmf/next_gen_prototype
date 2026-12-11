@@ -24,6 +24,7 @@ pub struct PlanExecutorRosNode {
     pub plan_release_publishers: HashMap<String, rclrs::Publisher<PlanRelease>>,
     pub safezone_publishers: HashMap<String, rclrs::Publisher<SafeZone>>,
     pub plan_error_publishers: HashMap<String, rclrs::Publisher<PlanError>>,
+    last_published_plan_release: HashMap<String, PlanRelease>,
 }
 
 impl PlanExecutorRosNode {
@@ -42,6 +43,7 @@ impl PlanExecutorRosNode {
             plan_release_publishers: HashMap::new(),
             safezone_publishers: HashMap::new(),
             plan_error_publishers: HashMap::new(),
+            last_published_plan_release: HashMap::new(),
         }
     }
 
@@ -66,6 +68,7 @@ impl PlanExecutorRosNode {
             self.plan_release_publishers.remove(robot_id);
             self.safezone_publishers.remove(robot_id);
             self.plan_error_publishers.remove(robot_id);
+            self.last_published_plan_release.remove(robot_id);
         }
     }
 
@@ -85,6 +88,7 @@ impl PlanExecutorRosNode {
         }
 
         if self.executor.handle_plan(robot_id, msg) {
+            self.last_published_plan_release.remove(robot_id);
             if let Some(cached_progress) = self.executor.cached_progress(robot_id) {
                 self.handle_progress(robot_id, cached_progress);
             }
@@ -145,6 +149,10 @@ impl PlanExecutorRosNode {
     }
 
     fn publish_plan_release(&mut self, robot_id: &str, pr: PlanRelease) {
+        if self.last_published_plan_release.get(robot_id) == Some(&pr) {
+            return;
+        }
+
         let publisher = match self.plan_release_publishers.entry(robot_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -165,8 +173,16 @@ impl PlanExecutorRosNode {
             }
         };
 
-        match publisher.publish(pr) {
-            Ok(_) => rclrs::log_info!(self.node.logger(), "Published plan release for {robot_id}"),
+        let waypoint_id = pr.waypoint_id;
+        match publisher.publish(pr.clone()) {
+            Ok(_) => {
+                self.last_published_plan_release
+                    .insert(robot_id.to_string(), pr);
+                rclrs::log_info!(
+                    self.node.logger(),
+                    "Published plan release for {robot_id} (waypoint {waypoint_id})"
+                );
+            }
             Err(err) => rclrs::log_warn!(
                 self.node.logger(),
                 "Failed to publish plan release for {robot_id}: {err:?}"
@@ -329,5 +345,80 @@ mod tests {
         ros_node.handle_progress("robot_2", nan_progress);
         assert!(!ros_node.plan_release_publishers.contains_key("robot_2"));
         assert!(!ros_node.safezone_publishers.contains_key("robot_2"));
+    }
+
+    #[test]
+    fn ros_node_deduplicates_unchanged_plan_releases() {
+        use rclrs::{IntoPrimitiveOptions, SpinOptions};
+        use ros_env::rmf_prototype_msgs::msg::PlanRelease;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let context = isolated_context();
+        let mut executor = context.create_basic_executor();
+        let node = executor
+            .create_node("test_plan_executor_dedup_pub")
+            .expect("Failed to create executor node");
+        let listener = executor
+            .create_node("test_plan_executor_dedup_sub")
+            .expect("Failed to create listener node");
+
+        let received: Arc<Mutex<Vec<PlanRelease>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_cb = Arc::clone(&received);
+        let _sub = listener
+            .create_subscription::<PlanRelease, _>(
+                "robot_1/plan/release".transient_local().reliable(),
+                move |msg: PlanRelease| {
+                    received_cb.lock().unwrap().push(msg);
+                },
+            )
+            .unwrap();
+
+        let mut ros_node = PlanExecutorRosNode::new(node);
+        ros_node.handle_robot_added("robot_1", 0.4);
+
+        let mut plan = Plan::default();
+        plan.plan_id.destination_session.uuid = [7; 16];
+        plan.plan_id.plan_version = 1;
+        let mut wp0 = Waypoint::default();
+        wp0.position = [0.0, 0.0];
+        let mut wp1 = Waypoint::default();
+        wp1.position = [1.0, 0.0];
+        plan.waypoints = vec![wp0, wp1];
+
+        let mut progress = Progress::default();
+        progress.plan_id = plan.plan_id.clone();
+        progress.pose.pose.position.x = 0.0;
+        progress.pose.pose.position.y = 0.0;
+
+        ros_node.handle_plan("robot_1", plan.clone());
+        // Send 5 identical progress ticks; only 1 PlanRelease should be published
+        for _ in 0..5 {
+            ros_node.handle_progress("robot_1", progress.clone());
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && received.lock().unwrap().is_empty() {
+            executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+        }
+        // Spin briefly to ensure no duplicate messages are in flight
+        for _ in 0..5 {
+            executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+        }
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(received.lock().unwrap()[0].waypoint_id, 1);
+
+        // Sending a new plan version should publish a new PlanRelease
+        plan.plan_id.plan_version = 2;
+        progress.plan_id = plan.plan_id.clone();
+        ros_node.handle_plan("robot_1", plan);
+        ros_node.handle_progress("robot_1", progress);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && received.lock().unwrap().len() < 2 {
+            executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+        }
+        assert_eq!(received.lock().unwrap().len(), 2);
+        assert_eq!(received.lock().unwrap()[1].plan_id.plan_version, 2);
     }
 }
