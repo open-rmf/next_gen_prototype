@@ -802,6 +802,9 @@ class RobotSpawnerNode(Node):
         for dock in self.site_docks:
             if abs(dock['x'] - float(gx)) < 0.35 and abs(dock['y'] - float(gy)) < 0.35:
                 return dock['name']
+        for loc in self.site_locations:
+            if abs(loc['x'] - float(gx)) < 0.35 and abs(loc['y'] - float(gy)) < 0.35:
+                return loc['name']
         return None
 
     def publish_destination(self, name):
