@@ -708,8 +708,10 @@ class RobotSpawnerNode(Node):
             try:
                 if msg.constraints.regions:
                     region = msg.constraints.regions[0].region
-                    if (region.hint == Region.HINT_AXIS_ALIGNED_RECTANGLE
-                            and len(region.points) >= 2):
+                    if (region.hint in (
+                            Region.HINT_POINT,
+                            Region.HINT_AXIS_ALIGNED_RECTANGLE,
+                        ) and len(region.points) >= 2):
                         gx = region.points[0]
                         gy = region.points[1]
                         data = json.dumps({
@@ -824,13 +826,8 @@ class RobotSpawnerNode(Node):
             for gx, gy in goals:
                 constraint = DestinationConstraints()
                 target_region = TargetRegion()
-                target_region.region.hint = Region.HINT_AXIS_ALIGNED_RECTANGLE
-                target_region.region.points = [
-                    float(gx),
-                    float(gy),
-                    float(gx + 1.0),
-                    float(gy + 1.0)
-                ]
+                target_region.region.hint = Region.HINT_POINT
+                target_region.region.points = [float(gx), float(gy)]
                 constraint.regions.append(target_region)
                 dock_name = self._find_dock_node_name(gx, gy)
                 if dock_name:
@@ -862,13 +859,8 @@ class RobotSpawnerNode(Node):
 
             constraint = DestinationConstraints()
             target_region = TargetRegion()
-            target_region.region.hint = Region.HINT_AXIS_ALIGNED_RECTANGLE
-            target_region.region.points = [
-                float(gx),
-                float(gy),
-                float(gx + 1.0),
-                float(gy + 1.0)
-            ]
+            target_region.region.hint = Region.HINT_POINT
+            target_region.region.points = [float(gx), float(gy)]
             constraint.regions.append(target_region)
             dock_name = self._find_dock_node_name(gx, gy)
             if dock_name:
