@@ -289,3 +289,63 @@ fn navgraph_ccbs_aborts_on_cancellation() {
     );
     assert!(res.is_err(), "pre-cancelled plan should return Err");
 }
+
+#[test]
+fn office_navgraph_demo_4_robot_swap() {
+    let office_site = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rmf_path_server_demo/maps/office.site.json");
+    let planner =
+        NavGraphCcbsPlanner::from_site_file(&office_site, &Default::default(), Default::default())
+            .expect("office.site.json should load into NavGraphCcbsPlanner");
+
+    // Matches the 4-robot preset in office_navgraph.html / demo_office_navgraph.launch.py
+    let specs: [(&str, [f32; 2], [f32; 2]); 4] = [
+        ("robot_1", [5.35, -4.98], [20.64, -3.99]),
+        ("robot_2", [20.64, -3.99], [5.35, -4.98]),
+        ("robot_3", [6.53, -3.25], [20.95, -7.50]),
+        ("robot_4", [20.95, -7.50], [6.53, -3.25]),
+    ];
+
+    let mut starts = HashMap::new();
+    let mut goals = HashMap::new();
+    let mut footprints: HashMap<String, Arc<dyn mapf_post::shape::Shape>> = HashMap::new();
+    let mut ids = Vec::new();
+    for (name, start, goal) in specs {
+        ids.push(name.to_string());
+        starts.insert(
+            name.to_string(),
+            make_progress(start[0] as f64, start[1] as f64),
+        );
+        goals.insert(name.to_string(), make_point_dest(goal[0], goal[1]));
+        footprints.insert(
+            name.to_string(),
+            Arc::new(mapf_post::shape::Ball::new(0.35)),
+        );
+    }
+
+    let trajectories = planner
+        .plan(
+            &starts,
+            &goals,
+            &footprints,
+            &ids,
+            &Map::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("Office 4-robot NavGraph CCBS swap should succeed");
+
+    assert_eq!(trajectories.len(), 4);
+    for (idx, (_, _, goal)) in specs.iter().enumerate() {
+        let last = trajectories[idx].last().expect("non-empty trajectory");
+        let dist = (last.translation.x - goal[0]).hypot(last.translation.y - goal[1]);
+        assert!(
+            dist < 0.2,
+            "robot_{} ended at ({:.2}, {:.2}), expected ({:.2}, {:.2})",
+            idx + 1,
+            last.translation.x,
+            last.translation.y,
+            goal[0],
+            goal[1]
+        );
+    }
+}

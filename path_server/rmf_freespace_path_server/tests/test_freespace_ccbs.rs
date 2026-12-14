@@ -206,3 +206,98 @@ fn freespace_ccbs_aborts_on_cancellation() {
     );
     assert!(res.is_err(), "pre-cancelled plan should return Err");
 }
+
+#[test]
+fn freespace_plaza_demo_4_robot_diagonal_swap() {
+    let planner = FreeSpaceCcbsPlanner::default();
+
+    // Matches freespace_plaza_grid.yaml (40x32, res=0.5, origin=[-10, -8])
+    let width = 40usize;
+    let height = 32usize;
+    let res = 0.5f32;
+    let ox = -10.0f32;
+    let oy = -8.0f32;
+    let mut grid = OccupancyGrid::default();
+    grid.info.resolution = res;
+    grid.info.width = width as u32;
+    grid.info.height = height as u32;
+    grid.info.origin.position.x = ox as f64;
+    grid.info.origin.position.y = oy as f64;
+    grid.info.origin.orientation.w = 1.0;
+    grid.data = vec![0i8; width * height];
+    for ix in 0..width {
+        grid.data[ix] = 100;
+        grid.data[(height - 1) * width + ix] = 100;
+    }
+    for iy in 0..height {
+        grid.data[iy * width] = 100;
+        grid.data[iy * width + (width - 1)] = 100;
+    }
+    let pillars = [(-3.0f32, -2.0f32), (3.0, -2.0), (-3.0, 2.0), (3.0, 2.0)];
+    for (px, py) in pillars {
+        for iy in 0..height {
+            let wy = oy + (iy as f32 + 0.5) * res;
+            for ix in 0..width {
+                let wx = ox + (ix as f32 + 0.5) * res;
+                if (wx - px).abs() <= 0.5 && (wy - py).abs() <= 0.5 {
+                    grid.data[iy * width + ix] = 100;
+                }
+            }
+        }
+    }
+
+    let map = Map {
+        grid,
+        committed_paths: Vec::new(),
+    };
+
+    let specs: [(&str, [f32; 2], [f32; 2]); 4] = [
+        ("robot_1", [-7.0, -5.0], [7.0, 5.0]),
+        ("robot_2", [7.0, 5.0], [-7.0, -5.0]),
+        ("robot_3", [-7.0, 5.0], [7.0, -5.0]),
+        ("robot_4", [7.0, -5.0], [-7.0, 5.0]),
+    ];
+
+    let mut starts = HashMap::new();
+    let mut goals = HashMap::new();
+    let mut footprints: HashMap<String, Arc<dyn mapf_post::shape::Shape>> = HashMap::new();
+    let mut ids = Vec::new();
+    for (name, start, goal) in specs {
+        ids.push(name.to_string());
+        starts.insert(
+            name.to_string(),
+            make_progress(start[0] as f64, start[1] as f64),
+        );
+        goals.insert(name.to_string(), make_point_dest(goal[0], goal[1]));
+        footprints.insert(
+            name.to_string(),
+            Arc::new(mapf_post::shape::Ball::new(0.45)),
+        );
+    }
+
+    let trajectories = planner
+        .plan(
+            &starts,
+            &goals,
+            &footprints,
+            &ids,
+            &map,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("Pillar Plaza 4-robot FreeSpace CCBS diagonal swap should succeed");
+
+    assert_eq!(trajectories.len(), 4);
+    for (idx, (_, _, goal)) in specs.iter().enumerate() {
+        let last = trajectories[idx].last().expect("non-empty trajectory");
+        let dist = (last.translation.x - goal[0]).hypot(last.translation.y - goal[1]);
+        assert!(
+            dist < 0.25,
+            "robot_{} ended at ({:.2}, {:.2}), expected ({:.2}, {:.2})",
+            idx + 1,
+            last.translation.x,
+            last.translation.y,
+            goal[0],
+            goal[1]
+        );
+    }
+}

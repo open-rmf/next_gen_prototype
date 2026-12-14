@@ -139,12 +139,14 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
             site_file = spawner_node.site_file if spawner_node else ''
             docks = spawner_node.site_docks if spawner_node else []
             lanes = spawner_node.site_lanes if spawner_node else []
+            locations = spawner_node.site_locations if spawner_node else []
             self.send_ok_response({
                 'default_radius': 0.49,
                 'use_destination_server': use_dest,
                 'site_file': site_file,
                 'docks': docks,
                 'lanes': lanes,
+                'locations': locations,
             })
             return
 
@@ -222,7 +224,9 @@ class RobotSpawnerNode(Node):
         self.site_file = str(self.get_parameter('site_file').value)
         self.declare_parameter('default_page', 'index.html')
         self.default_page = str(self.get_parameter('default_page').value) or 'index.html'
-        self.site_docks, self.site_lanes = self._load_site_docks(self.site_file)
+        self.site_docks, self.site_lanes, self.site_locations = self._load_site_docks(
+            self.site_file
+        )
 
         self.current_map = None
         self.active_processes = {}
@@ -407,13 +411,13 @@ class RobotSpawnerNode(Node):
 
     def _load_site_docks(self, site_file_path):
         if not site_file_path or not os.path.exists(site_file_path):
-            return [], []
+            return [], [], []
         try:
             with open(site_file_path, 'r', encoding='utf-8') as f:
                 site_data = json.load(f)
         except Exception as e:
             self.get_logger().error(f"Failed to read site_file '{site_file_path}': {e}")
-            return [], []
+            return [], [], []
 
         def extract_anchor_xy(pose):
             if isinstance(pose, list) and len(pose) >= 2:
@@ -468,6 +472,7 @@ class RobotSpawnerNode(Node):
                 'is_dock': is_dock,
             })
 
+        site_locations = []
         locations = guided.get('locations', {})
         for loc_id, loc_data in locations.items():
             if not isinstance(loc_data, dict):
@@ -475,6 +480,13 @@ class RobotSpawnerNode(Node):
             anchor_id = str(loc_data.get('anchor', ''))
             if anchor_id not in anchors:
                 continue
+            rx, ry = anchors[anchor_id]
+            loc_name = str(loc_data.get('name', f'location_{loc_id}'))
+            site_locations.append({
+                'name': loc_name,
+                'x': rx,
+                'y': ry,
+            })
             tags = loc_data.get('tags', [])
             if isinstance(tags, list) and any(
                 t == 'ParkingSpot' or (isinstance(t, dict) and 'ParkingSpot' in t)
@@ -484,19 +496,17 @@ class RobotSpawnerNode(Node):
             anchor_neighbors = neighbors.get(anchor_id, [])
             if len(anchor_neighbors) != 1:
                 continue
-            rx, ry = anchors[anchor_id]
             lx, ly = anchor_neighbors[0]
-            dock_name = str(loc_data.get('name', f'location_{loc_id}'))
             duration = float(loc_data.get('dock_duration', 3.0))
             docks.append({
-                'name': dock_name,
+                'name': loc_name,
                 'entry_x': lx,
                 'entry_y': ly,
                 'x': rx,
                 'y': ry,
                 'duration': duration,
             })
-        return docks, nav_lanes
+        return docks, nav_lanes, site_locations
 
     # Spawns a mock simulator node
     def spawn_robot(self, name, x, y, min_action_scale=None, max_action_scale=None):

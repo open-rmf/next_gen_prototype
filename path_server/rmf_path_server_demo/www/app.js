@@ -21,7 +21,8 @@ let config = {
   use_destination_server: false,
   site_file: '',
   docks: [],
-  lanes: []
+  lanes: [],
+  locations: []
 };
 let robots = [];
 let reservationConfig = null;
@@ -861,7 +862,7 @@ document.getElementById('btn-preset-process-pass')?.addEventListener('click', as
   await fetch('/send_scenario');
 });
 
-document.getElementById('btn-preset-t-junction')?.addEventListener('click', async () => {
+async function stagePresetRobots(specs, stagingMsg, readyMsg) {
   if (!isConnected) {
     alert('Not connected to backend server yet.');
     return;
@@ -869,14 +870,6 @@ document.getElementById('btn-preset-t-junction')?.addEventListener('click', asyn
 
   await fetch('/reset').catch(() => {});
   resetScenarioUI();
-
-  const specs = [
-    { idNum: 1, name: 'robot_1', sx: -4, sy: 0, gx: 4, gy: 0 },
-    { idNum: 2, name: 'robot_2', sx: -3, sy: 0, gx: 3, gy: 0 },
-    { idNum: 3, name: 'robot_3', sx: -2, sy: 0, gx: 2, gy: 0 },
-    { idNum: 4, name: 'robot_4', sx: 3, sy: 0, gx: -3, gy: 0 },
-    { idNum: 5, name: 'robot_5', sx: 4, sy: 0, gx: -4, gy: 0 }
-  ];
 
   const created = specs.map((s, idx) => ({
     idNum: s.idNum,
@@ -892,13 +885,13 @@ document.getElementById('btn-preset-t-junction')?.addEventListener('click', asyn
     status: 'Idle',
     waypoints: [],
     progress: 0.0,
-    radius: 0.45
+    radius: s.radius || 0.45
   }));
 
   robots.push(...created);
   systemMode = 'setup';
   document.getElementById('btn-send').disabled = true;
-  showInstruction('Staging 5 robots on the T-Junction...');
+  showInstruction(stagingMsg);
   updateRobotListUI();
 
   for (const r of created) {
@@ -907,10 +900,50 @@ document.getElementById('btn-preset-t-junction')?.addEventListener('click', asyn
   }
 
   document.getElementById('btn-send').disabled = false;
-  showInstruction(
+  showInstruction(readyMsg);
+  updateRobotListUI();
+}
+
+document.getElementById('btn-preset-t-junction')?.addEventListener('click', async () => {
+  await stagePresetRobots(
+    [
+      { idNum: 1, name: 'robot_1', sx: -4, sy: 0, gx: 4, gy: 0 },
+      { idNum: 2, name: 'robot_2', sx: -3, sy: 0, gx: 3, gy: 0 },
+      { idNum: 3, name: 'robot_3', sx: -2, sy: 0, gx: 2, gy: 0 },
+      { idNum: 4, name: 'robot_4', sx: 3, sy: 0, gx: -3, gy: 0 },
+      { idNum: 5, name: 'robot_5', sx: 4, sy: 0, gx: -4, gy: 0 }
+    ],
+    'Staging 5 robots on the T-Junction...',
     'T-Junction 5-robot swap staged in setup mode. Click "Send Scenario" to trigger planning.'
   );
-  updateRobotListUI();
+});
+
+document.getElementById('btn-preset-office-navgraph')?.addEventListener('click', async () => {
+  await stagePresetRobots(
+    [
+      // coe <-> lounge
+      { idNum: 1, name: 'robot_1', sx: 5.35, sy: -4.98, gx: 20.64, gy: -3.99, radius: 0.35 },
+      { idNum: 2, name: 'robot_2', sx: 20.64, sy: -3.99, gx: 5.35, gy: -4.98, radius: 0.35 },
+      // supplies <-> hardware_2
+      { idNum: 3, name: 'robot_3', sx: 6.53, sy: -3.25, gx: 20.95, gy: -7.50, radius: 0.35 },
+      { idNum: 4, name: 'robot_4', sx: 20.95, sy: -7.50, gx: 6.53, gy: -3.25, radius: 0.35 }
+    ],
+    'Staging 4 robots on the Office NavGraph...',
+    'Office 4-robot swap staged in setup mode. Click "Send Scenario" to trigger planning.'
+  );
+});
+
+document.getElementById('btn-preset-freespace')?.addEventListener('click', async () => {
+  await stagePresetRobots(
+    [
+      { idNum: 1, name: 'robot_1', sx: -7.0, sy: -5.0, gx: 7.0, gy: 5.0 },
+      { idNum: 2, name: 'robot_2', sx: 7.0, sy: 5.0, gx: -7.0, gy: -5.0 },
+      { idNum: 3, name: 'robot_3', sx: -7.0, sy: 5.0, gx: 7.0, gy: -5.0 },
+      { idNum: 4, name: 'robot_4', sx: 7.0, sy: -5.0, gx: -7.0, gy: 5.0 }
+    ],
+    'Staging 4 robots on the Pillar Plaza...',
+    'Pillar Plaza 4-robot diagonal swap staged in setup mode. Click "Send Scenario" to trigger planning.'
+  );
 });
 
 
@@ -1086,6 +1119,26 @@ function drawDocks() {
       ctx.moveTo(p1.x, p1.y);
       ctx.lineTo(p2.x, p2.y);
       ctx.stroke();
+    });
+    ctx.restore();
+  }
+
+  if (Array.isArray(config.locations) && config.locations.length > 0) {
+    const dockNames = new Set((config.docks || []).map(d => d.name));
+    ctx.save();
+    ctx.shadowBlur = 0;
+    config.locations.forEach(loc => {
+      if (dockNames.has(loc.name)) return;
+      const p = toPixel(loc.x, loc.y);
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.75)';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.8)';
+      ctx.font = '500 10px Outfit';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(loc.name, p.x, p.y - 5);
     });
     ctx.restore();
   }
