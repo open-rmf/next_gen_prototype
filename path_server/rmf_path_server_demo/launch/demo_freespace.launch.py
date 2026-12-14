@@ -37,6 +37,8 @@ def generate_launch_description():
     plaza_map = os.path.join(demo_share, 'maps', 'freespace_plaza_grid.yaml')
 
     planner = LaunchConfiguration('planner')
+    host = LaunchConfiguration('host')
+    port = LaunchConfiguration('port')
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -48,6 +50,16 @@ def generate_launch_description():
             ),
             choices=['freespace', 'pibt'],
         ),
+        DeclareLaunchArgument(
+            'host',
+            default_value='127.0.0.1',
+            description='Host interface for the demo HTTP server (e.g. 127.0.0.1 or 0.0.0.0).',
+        ),
+        DeclareLaunchArgument(
+            'port',
+            default_value='8080',
+            description='TCP port for the demo HTTP server.',
+        ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(comparison_launch),
             launch_arguments={
@@ -55,6 +67,8 @@ def generate_launch_description():
                 'site_file': '',
                 'map_yaml': plaza_map,
                 'default_page': 'freespace.html',
+                'host': host,
+                'port': port,
             }.items(),
         ),
     ])

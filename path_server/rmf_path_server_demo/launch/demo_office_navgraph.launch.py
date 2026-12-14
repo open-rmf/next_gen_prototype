@@ -38,6 +38,8 @@ def generate_launch_description():
     office_map = os.path.join(demo_share, 'maps', 'office_grid.yaml')
 
     planner = LaunchConfiguration('planner')
+    host = LaunchConfiguration('host')
+    port = LaunchConfiguration('port')
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -49,6 +51,16 @@ def generate_launch_description():
             ),
             choices=['pibt', 'navgraph', 'freespace'],
         ),
+        DeclareLaunchArgument(
+            'host',
+            default_value='127.0.0.1',
+            description='Host interface for the demo HTTP server (e.g. 127.0.0.1 or 0.0.0.0).',
+        ),
+        DeclareLaunchArgument(
+            'port',
+            default_value='8080',
+            description='TCP port for the demo HTTP server.',
+        ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(comparison_launch),
             launch_arguments={
@@ -56,6 +68,8 @@ def generate_launch_description():
                 'site_file': office_site,
                 'map_yaml': office_map,
                 'default_page': 'office_navgraph.html',
+                'host': host,
+                'port': port,
             }.items(),
         ),
     ])

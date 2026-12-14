@@ -218,6 +218,8 @@ class RobotSpawnerNode(Node):
         # Parameters
         self.declare_parameter('use_destination_server', False)
         self.use_destination_server = self.get_parameter('use_destination_server').value
+        self.declare_parameter('host', '127.0.0.1')
+        self.host = str(self.get_parameter('host').value) or '127.0.0.1'
         self.declare_parameter('port', 8080)
         self.port = int(self.get_parameter('port').value)
         self.declare_parameter('site_file', '')
@@ -302,18 +304,18 @@ class RobotSpawnerNode(Node):
             self.web_dir = './www'
 
         # Start the HTTP server
-        self.start_http_server(port=self.port)
+        self.start_http_server(host=self.host, port=self.port)
 
-    def start_http_server(self, port):
+    def start_http_server(self, host, port):
         def serve():
             def handler(*args, **kwargs):
                 return DemoRequestHandler(
                     *args, directory=self.web_dir, **kwargs
                 )
             try:
-                with ThreadingHTTPServer(('', port), handler) as httpd:
+                with ThreadingHTTPServer((host, port), handler) as httpd:
                     self.get_logger().info(
-                        f'Web server running on http://localhost:{port}/ serving {self.web_dir}'
+                        f'Web server running on http://{host}:{port}/ serving {self.web_dir}'
                     )
                     httpd.serve_forever()
             except Exception as e:

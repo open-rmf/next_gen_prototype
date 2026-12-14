@@ -35,6 +35,8 @@ def generate_launch_description():
     site_file = LaunchConfiguration('site_file')
     map_yaml = LaunchConfiguration('map_yaml')
     default_page = LaunchConfiguration('default_page')
+    host = LaunchConfiguration('host')
+    port = LaunchConfiguration('port')
 
     declarations = [
         DeclareLaunchArgument(
@@ -60,6 +62,16 @@ def generate_launch_description():
             'default_page',
             default_value='index.html',
             description='Default HTML dashboard page served at http://localhost:8080/.',
+        ),
+        DeclareLaunchArgument(
+            'host',
+            default_value='127.0.0.1',
+            description='Host interface for the demo HTTP server (e.g. 127.0.0.1 or 0.0.0.0).',
+        ),
+        DeclareLaunchArgument(
+            'port',
+            default_value='8080',
+            description='TCP port for the demo HTTP server.',
         ),
     ]
 
@@ -107,6 +119,8 @@ def generate_launch_description():
         parameters=[{
             'site_file': site_file,
             'default_page': default_page,
+            'host': host,
+            'port': port,
         }],
     )
 
