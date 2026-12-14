@@ -256,9 +256,40 @@ function initSSE() {
 
 // Coordinate mapping helpers
 function toGrid(px, py) {
+  const rawX = (px - centerX) / scale;
+  const rawY = (centerY - py) / scale;
+
+  // Snap to the nearest navgraph location or lane endpoint when clicking near one
+  if (config) {
+    let bestDist = 0.6;
+    let bestPt = null;
+    const consider = (x, y) => {
+      const d = Math.hypot(rawX - x, rawY - y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPt = { x, y };
+      }
+    };
+    if (Array.isArray(config.locations)) {
+      config.locations.forEach(loc => consider(loc.x, loc.y));
+    }
+    if (Array.isArray(config.docks)) {
+      config.docks.forEach(dock => consider(dock.x, dock.y));
+    }
+    if (Array.isArray(config.lanes)) {
+      config.lanes.forEach(lane => {
+        consider(lane.x1, lane.y1);
+        consider(lane.x2, lane.y2);
+      });
+    }
+    if (bestPt) {
+      return bestPt;
+    }
+  }
+
   return {
-    x: Math.round((px - centerX) / scale / SNAP_M) * SNAP_M,
-    y: Math.round((centerY - py) / scale / SNAP_M) * SNAP_M
+    x: Math.round(rawX / SNAP_M) * SNAP_M,
+    y: Math.round(rawY / SNAP_M) * SNAP_M
   };
 }
 
@@ -922,11 +953,11 @@ document.getElementById('btn-preset-office-navgraph')?.addEventListener('click',
   await stagePresetRobots(
     [
       // coe <-> lounge
-      { idNum: 1, name: 'robot_1', sx: 5.35, sy: -4.98, gx: 20.64, gy: -3.99, radius: 0.35 },
-      { idNum: 2, name: 'robot_2', sx: 20.64, sy: -3.99, gx: 5.35, gy: -4.98, radius: 0.35 },
+      { idNum: 1, name: 'robot_1', sx: 5.3464847, sy: -4.976814, gx: 20.642145, gy: -3.9893053, radius: 0.35 },
+      { idNum: 2, name: 'robot_2', sx: 20.642145, sy: -3.9893053, gx: 5.3464847, gy: -4.976814, radius: 0.35 },
       // supplies <-> hardware_2
-      { idNum: 3, name: 'robot_3', sx: 6.53, sy: -3.25, gx: 20.95, gy: -7.50, radius: 0.35 },
-      { idNum: 4, name: 'robot_4', sx: 20.95, sy: -7.50, gx: 6.53, gy: -3.25, radius: 0.35 }
+      { idNum: 3, name: 'robot_3', sx: 6.5258384, sy: -3.2459586, gx: 20.948248, gy: -7.497347, radius: 0.35 },
+      { idNum: 4, name: 'robot_4', sx: 20.948248, sy: -7.497347, gx: 6.5258384, gy: -3.2459586, radius: 0.35 }
     ],
     'Staging 4 robots on the Office NavGraph...',
     'Office 4-robot swap staged in setup mode. Click "Send Scenario" to trigger planning.'
