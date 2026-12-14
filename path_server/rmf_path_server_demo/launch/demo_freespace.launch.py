@@ -22,7 +22,8 @@ from launch.substitutions import LaunchConfiguration
 
 
 def generate_launch_description():
-    """Launch an open pillar-plaza world using the FreeSpace CCBS planner.
+    """
+    Launch an open pillar-plaza world using the FreeSpace CCBS planner.
 
     Preset 4-robot diagonal cross-swap (via web UI at http://localhost:8080/):
       robot_1: (-7.0, -5.0) -> ( 7.0,  5.0)

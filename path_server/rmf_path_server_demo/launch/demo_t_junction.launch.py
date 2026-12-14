@@ -22,7 +22,8 @@ from launch.substitutions import LaunchConfiguration
 
 
 def generate_launch_description():
-    """Launch a 1-cell-wide T-junction world designed to exercise LaCAM with 5 robots.
+    """
+    Launch a 1-cell-wide T-junction world designed to exercise LaCAM with 5 robots.
 
     Recommended 5-robot passing-siding swap (via web UI or robot_spawner HTTP API):
       robot_1: (-4, 0) -> ( 4, 0)

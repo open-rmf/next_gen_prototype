@@ -708,10 +708,11 @@ class RobotSpawnerNode(Node):
             try:
                 if msg.constraints.regions:
                     region = msg.constraints.regions[0].region
-                    if (region.hint in (
-                            Region.HINT_POINT,
-                            Region.HINT_AXIS_ALIGNED_RECTANGLE,
-                        ) and len(region.points) >= 2):
+                    valid_hints = (
+                        Region.HINT_POINT,
+                        Region.HINT_AXIS_ALIGNED_RECTANGLE,
+                    )
+                    if region.hint in valid_hints and len(region.points) >= 2:
                         gx = region.points[0]
                         gy = region.points[1]
                         data = json.dumps({

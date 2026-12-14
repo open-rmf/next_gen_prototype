@@ -23,8 +23,11 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
-    """Compare grid PIBT, nav-mesh LaCAM, nav-graph CCBS, and free-space CCBS
-    on the same corridor `.site.json` world."""
+    """
+    Compare grid PIBT, nav-mesh LaCAM, nav-graph CCBS, and free-space CCBS.
+
+    Launches the selected planner backend on the same corridor `.site.json` world.
+    """
     demo_share = get_package_share_directory('rmf_path_server_demo')
     default_site_file = os.path.join(
         demo_share, 'maps', 'corridor_planners.site.json'

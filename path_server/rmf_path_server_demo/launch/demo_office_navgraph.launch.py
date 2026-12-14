@@ -22,7 +22,8 @@ from launch.substitutions import LaunchConfiguration
 
 
 def generate_launch_description():
-    """Launch the Open-RMF Office world using the guided NavGraph CCBS planner.
+    """
+    Launch the Open-RMF Office world using the guided NavGraph CCBS planner.
 
     Preset 4-robot cross-office swap (via web UI at http://localhost:8080/):
       robot_1: coe        ( 5.35, -4.98) -> lounge     (20.64, -3.99)
