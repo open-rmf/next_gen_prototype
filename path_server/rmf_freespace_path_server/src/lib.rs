@@ -242,6 +242,7 @@ impl MapfPlanner for FreeSpaceCcbsPlanner {
         };
 
         let mut agents = BTreeMap::new();
+        let mut start_world_poses = Vec::with_capacity(robot_ids.len());
         let mut clamp_targets = Vec::with_capacity(robot_ids.len());
         let mut protected_cells: HashSet<(i64, i64)> = HashSet::new();
 
@@ -287,6 +288,13 @@ impl MapfPlanner for FreeSpaceCcbsPlanner {
 
             let q = &status.pose.pose.orientation;
             let yaw = yaw_from_quaternion(q.x, q.y, q.z, q.w);
+            start_world_poses.push(Isometry2::new(
+                Vector2::new(
+                    status.pose.pose.position.x as f32,
+                    status.pose.pose.position.y as f32,
+                ),
+                yaw as f32,
+            ));
             let radius = footprints
                 .get(id)
                 .map(|s| footprint_radius(s.as_ref()))
@@ -391,7 +399,27 @@ impl MapfPlanner for FreeSpaceCcbsPlanner {
                 makespan_s,
                 origin,
             )?;
-            if let Some([gx, gy]) = clamp_targets[i] {
+            let is_stationary = poses.first().is_some_and(|first| {
+                poses.iter().all(|p| {
+                    (p.translation.x - first.translation.x)
+                        .hypot(p.translation.y - first.translation.y)
+                        < 1e-3
+                })
+            });
+            if is_stationary {
+                // Keep resting robots at their exact current pose (or exact clamped goal)
+                // instead of hopping to the coarse grid cell center and back.
+                let mut rest_pose = start_world_poses[i];
+                if let Some([gx, gy]) = clamp_targets[i] {
+                    if (rest_pose.translation.x - gx).hypot(rest_pose.translation.y - gy) <= 0.1 {
+                        rest_pose.translation.vector[0] = gx;
+                        rest_pose.translation.vector[1] = gy;
+                    }
+                }
+                for pose in &mut poses {
+                    *pose = rest_pose;
+                }
+            } else if let Some([gx, gy]) = clamp_targets[i] {
                 if let Some(last_pose) = poses.last_mut() {
                     last_pose.translation.vector[0] = gx;
                     last_pose.translation.vector[1] = gy;

@@ -301,3 +301,39 @@ fn freespace_plaza_demo_4_robot_diagonal_swap() {
         );
     }
 }
+
+#[test]
+fn resting_robot_stays_put_when_another_robot_gets_new_goal() {
+    let planner = FreeSpaceCcbsPlanner::default();
+
+    let mut starts = HashMap::new();
+    // robot_1 is resting at (-7.0, -5.0) with goal already at (-7.0, -5.0)
+    // (note: cell center would be (-6.5, -4.5), 0.707m away)
+    starts.insert("robot_1".to_string(), make_progress(-7.0, -5.0));
+    starts.insert("robot_2".to_string(), make_progress(5.0, 5.0));
+
+    let mut goals = HashMap::new();
+    goals.insert("robot_1".to_string(), make_point_dest(-7.0, -5.0));
+    goals.insert("robot_2".to_string(), make_point_dest(0.0, 5.0));
+
+    let trajectories = planner
+        .plan(
+            &starts,
+            &goals,
+            &HashMap::new(),
+            &["robot_1".to_string(), "robot_2".to_string()],
+            &Map::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("plan should succeed");
+
+    for pose in &trajectories[0] {
+        let drift = (pose.translation.x - (-7.0)).hypot(pose.translation.y - (-5.0));
+        assert!(
+            drift < 1e-4,
+            "resting robot_1 drifted to ({:.3}, {:.3})",
+            pose.translation.x,
+            pose.translation.y
+        );
+    }
+}
