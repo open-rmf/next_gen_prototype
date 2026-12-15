@@ -96,11 +96,12 @@ void
 SpatioTemporalPartitionLayer::onInitialize()
 {
   auto node = node_.lock();
-  declareParameter("enabled", rclcpp::ParameterValue(true));
-  node->get_parameter(name_ + "." + "enabled", enabled_);
+  enabled_ = node->declare_or_get_parameter(name_ + ".enabled", true);
   auto qos = rclcpp::QoS(rclcpp::KeepLast(10)).transient_local().reliable();
-  costmap_sub_ = node->create_subscription<nav2_msgs::msg::Costmap>("plan/costmap", qos, 
-    std::bind(&SpatioTemporalPartitionLayer::costmap_cb, this, std::placeholders::_1));
+  costmap_sub_ = node->create_subscription<nav2_msgs::msg::Costmap>(
+    "plan/costmap",
+    std::bind(&SpatioTemporalPartitionLayer::costmap_cb, this, std::placeholders::_1),
+    qos);
   costmap_updated_pub_ = node->create_publisher<std_msgs::msg::Header>("plan/costmap_updated", qos);
   
   need_recalculation_ = false;
@@ -111,6 +112,22 @@ SpatioTemporalPartitionLayer::onInitialize()
   RCLCPP_ERROR(logger_, "Initializing grid");
   current_robot_ = node->get_namespace();
   strip_trailing_slash(current_robot_);
+}
+
+void
+SpatioTemporalPartitionLayer::activate()
+{
+  if (costmap_updated_pub_) {
+    costmap_updated_pub_->on_activate();
+  }
+}
+
+void
+SpatioTemporalPartitionLayer::deactivate()
+{
+  if (costmap_updated_pub_) {
+    costmap_updated_pub_->on_deactivate();
+  }
 }
 
 // The method is called to ask the plugin: which area of costmap it needs to update.
