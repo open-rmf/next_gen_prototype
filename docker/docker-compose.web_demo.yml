@@ -1,0 +1,62 @@
+x-ros2-base: &ros2-base
+  image: ros2_rust_base:lyrical
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.base
+
+services:
+
+  ws_builder:
+    <<: *ros2-base
+
+    container_name: ws_builder
+    restart: "no"
+    working_dir: /nav2_traffic_ws
+
+    volumes:
+      - ..:/src_ro:ro
+      - nav2_traffic_ws:/nav2_traffic_ws
+      - cargo_cache:/usr/local/cargo/registry
+
+    command:
+      - bash
+      - -c
+      - |
+        set -e
+        mkdir -p /nav2_traffic_ws/src/next_gen_prototype
+        for item in /src_ro/*; do
+          cp -au "$$item" /nav2_traffic_ws/src/next_gen_prototype/
+        done
+        source /opt/ros/$${ROS_DISTRO}/setup.bash
+        colcon build \
+          --cmake-args -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-w" \
+            -DCMAKE_C_FLAGS="-w"
+
+  next_gen_prototype:
+    <<: *ros2-base
+
+    container_name: next_gen_prototype
+    restart: "no"
+
+    depends_on:
+      ws_builder:
+        condition: service_completed_successfully
+
+    ports:
+      - "8080:8080"
+
+    volumes:
+      - nav2_traffic_ws:/nav2_traffic_ws:ro
+
+    command:
+      - bash
+      - -c
+      - >
+        source /nav2_traffic_ws/install/setup.bash &&
+        ros2 launch rmf_path_server_demo
+        demo.launch.py
+
+volumes:
+  nav2_traffic_ws:
+  cargo_cache:
