@@ -433,11 +433,11 @@ class TestMockRobotSim(unittest.TestCase):
                     'Expected undock transition durations to vary randomly',
                 )
 
-                # Verify explicit Waypoint.arrival_action also triggers random duration
+                # Verify explicit Waypoint.arrival_process also triggers random duration
                 wp_action = Waypoint()
                 wp_action.position = [5.0, 5.0]
                 wp_action.progress = 3.0
-                wp_action.arrival_action = 'custom_dock_action'
+                wp_action.arrival_process.body = 'custom_dock_action'
                 plan_msg.waypoints = [wp0, wp_action]
                 sim.handle_plan(plan_msg)
                 sim._configure_transition(1)

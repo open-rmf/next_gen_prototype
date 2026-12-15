@@ -79,6 +79,7 @@ pub struct OdomPublisher {
 #[derive(Resource)]
 pub struct DiscoveryPublisher {
     pub publisher: Arc<RosPublisher<ParticipantList>>,
+    pub plan_publisher: Arc<RosPublisher<ParticipantList>>,
 }
 
 impl FromWorld for DiscoveryPublisher {
@@ -88,7 +89,14 @@ impl FromWorld for DiscoveryPublisher {
             &node,
             "/destination/discovery".to_string(),
         ));
-        Self { publisher }
+        let plan_publisher = Arc::new(RosPublisher::<ParticipantList>::new_transient_local(
+            &node,
+            "/plan/discovery".to_string(),
+        ));
+        Self {
+            publisher,
+            plan_publisher,
+        }
     }
 }
 
@@ -246,7 +254,8 @@ fn publish_discovery(
             components: vec![],
         });
     }
-    let _ = publisher.publisher.publish(msg);
+    let _ = publisher.publisher.publish(msg.clone());
+    let _ = publisher.plan_publisher.publish(msg);
 }
 
 #[cfg(test)]

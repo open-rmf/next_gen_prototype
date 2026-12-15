@@ -65,6 +65,17 @@ limitations under the License.
               <div class="selector-badge" id="mode-badge">Setup Mode</div>
             </div>
 
+            <div class="process-inputs">
+              <div class="process-input-row">
+                <label for="input-arrival-process">Arrival Process</label>
+                <input id="input-arrival-process" type="text" placeholder="e.g. wait:4000" value="" />
+              </div>
+              <div class="process-input-row">
+                <label for="input-departure-process">Departure Process</label>
+                <input id="input-departure-process" type="text" placeholder="e.g. wait:1500" value="" />
+              </div>
+            </div>
+
             <div class="action-buttons">
               <button id="btn-add-robot" class="btn btn-primary">
                 <i class="fa-solid fa-plus"></i> Add Robot
@@ -74,6 +85,9 @@ limitations under the License.
               </button>
               <button id="btn-preset-dock-pass" class="btn btn-primary">
                 <i class="fa-solid fa-bolt"></i> Preset: Delayed Dock + Pass
+              </button>
+              <button id="btn-preset-process-pass" class="btn btn-primary">
+                <i class="fa-solid fa-gears"></i> Preset: Process + Pass
               </button>
               <button id="btn-reset" class="btn btn-primary">
                 <i class="fa-solid fa-rotate-left"></i> Reset Scenario
