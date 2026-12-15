@@ -67,6 +67,7 @@ def generate_test_description():
 
 
 class TestPathServerError(unittest.TestCase):
+
     @classmethod
     def setUpClass(cls):
         rclpy.init()
