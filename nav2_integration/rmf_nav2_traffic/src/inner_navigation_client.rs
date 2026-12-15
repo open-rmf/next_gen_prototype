@@ -1,10 +1,11 @@
 use crate::{
     agent::AmclPose,
-    navigation_server::{AgentPose, CancelledNavigationSessions, CurrentNavigationRequest},
+    navigation_server::AgentPose,
     safe_zone::{
-        build_progress_status, CurrentSafeZone, LatestProgress, PlanErrorPublisher,
-        ProgressPublisher, ProgressTracker,
+        build_progress_status, LatestProgress, PlanErrorPublisher, ProgressPublisher,
+        ProgressTracker,
     },
+    state::AgentNavState,
     Nav2Agent,
 };
 use bevy::prelude::*;
@@ -66,6 +67,8 @@ impl InnerNavigationAction {
     }
 }
 
+const MAX_TARGET_POSE_RETRIES: u8 = 3;
+
 #[derive(Clone, Debug, Event)]
 pub struct InnerNavigationTarget {
     pub agent: Entity,
@@ -74,6 +77,7 @@ pub struct InnerNavigationTarget {
     pub y: f64,
     pub yaw: f64,
     pub action: InnerNavigationAction,
+    pub retry_count: u8,
 }
 
 impl InnerNavigationTarget {
@@ -85,6 +89,7 @@ impl InnerNavigationTarget {
             y,
             yaw,
             action: InnerNavigationAction::NavigateToPose,
+            retry_count: 0,
         }
     }
 
@@ -103,6 +108,7 @@ impl InnerNavigationTarget {
             y,
             yaw,
             action,
+            retry_count: 0,
         }
     }
 }
@@ -339,7 +345,6 @@ impl Plugin for InnerNavigationClientPlugin {
         app.add_event::<InnerNavigationTarget>()
             .add_event::<InnerNavigationFeedback>()
             .add_event::<CancelInnerForAgent>()
-            .add_systems(Update, dispatch_external_cancellations)
             .add_observer(create_inner_navigation_client)
             .add_observer(record_inner_navigation_feedback);
 
@@ -367,18 +372,6 @@ fn create_inner_navigation_client(
         Arc::new(RosActionClient::<DockRobot>::new(&node, dock_action)),
         Arc::new(RosActionClient::<UndockRobot>::new(&node, undock_action)),
     ));
-}
-
-fn dispatch_external_cancellations(
-    mut commands: Commands,
-    mut cancel_requests: EventReader<CancelInnerForAgent>,
-    nav_services: Res<InnerNavigationServices>,
-) {
-    for request in cancel_requests.read() {
-        let _ = commands
-            .request(request.agent, nav_services.cancel_agent.clone())
-            .detach();
-    }
 }
 
 #[derive(Clone)]
@@ -551,12 +544,11 @@ fn preempt_and_prepare_goal(
         request: target, ..
     }: Blocking<InnerNavigationTarget>,
     clients: Query<&InnerNavigationClient>,
-    cancelled_sessions: Query<&CancelledNavigationSessions>,
+    nav_states: Query<&AgentNavState>,
 ) -> Option<PreparedBranch> {
-    if cancelled_sessions
-        .get(target.agent)
-        .is_ok_and(|cancelled| cancelled.contains(&target.safe_zone_id.plan_id.destination_session))
-    {
+    if nav_states.get(target.agent).is_ok_and(|state| {
+        state.is_session_inactive(&target.safe_zone_id.plan_id.destination_session)
+    }) {
         return None;
     }
 
@@ -924,15 +916,13 @@ fn reconcile_goal_outcome(
     nav_services: Res<InnerNavigationServices>,
     clients: Query<&InnerNavigationClient>,
     mut cancelling_inner: Query<&mut CancellingInnerNavigation>,
-    current_nav_requests: Query<&CurrentNavigationRequest>,
-    mut cancelled_sessions: Query<&mut CancelledNavigationSessions>,
+    mut nav_states: Query<&mut AgentNavState>,
     error_publishers: Query<&PlanErrorPublisher>,
     mut progress_query: Query<(
         &Nav2Agent,
         &mut ProgressTracker,
         &ProgressPublisher,
         &mut LatestProgress,
-        Option<&CurrentSafeZone>,
         Option<&AmclPose>,
         Option<&AgentPose>,
         Option<&LatestInnerFeedbackPose>,
@@ -961,20 +951,24 @@ fn reconcile_goal_outcome(
             }
         }
         GoalOutcomeStatus::Succeeded => {
+            let mut nav_state = nav_states.get_mut(agent).ok();
+            let current_sz_id = nav_state
+                .as_deref()
+                .and_then(|s| s.current_safe_zone().map(|sz| sz.id.clone()));
+
             if let Ok((
                 agent_comp,
                 mut tracker,
                 progress_pub,
                 mut latest_progress,
-                current_safe_zone,
                 amcl_pose,
                 agent_pose,
                 latest_fb_pose,
             )) = progress_query.get_mut(agent)
             {
-                let matches_sz = current_safe_zone
-                    .and_then(|csz| csz.0.as_ref())
-                    .map(|sz| sz.id == outcome.target.safe_zone_id)
+                let matches_sz = current_sz_id
+                    .as_ref()
+                    .map(|id| id == &outcome.target.safe_zone_id)
                     .unwrap_or(true);
                 if matches_sz
                     && tracker.plan_id.as_ref() == Some(&outcome.target.safe_zone_id.plan_id)
@@ -989,16 +983,29 @@ fn reconcile_goal_outcome(
                         .or_else(|| fb_pose.map(|p| AgentPose(p.clone()).xy_yaw()))
                         .or_else(|| agent_pose.map(|p| p.xy_yaw()));
                     if !tracker.is_target_pose_satisfied(current_pose) {
+                        if outcome.target.retry_count < MAX_TARGET_POSE_RETRIES {
+                            let mut retry_target = outcome.target;
+                            retry_target.retry_count += 1;
+                            warn!(
+                                "[{:?}] Nav2 reported goal succeeded before target pose was satisfied (current={:?}); retrying goal {:?} ({}/{}).",
+                                agent.index(),
+                                current_pose,
+                                retry_target.safe_zone_id,
+                                retry_target.retry_count,
+                                MAX_TARGET_POSE_RETRIES,
+                            );
+                            let _ = commands
+                                .request(retry_target, nav_services.dispatch_target.clone())
+                                .detach();
+                            return;
+                        }
                         warn!(
-                            "[{:?}] Nav2 reported goal succeeded before target pose was satisfied (current={:?}); retrying goal {:?}.",
+                            "[{:?}] Nav2 target pose still unsatisfied after {} retries (current={:?}); accepting goal {:?}.",
                             agent.index(),
+                            MAX_TARGET_POSE_RETRIES,
                             current_pose,
                             outcome.target.safe_zone_id,
                         );
-                        let _ = commands
-                            .request(outcome.target, nav_services.dispatch_target.clone())
-                            .detach();
-                        return;
                     }
                     if let Some(reached_prog) =
                         tracker.mark_target_reached(latest_progress.0.as_ref())
@@ -1012,8 +1019,8 @@ fn reconcile_goal_outcome(
                             .or_else(|| fb_pose.cloned())
                             .or_else(|| agent_pose.map(|p| p.0.clone()))
                             .unwrap_or_default();
-                        let sz_id = current_safe_zone
-                            .and_then(|csz| csz.0.as_ref().map(|sz| &sz.id))
+                        let sz_id = current_sz_id
+                            .as_ref()
                             .or(Some(&outcome.target.safe_zone_id));
                         let mode = tracker.execution_mode(true);
                         let progress_msg =
@@ -1025,15 +1032,23 @@ fn reconcile_goal_outcome(
                     }
                 }
             }
+
+            if let Some(state) = nav_state.as_deref_mut() {
+                state.mark_inner_goal_completed(&outcome.target.safe_zone_id);
+            }
         }
         GoalOutcomeStatus::DockingFailed { error_code, msg }
         | GoalOutcomeStatus::UndockingFailed { error_code, msg } => {
+            let current_sz_id = nav_states
+                .get(agent)
+                .ok()
+                .and_then(|s| s.current_safe_zone().map(|sz| sz.id.clone()));
+
             if let Ok((
                 agent_comp,
                 mut tracker,
                 progress_pub,
                 mut latest_progress,
-                current_safe_zone,
                 amcl_pose,
                 agent_pose,
                 latest_fb_pose,
@@ -1058,8 +1073,8 @@ fn reconcile_goal_outcome(
                         .or_else(|| fb_pose.cloned())
                         .or_else(|| agent_pose.map(|p| p.0.clone()))
                         .unwrap_or_default();
-                    let sz_id = current_safe_zone
-                        .and_then(|csz| csz.0.as_ref().map(|sz| &sz.id))
+                    let sz_id = current_sz_id
+                        .as_ref()
                         .or(Some(&outcome.target.safe_zone_id));
                     let mode = tracker.execution_mode(false);
                     let progress_msg =
@@ -1069,19 +1084,8 @@ fn reconcile_goal_outcome(
                 }
             }
 
-            if let Ok(current_nav_req) = current_nav_requests.get(agent) {
-                if current_nav_req.session()
-                    == &outcome.target.safe_zone_id.plan_id.destination_session
-                {
-                    if let Ok(mut cancelled) = cancelled_sessions.get_mut(agent) {
-                        for session in current_nav_req.superseded_sessions() {
-                            cancelled.insert(session.clone());
-                        }
-                        cancelled.insert(current_nav_req.session().clone());
-                    }
-                    current_nav_req.cancel();
-                    commands.entity(agent).remove::<CurrentNavigationRequest>();
-                }
+            if let Ok(mut nav_state) = nav_states.get_mut(agent) {
+                nav_state.fail_session(&outcome.target.safe_zone_id.plan_id.destination_session);
             }
 
             if let Ok(publisher) = error_publishers.get(agent) {

@@ -4,7 +4,7 @@ use crate::{
         InnerNavigationAction, InnerNavigationClient, InnerNavigationServices,
         InnerNavigationTarget,
     },
-    navigation_server::{CancelledNavigationSessions, CurrentNavigationRequest},
+    state::{AgentNavState, SafeZoneDecision},
     Nav2Agent,
 };
 use bevy::prelude::*;
@@ -26,10 +26,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-
-/// Ordering label for SafeZone and local-plan ingestion systems in `PreUpdate`.
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SafeZoneSystems;
 
 #[derive(Component)]
 pub struct SafeZoneSubscription {
@@ -1258,7 +1254,6 @@ impl Plugin for SafeZoneSubscriptionPlugin {
             .unwrap_or_default();
 
         app.insert_resource(dock_registry)
-            .add_systems(PreUpdate, update_incremental_target.in_set(SafeZoneSystems))
             .add_observer(create_safe_zone_subscriber)
             .add_observer(create_plan_subscriber)
             .add_observer(create_costmap_publisher)
@@ -1279,12 +1274,9 @@ fn create_safe_zone_subscriber(
     };
     let topic = agent_name + "/plan/safe_zone";
     let subscription = Arc::new(RosSubscription::<SafeZone>::new(&node, topic));
-    commands.entity(e).insert((
-        SafeZoneSubscription {
-            subscriber: Arc::clone(&subscription),
-        },
-        CurrentSafeZone::default(),
-    ));
+    commands.entity(e).insert(SafeZoneSubscription {
+        subscriber: Arc::clone(&subscription),
+    });
 }
 
 fn create_plan_subscriber(
@@ -1329,7 +1321,6 @@ fn create_costmap_publisher(
         CostmapUpdatedSubscription {
             subscriber: Arc::clone(&updated_subscriber),
         },
-        CostmapHandshakeState::default(),
     ));
 }
 
@@ -1373,11 +1364,10 @@ fn create_plan_error_publisher(
     });
 }
 
-pub(crate) fn update_incremental_target(
+pub(crate) fn process_plans_and_safe_zones_service(
+    _: Blocking<()>,
     mut commands: Commands,
     nav_services: Res<InnerNavigationServices>,
-    mut current_nav_requests: Query<&mut CurrentNavigationRequest>,
-    mut cancelled_sessions: Query<&mut CancelledNavigationSessions>,
     inner_nav_clients: Query<&InnerNavigationClient>,
     mut subscriptions: Query<(
         Entity,
@@ -1385,11 +1375,10 @@ pub(crate) fn update_incremental_target(
         &PlanSubscription,
         &CostmapPublisher,
         &CostmapUpdatedSubscription,
-        &mut CostmapHandshakeState,
         &ProgressPublisher,
         &mut LatestProgress,
         &mut ProgressTracker,
-        &mut CurrentSafeZone,
+        &mut AgentNavState,
         &mut LocalPlanRegistry,
         Option<&AmclPose>,
         &Nav2Agent,
@@ -1401,11 +1390,10 @@ pub(crate) fn update_incremental_target(
         plan_sub,
         costmap_pub,
         costmap_updated_sub,
-        mut handshake,
         progress_pub,
         mut latest_progress,
         mut progress_tracker,
-        mut current_safe_zone,
+        mut nav_state,
         mut plan_registry,
         amcl_pose,
         agent,
@@ -1414,22 +1402,14 @@ pub(crate) fn update_incremental_target(
         // 1. Drain incoming plans and upgrade action if SafeZone arrived first
         while let Some(plan) = plan_sub.subscriber.take_data() {
             let prev_action = progress_tracker.active_action.clone();
-            progress_tracker.set_plan(&plan, current_safe_zone.0.as_ref());
+            progress_tracker.set_plan(&plan, nav_state.current_safe_zone());
             let new_action = progress_tracker.active_action.clone();
 
             if prev_action != new_action {
-                if let Some(sz) = current_safe_zone
-                    .0
-                    .as_ref()
-                    .filter(|sz| sz.id.plan_id == plan.plan_id)
+                if let Some(sz) =
+                    nav_state.upgrade_action_for_plan(&plan.plan_id, new_action.clone())
                 {
-                    if let Some(pending) = handshake
-                        .pending_target
-                        .as_mut()
-                        .filter(|p| p.target.safe_zone_id.plan_id == plan.plan_id)
-                    {
-                        pending.target.action = new_action;
-                    } else if let Some((tx, ty, tyaw)) = next_target(sz) {
+                    if let Some((tx, ty, tyaw)) = next_target(sz) {
                         let upgraded_target = InnerNavigationTarget::with_action(
                             e,
                             sz.id.clone(),
@@ -1442,7 +1422,12 @@ pub(crate) fn update_incremental_target(
                             .request(upgraded_target, nav_services.dispatch_target.clone())
                             .detach();
                     }
+                }
 
+                if let Some(sz) = nav_state
+                    .current_safe_zone()
+                    .filter(|sz| sz.id.plan_id == plan.plan_id)
+                {
                     let current_pose = amcl_pose.filter(|_| agent.localized).map(|p| p.xy_yaw());
                     let base_progress =
                         progress_tracker.compute_progress(current_pose, latest_progress.0.as_ref());
@@ -1466,8 +1451,8 @@ pub(crate) fn update_incremental_target(
         // 2. Drain costmap update acknowledgements
         while let Some(ack_header) = costmap_updated_sub.subscriber.take_data() {
             let seq = stamp_to_seq(&ack_header.stamp);
-            if seq > handshake.acked_seq {
-                handshake.acked_seq = seq;
+            if seq > nav_state.handshake.acked_seq {
+                nav_state.handshake.acked_seq = seq;
             }
         }
 
@@ -1478,173 +1463,135 @@ pub(crate) fn update_incremental_target(
         }
 
         if let Some(safe_zone) = latest_safe_zone {
-            if !current_safe_zone.matches(&safe_zone) && is_valid(&safe_zone) {
+            if is_valid(&safe_zone) {
                 if let Some((target_x, target_y, target_yaw)) = next_target(&safe_zone) {
-                    let incoming_plan_id = &safe_zone.id.plan_id;
-                    let incoming_session = &incoming_plan_id.destination_session;
-
-                    if cancelled_sessions
-                        .get(e)
-                        .is_ok_and(|cancelled| cancelled.contains(incoming_session))
-                    {
-                        debug!(
-                            "[{:?}] Ignoring SafeZone for cancelled destination_session {:?}",
-                            agent.name, incoming_plan_id
-                        );
-                        continue;
-                    }
-
-                    if let Ok(mut current_nav_req) = current_nav_requests.get_mut(e) {
-                        if current_nav_req.session() == incoming_session {
-                            current_nav_req.clear_superseded_sessions();
-                        } else if current_nav_req.is_superseded_session(incoming_session) {
-                            continue;
-                        } else {
-                            info!(
-                                "[{:?}] Cancelling active NavigationRequest {:?} due to SafeZone plan_id {:?}",
-                                agent.name,
-                                current_nav_req.plan_id(),
-                                incoming_plan_id
+                    let decision = nav_state.evaluate_safe_zone(&safe_zone);
+                    match decision {
+                        SafeZoneDecision::Ignore => {
+                            debug!(
+                                "[{:?}] Ignoring SafeZone {:?} (matched or inactive session)",
+                                agent.name, safe_zone.id.plan_id
                             );
-                            if let Ok(mut cancelled) = cancelled_sessions.get_mut(e) {
-                                for session in current_nav_req.superseded_sessions() {
-                                    cancelled.insert(session.clone());
-                                }
-                                cancelled.insert(current_nav_req.session().clone());
+                        }
+                        SafeZoneDecision::Accept { preempted_request } => {
+                            if preempted_request {
+                                info!(
+                                    "[{:?}] Cancelled active NavigationRequest due to external SafeZone plan_id {:?}",
+                                    agent.name, safe_zone.id.plan_id
+                                );
                             }
-                            current_nav_req.cancel();
-                            commands.entity(e).remove::<CurrentNavigationRequest>();
+
+                            let should_update = nav_state.should_update_target(&safe_zone);
+                            let costmap_changed = nav_state
+                                .handshake
+                                .last_published_costmap
+                                .as_ref()
+                                .map(|prev| !costmap_content_eq(prev, &safe_zone.costmap))
+                                .unwrap_or(true);
+
+                            let mut published_costmap: Option<(u64, Costmap)> = None;
+                            if should_update || costmap_changed {
+                                nav_state.handshake.next_seq += 1;
+                                let seq = nav_state.handshake.next_seq;
+                                let mut costmap = safe_zone.costmap.clone();
+                                costmap.header.stamp = seq_to_stamp(seq);
+                                if costmap_pub.publisher.publish(costmap.clone()).is_err() {
+                                    error!("Failed to publish costmap for agent [{}]", agent.name);
+                                    continue;
+                                }
+                                nav_state.handshake.last_published_costmap = Some(costmap.clone());
+                                published_costmap = Some((seq, costmap));
+                            }
+
+                            let localized_pose = amcl_pose.filter(|_| agent.localized);
+                            let current_pose = localized_pose.map(|p| p.xy_yaw());
+                            let matching_plan = plan_registry.get(&safe_zone.id.plan_id);
+
+                            let base_progress = progress_tracker.on_safe_zone_with_plan(
+                                &safe_zone,
+                                matching_plan,
+                                current_pose,
+                                latest_progress.0.as_ref(),
+                            );
+                            let pose = localized_pose
+                                .map(|p| PoseStamped {
+                                    header: p.0.header.clone(),
+                                    pose: p.0.pose.pose.clone(),
+                                })
+                                .unwrap_or_default();
+                            let mode = progress_tracker.execution_mode(true);
+                            let progress_msg = build_progress_status(
+                                pose,
+                                mode,
+                                Some(&base_progress),
+                                Some(&safe_zone.id),
+                            );
+                            let progress_changed =
+                                latest_progress.0.as_ref() != Some(&progress_msg);
+
+                            if !should_update {
+                                if let Some((_, costmap)) = published_costmap {
+                                    nav_state.update_pending_costmap(costmap);
+                                }
+                                if progress_changed {
+                                    let _ = progress_pub.publisher.publish(progress_msg.clone());
+                                    latest_progress.0 = Some(progress_msg);
+                                }
+                            } else {
+                                let (seq, costmap) = published_costmap.unwrap_or_else(|| {
+                                    let seq = nav_state.handshake.next_seq;
+                                    let mut cm = safe_zone.costmap.clone();
+                                    cm.header.stamp = seq_to_stamp(seq);
+                                    (seq, cm)
+                                });
+
+                                let action = progress_tracker.active_action.clone();
+                                info!(
+                                    "[{:?}] Queuing SafeZone target (waiting for costmap seq={}, action={:?}): ({:.2}, {:.2}, {:.2})",
+                                    agent.name, seq, action, target_x, target_y, target_yaw
+                                );
+
+                                let _ = progress_pub.publisher.publish(progress_msg.clone());
+                                latest_progress.0 = Some(progress_msg);
+
+                                if let Ok(client) = inner_nav_clients.get(e) {
+                                    client.mark_active_goal_superseded();
+                                }
+
+                                let pending = PendingNavigationTarget {
+                                    required_seq: seq,
+                                    target: InnerNavigationTarget::with_action(
+                                        e,
+                                        safe_zone.id.clone(),
+                                        target_x as f64,
+                                        target_y as f64,
+                                        target_yaw as f64,
+                                        action,
+                                    ),
+                                    target_xy_yaw: (target_x, target_y, target_yaw),
+                                    costmap,
+                                    last_published: Instant::now(),
+                                };
+                                nav_state.queue_safe_zone_target(safe_zone, pending);
+                            }
                         }
-                    }
-
-                    let should_update = current_safe_zone.should_update_target(&safe_zone);
-                    let costmap_changed = handshake
-                        .last_published_costmap
-                        .as_ref()
-                        .map(|prev| !costmap_content_eq(prev, &safe_zone.costmap))
-                        .unwrap_or(true);
-
-                    let mut published_costmap: Option<(u64, Costmap)> = None;
-                    if should_update || costmap_changed {
-                        handshake.next_seq += 1;
-                        let seq = handshake.next_seq;
-                        let mut costmap = safe_zone.costmap.clone();
-                        costmap.header.stamp = seq_to_stamp(seq);
-                        if costmap_pub.publisher.publish(costmap.clone()).is_err() {
-                            error!("Failed to publish costmap for agent [{}]", agent.name);
-                            continue;
-                        }
-                        handshake.last_published_costmap = Some(costmap.clone());
-                        published_costmap = Some((seq, costmap));
-                    }
-
-                    let localized_pose = amcl_pose.filter(|_| agent.localized);
-                    let current_pose = localized_pose.map(|p| p.xy_yaw());
-                    let matching_plan = plan_registry.get(&safe_zone.id.plan_id);
-
-                    let base_progress = progress_tracker.on_safe_zone_with_plan(
-                        &safe_zone,
-                        matching_plan,
-                        current_pose,
-                        latest_progress.0.as_ref(),
-                    );
-                    let pose = localized_pose
-                        .map(|p| PoseStamped {
-                            header: p.0.header.clone(),
-                            pose: p.0.pose.pose.clone(),
-                        })
-                        .unwrap_or_default();
-                    let mode = progress_tracker.execution_mode(true);
-                    let progress_msg = build_progress_status(
-                        pose,
-                        mode,
-                        Some(&base_progress),
-                        Some(&safe_zone.id),
-                    );
-                    let progress_changed = latest_progress.0.as_ref() != Some(&progress_msg);
-
-                    if !should_update {
-                        if let (Some(pending), Some((_, costmap))) =
-                            (handshake.pending_target.as_mut(), published_costmap)
-                        {
-                            pending.costmap = costmap;
-                        }
-                        if progress_changed {
-                            let _ = progress_pub.publisher.publish(progress_msg.clone());
-                            latest_progress.0 = Some(progress_msg);
-                        }
-                    } else {
-                        let (seq, costmap) = published_costmap.unwrap_or_else(|| {
-                            let seq = handshake.next_seq;
-                            let mut cm = safe_zone.costmap.clone();
-                            cm.header.stamp = seq_to_stamp(seq);
-                            (seq, cm)
-                        });
-
-                        let action = progress_tracker.active_action.clone();
-                        info!(
-                            "[{:?}] Queuing SafeZone target (waiting for costmap seq={}, action={:?}): ({:.2}, {:.2}, {:.2})",
-                            agent.name, seq, action, target_x, target_y, target_yaw
-                        );
-
-                        let _ = progress_pub.publisher.publish(progress_msg.clone());
-                        latest_progress.0 = Some(progress_msg);
-
-                        if let Ok(client) = inner_nav_clients.get(e) {
-                            client.mark_active_goal_superseded();
-                        }
-
-                        *current_safe_zone = CurrentSafeZone(Some(safe_zone.clone()));
-
-                        handshake.pending_target = Some(PendingNavigationTarget {
-                            required_seq: seq,
-                            target: InnerNavigationTarget::with_action(
-                                e,
-                                safe_zone.id,
-                                target_x as f64,
-                                target_y as f64,
-                                target_yaw as f64,
-                                action,
-                            ),
-                            target_xy_yaw: (target_x, target_y, target_yaw),
-                            costmap,
-                            last_published: Instant::now(),
-                        });
                     }
                 }
             }
         }
 
-        // 5. Promote PendingNavigationTarget once costmap is acknowledged
-        let acked_seq = handshake.acked_seq;
-        if handshake
-            .pending_target
-            .as_ref()
-            .is_some_and(|pending| acked_seq >= pending.required_seq)
-        {
-            if handshake.pending_target.as_ref().is_some_and(|pending| {
-                cancelled_sessions.get(e).is_ok_and(|cancelled| {
-                    cancelled.contains(&pending.target.safe_zone_id.plan_id.destination_session)
-                })
-            }) {
-                handshake.pending_target = None;
-            } else {
-                let pending = handshake.pending_target.take().unwrap();
-                let (tx, ty, tyaw) = pending.target_xy_yaw;
-                info!(
-                    "[{:?}] Costmap (seq={}) applied, dispatching SafeZone target: ({:.2}, {:.2}, {:.2})",
-                    agent.name, pending.required_seq, tx, ty, tyaw
-                );
-                let _ = commands
-                    .request(pending.target, nav_services.dispatch_target.clone())
-                    .detach();
-            }
-        } else if let Some(pending) = handshake.pending_target.as_mut() {
-            if cancelled_sessions.get(e).is_ok_and(|cancelled| {
-                cancelled.contains(&pending.target.safe_zone_id.plan_id.destination_session)
-            }) {
-                handshake.pending_target = None;
-            } else if pending.last_published.elapsed() >= Duration::from_millis(500) {
+        // 4. Promote PendingNavigationTarget once costmap is acknowledged
+        if let Some(pending) = nav_state.try_promote_pending_target() {
+            let (tx, ty, tyaw) = pending.target_xy_yaw;
+            info!(
+                "[{:?}] Costmap (seq={}) applied, dispatching SafeZone target: ({:.2}, {:.2}, {:.2})",
+                agent.name, pending.required_seq, tx, ty, tyaw
+            );
+            let _ = commands
+                .request(pending.target, nav_services.dispatch_target.clone())
+                .detach();
+        } else if let Some(pending) = nav_state.pending_target_mut() {
+            if pending.last_published.elapsed() >= Duration::from_millis(500) {
                 let _ = costmap_pub.publisher.publish(pending.costmap.clone());
                 pending.last_published = Instant::now();
             }
