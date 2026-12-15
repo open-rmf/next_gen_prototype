@@ -671,33 +671,6 @@ impl ProgressTracker {
         } else {
             self.docked_at = None;
         }
-
-        (InnerNavigationAction::NavigateToPose, None)
-    }
-
-    pub fn resolve_target_action(
-        dock_registry: &DockRegistry,
-        safe_zone: &SafeZone,
-        plan: Option<&Plan>,
-        start_xy: (f32, f32),
-        target_xy: (f32, f32),
-    ) -> InnerNavigationAction {
-        Self::resolve_target_action_with_dock(
-            dock_registry,
-            None,
-            safe_zone,
-            plan,
-            start_xy,
-            target_xy,
-        )
-        .0
-    }
-
-    pub fn is_holding_at_pre_waypoint(&self) -> bool {
-        matches!(
-            self.active_action,
-            InnerNavigationAction::DockRobot { .. } | InnerNavigationAction::UndockRobot
-        ) && !self.action_completed
     }
 
     /// Force-release pre-waypoint holds (e.g. when a docking or undocking action fails)
