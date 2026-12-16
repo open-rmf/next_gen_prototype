@@ -234,6 +234,69 @@ fn navmesh_planner_aborts_on_cancellation() {
 }
 
 #[test]
+fn corridor_planners_site_with_corridor_grid_plans_swap_and_dock() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let site_path = manifest_dir.join("../rmf_path_server_demo/maps/corridor_planners.site.json");
+    let planner = NavMeshLacamPlanner::from_site_file(
+        &site_path,
+        &rmf_site_nav_adapter::PolygonNavFilter::default(),
+        NavMeshLacamConfig::default(),
+    )
+    .expect("corridor_planners.site.json should load");
+
+    // Exact 14x9 corridor_grid.png occupancy layout
+    let mut grid = OccupancyGrid::default();
+    grid.info.resolution = 1.0;
+    grid.info.width = 14;
+    grid.info.height = 9;
+    grid.info.origin.position.x = -5.5;
+    grid.info.origin.position.y = -4.5;
+    grid.data = vec![100; 14 * 9];
+    for cy in 3..6 {
+        for cx in 3..11 {
+            grid.data[cy * 14 + cx] = 0;
+        }
+    }
+    for cy in [2, 6] {
+        for cx in [4, 6, 8] {
+            grid.data[cy * 14 + cx] = 0;
+        }
+    }
+    let map = Map {
+        grid,
+        committed_paths: Vec::new(),
+    };
+
+    let mut starts = HashMap::new();
+    starts.insert("r1".to_string(), make_progress(-2.0, 0.0));
+    starts.insert("r2".to_string(), make_progress(5.0, 0.0));
+
+    let mut goals = HashMap::new();
+    goals.insert("r1".to_string(), make_point_dest(5.0, 0.0));
+    goals.insert("r2".to_string(), make_point_dest(-1.0, 2.0));
+
+    let trajectories = planner
+        .plan(
+            &starts,
+            &goals,
+            &HashMap::new(),
+            &["r1".to_string(), "r2".to_string()],
+            &map,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect(
+            "two robots should swap and dock on corridor_planners.site.json with corridor_grid",
+        );
+
+    assert_eq!(trajectories.len(), 2);
+    assert!(trajectories[0].len() >= 8);
+    let end0 = trajectories[0].last().unwrap().translation;
+    let end1 = trajectories[1].last().unwrap().translation;
+    assert!((end0.x - 5.0).abs() < 1e-4 && end0.y.abs() < 1e-4);
+    assert!((end1.x - -1.0).abs() < 1e-4 && (end1.y - 2.0).abs() < 1e-4);
+}
+
+#[test]
 fn t_junction_5_robots_exercising_lacam() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let site_path = manifest_dir.join("../rmf_path_server_demo/maps/t_junction.site.json");

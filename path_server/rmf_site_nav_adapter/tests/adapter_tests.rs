@@ -384,3 +384,52 @@ fn load_site_json_with_extra_process_fields_succeeds() {
     assert_eq!(extracted.graph.vertices.len(), 2);
     assert!(extracted.find_location("station_1").is_some());
 }
+
+#[test]
+fn corridor_planners_demo_site_extracts_both_guided_and_polygon_nav() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let site_path = manifest_dir.join("../rmf_path_server_demo/maps/corridor_planners.site.json");
+    let site = rmf_site_nav_adapter::load_site(&site_path)
+        .expect("corridor_planners.site.json should load cleanly");
+
+    let guided = extract_guided_graph(&site, &GuidedGraphFilter::default())
+        .expect("guided graph extraction should succeed");
+    assert!(guided.graph.vertices.len() >= 24);
+    assert!(guided.find_location("parking_west").is_some());
+    assert!(guided.find_location("parking_east").is_some());
+    assert!(guided.find_location("dock_north_1").is_some());
+
+    let poly = extract_polygon_nav(&site, &PolygonNavFilter::default())
+        .expect("polygon nav extraction should succeed");
+    assert_eq!(poly.nav_graph.polygons.len(), 30);
+    assert!(poly.nav_graph.connections.iter().all(|c| !c.is_empty()));
+
+    // Exact 14x9 corridor_grid.png occupancy layout (origin=[-5.5, -4.5], res=1.0):
+    // Adjacent wall cells touching polygon boundaries must NOT mark walkable polygons blocked.
+    let mut data = vec![100i8; 14 * 9];
+    // Open 3x8 corridor: cx in 3..11, cy in 3..6
+    for cy in 3..6 {
+        for cx in 3..11 {
+            data[cy * 14 + cx] = 0;
+        }
+    }
+    // Open 6 dock alcoves: cx in {4, 6, 8}, cy in {2, 6}
+    for cy in [2, 6] {
+        for cx in [4, 6, 8] {
+            data[cy * 14 + cx] = 0;
+        }
+    }
+    let grid = OccupancyGridView {
+        width: 14,
+        height: 9,
+        resolution: 1.0,
+        origin: [-5.5, -4.5],
+        data: &data,
+    };
+    let blocked = poly.compute_blocked_mask(Some(&grid), &[], &[]);
+    assert!(
+        blocked.iter().all(|&b| !b),
+        "adjacent wall cells must not block walkable polygons: {:?}",
+        blocked
+    );
+}
