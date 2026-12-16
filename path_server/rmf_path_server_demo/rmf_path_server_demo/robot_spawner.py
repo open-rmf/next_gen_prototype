@@ -55,6 +55,10 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
 
+    def end_headers(self):
+        self.send_header('Cache-Control', 'no-store')
+        super().end_headers()
+
     def log_message(self, fmt, *args):
         # Direct server logs to ROS logger instead of stderr
         if spawner_node:
@@ -131,12 +135,14 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
             site_file = spawner_node.site_file if spawner_node else ''
             docks = spawner_node.site_docks if spawner_node else []
             lanes = spawner_node.site_lanes if spawner_node else []
+            locations = spawner_node.site_locations if spawner_node else []
             self.send_ok_response({
                 'default_radius': 0.49,
                 'use_destination_server': use_dest,
                 'site_file': site_file,
                 'docks': docks,
                 'lanes': lanes,
+                'locations': locations,
             })
             return
 
@@ -171,7 +177,10 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_error_response('Spawner node inactive')
             return
 
-        # Otherwise serve static files
+        # Otherwise serve static files (rewrite '/' to configured default_page)
+        if self.path == '/' or self.path.startswith('/?'):
+            default_page = spawner_node.default_page if spawner_node else 'index.html'
+            self.path = '/' + default_page.lstrip('/')
         super().do_GET()
 
     def send_ok_response(self, payload):
@@ -198,11 +207,17 @@ class RobotSpawnerNode(Node):
         # Parameters
         self.declare_parameter('use_destination_server', False)
         self.use_destination_server = self.get_parameter('use_destination_server').value
+        self.declare_parameter('host', '127.0.0.1')
+        self.host = str(self.get_parameter('host').value) or '127.0.0.1'
         self.declare_parameter('port', 8080)
         self.port = int(self.get_parameter('port').value)
         self.declare_parameter('site_file', '')
         self.site_file = str(self.get_parameter('site_file').value)
-        self.site_docks, self.site_lanes = self._load_site_docks(self.site_file)
+        self.declare_parameter('default_page', 'index.html')
+        self.default_page = str(self.get_parameter('default_page').value) or 'index.html'
+        self.site_docks, self.site_lanes, self.site_locations = self._load_site_docks(
+            self.site_file
+        )
 
         self.current_map = None
         self.active_processes = {}
@@ -270,18 +285,18 @@ class RobotSpawnerNode(Node):
             self.web_dir = './www'
 
         # Start the HTTP server
-        self.start_http_server(port=self.port)
+        self.start_http_server(host=self.host, port=self.port)
 
-    def start_http_server(self, port):
+    def start_http_server(self, host, port):
         def serve():
             def handler(*args, **kwargs):
                 return DemoRequestHandler(
                     *args, directory=self.web_dir, **kwargs
                 )
             try:
-                with ThreadingHTTPServer(('', port), handler) as httpd:
+                with ThreadingHTTPServer((host, port), handler) as httpd:
                     self.get_logger().info(
-                        f'Web server running on http://localhost:{port}/ serving {self.web_dir}'
+                        f'Web server running on http://{host}:{port}/ serving {self.web_dir}'
                     )
                     httpd.serve_forever()
             except Exception as e:
@@ -294,6 +309,11 @@ class RobotSpawnerNode(Node):
     def add_client(self, q):
         with self.sse_clients_lock:
             self.sse_clients.append(q)
+            if self.current_map is not None:
+                try:
+                    q.put_nowait(json.dumps(self.current_map))
+                except queue.Full:
+                    pass
             self.get_logger().info(
                 f'New SSE Client registered. Total clients: {len(self.sse_clients)}')
 
@@ -374,13 +394,13 @@ class RobotSpawnerNode(Node):
 
     def _load_site_docks(self, site_file_path):
         if not site_file_path or not os.path.exists(site_file_path):
-            return [], []
+            return [], [], []
         try:
             with open(site_file_path, 'r', encoding='utf-8') as f:
                 site_data = json.load(f)
         except Exception as e:
             self.get_logger().error(f"Failed to read site_file '{site_file_path}': {e}")
-            return [], []
+            return [], [], []
 
         def extract_anchor_xy(pose):
             if isinstance(pose, list) and len(pose) >= 2:
@@ -435,6 +455,7 @@ class RobotSpawnerNode(Node):
                 'is_dock': is_dock,
             })
 
+        site_locations = []
         locations = guided.get('locations', {})
         for loc_id, loc_data in locations.items():
             if not isinstance(loc_data, dict):
@@ -442,6 +463,13 @@ class RobotSpawnerNode(Node):
             anchor_id = str(loc_data.get('anchor', ''))
             if anchor_id not in anchors:
                 continue
+            rx, ry = anchors[anchor_id]
+            loc_name = str(loc_data.get('name', f'location_{loc_id}'))
+            site_locations.append({
+                'name': loc_name,
+                'x': rx,
+                'y': ry,
+            })
             tags = loc_data.get('tags', [])
             if isinstance(tags, list) and any(
                 t == 'ParkingSpot' or (isinstance(t, dict) and 'ParkingSpot' in t)
@@ -451,19 +479,17 @@ class RobotSpawnerNode(Node):
             anchor_neighbors = neighbors.get(anchor_id, [])
             if len(anchor_neighbors) != 1:
                 continue
-            rx, ry = anchors[anchor_id]
             lx, ly = anchor_neighbors[0]
-            dock_name = str(loc_data.get('name', f'location_{loc_id}'))
             duration = float(loc_data.get('dock_duration', 3.0))
             docks.append({
-                'name': dock_name,
+                'name': loc_name,
                 'entry_x': lx,
                 'entry_y': ly,
                 'x': rx,
                 'y': ry,
                 'duration': duration,
             })
-        return docks, nav_lanes
+        return docks, nav_lanes, site_locations
 
     # Spawns a mock simulator node
     def spawn_robot(self, name, x, y, min_action_scale=None, max_action_scale=None):
@@ -606,8 +632,11 @@ class RobotSpawnerNode(Node):
             try:
                 if msg.constraints.regions:
                     region = msg.constraints.regions[0].region
-                    if (region.hint == Region.HINT_AXIS_ALIGNED_RECTANGLE
-                            and len(region.points) >= 2):
+                    valid_hints = (
+                        Region.HINT_POINT,
+                        Region.HINT_AXIS_ALIGNED_RECTANGLE,
+                    )
+                    if region.hint in valid_hints and len(region.points) >= 2:
                         gx = region.points[0]
                         gy = region.points[1]
                         data = json.dumps({
@@ -690,6 +719,9 @@ class RobotSpawnerNode(Node):
         for dock in self.site_docks:
             if abs(dock['x'] - float(gx)) < 0.35 and abs(dock['y'] - float(gy)) < 0.35:
                 return dock['name']
+        for loc in self.site_locations:
+            if abs(loc['x'] - float(gx)) < 0.35 and abs(loc['y'] - float(gy)) < 0.35:
+                return loc['name']
         return None
 
     def publish_destination(self, name):
@@ -707,13 +739,8 @@ class RobotSpawnerNode(Node):
             for gx, gy in goals:
                 constraint = DestinationConstraints()
                 target_region = TargetRegion()
-                target_region.region.hint = Region.HINT_AXIS_ALIGNED_RECTANGLE
-                target_region.region.points = [
-                    float(gx),
-                    float(gy),
-                    float(gx + 1.0),
-                    float(gy + 1.0)
-                ]
+                target_region.region.hint = Region.HINT_POINT
+                target_region.region.points = [float(gx), float(gy)]
                 constraint.regions.append(target_region)
                 dock_name = self._find_dock_node_name(gx, gy)
                 if dock_name:
@@ -737,13 +764,8 @@ class RobotSpawnerNode(Node):
 
             constraint = DestinationConstraints()
             target_region = TargetRegion()
-            target_region.region.hint = Region.HINT_AXIS_ALIGNED_RECTANGLE
-            target_region.region.points = [
-                float(gx),
-                float(gy),
-                float(gx + 1.0),
-                float(gy + 1.0)
-            ]
+            target_region.region.hint = Region.HINT_POINT
+            target_region.region.points = [float(gx), float(gy)]
             constraint.regions.append(target_region)
             dock_name = self._find_dock_node_name(gx, gy)
             if dock_name:
