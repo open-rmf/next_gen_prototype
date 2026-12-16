@@ -799,10 +799,10 @@ impl PlanExecutor {
             });
         }
 
-        let allocation_field = self.grid.allocate_trajectory_with_plan(
+        let allocation_field = self.grid.allocate_trajectory_with_semantic_plan(
             &snapshot.mapf_result,
-            &cached.semantic_plan,
             &current_positions,
+            &cached.semantic_plan,
         );
 
         let Some(snapshot_agent_idx) = snapshot.get_agent_index(robot_id) else {
