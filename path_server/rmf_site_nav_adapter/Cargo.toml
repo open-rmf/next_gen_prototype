@@ -1,0 +1,11 @@
+[package]
+name = "rmf_site_nav_adapter"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+mapf = { git = "https://github.com/open-rmf/mapf", branch = "arjoc/feat/navgraph_ccbs_api" }
+rmf_site_format = { git = "https://github.com/open-rmf/rmf_site", default-features = false }
+serde_json = "1.0"
+thiserror = "2.0"
