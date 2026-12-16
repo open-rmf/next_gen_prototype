@@ -10,6 +10,9 @@ This tutorial walks through loading an Open-RMF `.site.json` guided navigation g
 2. When `/map` (`nav_msgs/msg/OccupancyGrid`) or committed robot paths (`MODE_ACTION` / docking robots) are present, `rmf_site_nav_adapter` masks blocked lanes while keeping each planning robot's start vertex open.
 3. `NavGraphCcbsPlanner` solves multi-robot routing with Continuous-Time Conflict-Based Search (`mapf::negotiation::negotiate_graph`), resamples trajectories at a fixed timestep (`resample_dt`), and publishes coordinated `Plan` messages to `rmf_plan_executor`.
 
+> [!WARNING]
+> **Single nav-graph limitation:** `NavGraphCcbsPlanner` does not support separate per-robot or per-fleet nav-graphs yet. All agents plan on one shared graph: leaving `graph_name` empty merges all guided lanes in the `.site.json` into a single combined graph (allowing every robot to use every lane), while setting `graph_name` restricts all robots to that single graph.
+
 ---
 
 ## Prerequisites
