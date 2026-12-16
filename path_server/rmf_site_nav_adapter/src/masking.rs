@@ -12,53 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// Exact squared Euclidean distance from point `p` to segment `a-b`.
-pub fn point_to_segment_distance_sq(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    let abx = b.0 - a.0;
-    let aby = b.1 - a.1;
-    let len_sq = abx * abx + aby * aby;
-    if len_sq <= 1e-12 {
-        let dx = p.0 - a.0;
-        let dy = p.1 - a.1;
-        return dx * dx + dy * dy;
-    }
-    let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / len_sq).clamp(0.0, 1.0);
-    let proj_x = a.0 + t * abx;
-    let proj_y = a.1 + t * aby;
-    let dx = p.0 - proj_x;
-    let dy = p.1 - proj_y;
-    dx * dx + dy * dy
-}
-
-fn point_in_aabb(p: (f32, f32), min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> bool {
-    p.0 >= min_x && p.0 <= max_x && p.1 >= min_y && p.1 <= max_y
-}
-
-fn segment_intersects_aabb(
-    a: (f32, f32),
-    b: (f32, f32),
-    min_x: f32,
-    min_y: f32,
-    max_x: f32,
-    max_y: f32,
-) -> bool {
-    if point_in_aabb(a, min_x, min_y, max_x, max_y) || point_in_aabb(b, min_x, min_y, max_x, max_y)
-    {
-        return true;
-    }
-    let corners = [
-        (min_x, min_y),
-        (max_x, min_y),
-        (max_x, max_y),
-        (min_x, max_y),
-    ];
-    for i in 0..4 {
-        if segments_intersect(a, b, corners[i], corners[(i + 1) % 4]) {
-            return true;
-        }
-    }
-    false
-}
+use hetpibt::{point_to_segment_distance_sq, segment_intersects_aabb, Polygon};
 
 /// ROS-free borrowed view of a 2D occupancy grid (matching `nav_msgs::msg::OccupancyGrid`).
 #[derive(Clone, Copy, Debug)]
@@ -268,5 +222,60 @@ pub fn segment_to_polyline_distance_sq(a: [f32; 2], b: [f32; 2], polyline: &[[f3
             }
             min_d_sq
         }
+    }
+}
+
+/// Returns `true` if a point `p` (inflated by `radius`) intersects `polygon`.
+pub fn point_intersects_polygon_with_radius(p: [f32; 2], polygon: &Polygon, radius: f32) -> bool {
+    let pt = (p[0], p[1]);
+    if polygon.contains_point(pt) {
+        return true;
+    }
+    let radius = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+    radius > 0.0 && polygon.distance_to_boundary(pt) <= radius
+}
+
+/// Returns `true` if segment `a-b` (inflated by `radius`) intersects `polygon`.
+pub fn segment_intersects_polygon_with_radius(
+    a: [f32; 2],
+    b: [f32; 2],
+    polygon: &Polygon,
+    radius: f32,
+) -> bool {
+    let a_pt = (a[0], a[1]);
+    let b_pt = (b[0], b[1]);
+    if polygon.contains_point(a_pt) || polygon.contains_point(b_pt) {
+        return true;
+    }
+    let radius = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+    let radius_sq = radius * radius;
+    let boundary = polygon.boundary_vertices();
+    let n = boundary.len();
+    for i in 0..n {
+        let p0 = boundary[i];
+        let p1 = boundary[(i + 1) % n];
+        if segment_to_segment_distance_sq(a_pt, b_pt, p0, p1) <= radius_sq {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if a committed polyline (inflated by its `radius`) intersects `polygon`.
+pub fn committed_path_intersects_polygon(committed: &CommittedPath<'_>, polygon: &Polygon) -> bool {
+    match committed.points {
+        [] => false,
+        [p] => point_intersects_polygon_with_radius(*p, polygon, committed.radius),
+        pts => pts.windows(2).any(|pair| {
+            segment_intersects_polygon_with_radius(pair[0], pair[1], polygon, committed.radius)
+        }),
     }
 }

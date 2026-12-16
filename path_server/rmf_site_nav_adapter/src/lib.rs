@@ -14,16 +14,19 @@
 
 use std::path::Path;
 
+pub use hetpibt;
 pub use mapf;
 pub use rmf_site_format;
 
 pub mod guided;
 pub mod masking;
+pub mod polygon;
 
 pub use guided::{
     extract_guided_graph, ExtractedGuidedGraph, GuidedGraphFilter, GuidedLaneEdge, GuidedLocation,
 };
 pub use masking::{CommittedPath, OccupancyGridView};
+pub use polygon::{extract_polygon_nav, ExtractedPolygonNav, PolygonNavFilter};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AdapterError {

@@ -13,13 +13,15 @@
 // limitations under the License.
 
 use rmf_site_nav_adapter::{
-    extract_guided_graph,
+    extract_guided_graph, extract_polygon_nav,
+    hetpibt::GuidePreference,
     mapf::motion::SpeedLimiter,
     rmf_site_format::{
-        Anchor, AssociatedGraphs, Edge, Lane, Location, Motion, NameInSite, NavGraph,
-        OrientationConstraint, Point, ReverseLane, Site,
+        Anchor, AssociatedGraphs, Edge, Lane, Location, Motion, NameInSite, NavCell, NavCellEdge,
+        NavGraph, NavGuidePreference, OrientationConstraint, Parented, Path, Point,
+        PreferredDirection, ReverseLane, Site,
     },
-    CommittedPath, GuidedGraphFilter, OccupancyGridView,
+    CommittedPath, GuidedGraphFilter, OccupancyGridView, PolygonNavFilter,
 };
 use std::collections::BTreeSet;
 
@@ -231,6 +233,112 @@ fn guided_graph_masking_blocks_obstructed_edges_and_protects_start_cell() {
     assert!(
         masked.edges[v13].iter().any(|(to, _)| *to == v12),
         "clear detour edge 13 -> 12 should remain open"
+    );
+}
+
+fn make_test_site_with_polygon_nav() -> Site {
+    let mut site = Site::blank_L1("poly_site".to_string());
+    let level = site.levels.get_mut(&1).unwrap();
+    // Two adjacent 2x2 squares:
+    // Cell 0: [0, 2] x [0, 2] (centroid (1, 1))
+    // Cell 1: [2, 4] x [0, 2] (centroid (3, 1))
+    // Cell 2: [4, 6] x [0, 2] (centroid (5, 1))
+    level.anchors.insert(1, Anchor::Translate2D([0.0, 0.0]));
+    level.anchors.insert(2, Anchor::Translate2D([2.0, 0.0]));
+    level.anchors.insert(3, Anchor::Translate2D([2.0, 2.0]));
+    level.anchors.insert(4, Anchor::Translate2D([0.0, 2.0]));
+    level.anchors.insert(5, Anchor::Translate2D([4.0, 0.0]));
+    level.anchors.insert(6, Anchor::Translate2D([4.0, 2.0]));
+    level.anchors.insert(7, Anchor::Translate2D([6.0, 0.0]));
+    level.anchors.insert(8, Anchor::Translate2D([6.0, 2.0]));
+
+    let mut cell0 = NavCell::new(Path(vec![1, 2, 3, 4]));
+    cell0.preferred_direction = PreferredDirection::east();
+    let mut cell1 = NavCell::new(Path(vec![2, 5, 6, 3]));
+    cell1.preferred_direction = PreferredDirection::east();
+    let cell2 = NavCell::new(Path(vec![5, 7, 8, 6]));
+
+    site.navigation.polygon.cells = vec![
+        Parented {
+            parent: 1,
+            bundle: cell0,
+        },
+        Parented {
+            parent: 1,
+            bundle: cell1,
+        },
+        Parented {
+            parent: 1,
+            bundle: cell2,
+        },
+    ];
+    site.navigation.polygon.edges = vec![
+        Parented {
+            parent: 1,
+            bundle: NavCellEdge {
+                cells: Edge::new(0, 1),
+                guide: NavGuidePreference::Auto,
+                marker: Default::default(),
+            },
+        },
+        Parented {
+            parent: 1,
+            bundle: NavCellEdge {
+                cells: Edge::new(1, 2),
+                guide: NavGuidePreference::None,
+                marker: Default::default(),
+            },
+        },
+    ];
+    site
+}
+
+#[test]
+fn polygon_nav_extraction_and_dynamic_masking() {
+    let site = make_test_site_with_polygon_nav();
+    let extracted = extract_polygon_nav(
+        &site,
+        &PolygonNavFilter {
+            level_name: Some("L1".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("polygon extraction should succeed");
+
+    assert_eq!(extracted.nav_graph.polygons.len(), 3);
+    assert_eq!(extracted.cell_indices, vec![0, 1, 2]);
+    // Edge 0 -> 1 is Auto with east-facing cells -> FORWARD; 1 -> 0 is BACKWARD.
+    assert!(extracted.nav_graph.connections[0].contains(&(1, GuidePreference::FORWARD)));
+    assert!(extracted.nav_graph.connections[1].contains(&(0, GuidePreference::BACKWARD)));
+    // Edge 1 -> 2 is explicit None -> NONE in both directions.
+    assert!(extracted.nav_graph.connections[1].contains(&(2, GuidePreference::NONE)));
+    assert!(extracted.nav_graph.connections[2].contains(&(1, GuidePreference::NONE)));
+
+    // Grid obstacle inside cell 0 ([0.5, 1.5] x [0.5, 1.5]) and inside cell 1 ([2.5, 3.5] x [0.5, 1.5])
+    let mut data = vec![0i8; 18]; // 6x3 at 1.0m resolution from (0, 0)
+    data[1 * 6 + 1] = 100; // cell (1,1) overlaps polygon 0
+    data[1 * 6 + 3] = 100; // cell (3,1) overlaps polygon 1
+    let grid = OccupancyGridView {
+        width: 6,
+        height: 3,
+        resolution: 1.0,
+        origin: [0.0, 0.0],
+        data: &data,
+    };
+
+    // Committed robot near polygon 2 boundary (at x=6.3, radius=0.5 -> touches [4,6]x[0,2])
+    let committed_pts = [[6.3f32, 1.0]];
+    let committed = [CommittedPath {
+        points: &committed_pts,
+        radius: 0.5,
+    }];
+
+    // Protect planning robot's start at (1.0, 1.0) inside polygon 0.
+    let blocked = extracted.compute_blocked_mask(Some(&grid), &committed, &[(1.0, 1.0)]);
+    assert_eq!(
+        blocked,
+        vec![false, true, true],
+        "polygon 0 should be protected, polygon 1 blocked by grid, polygon 2 blocked by committed robot"
     );
 }
 

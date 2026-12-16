@@ -1,0 +1,721 @@
+{
+  "format_version": "0.1",
+  "properties": {
+    "name": "t_junction"
+  },
+  "levels": {
+    "1": {
+      "properties": {
+        "name": "L1",
+        "elevation": 0.0
+      },
+      "anchors": {
+        "2": {
+          "Translate2D": [
+            -5.5,
+            -1.5
+          ]
+        },
+        "3": {
+          "Translate2D": [
+            5.5,
+            -1.5
+          ]
+        },
+        "4": {
+          "Translate2D": [
+            5.5,
+            5.5
+          ]
+        },
+        "5": {
+          "Translate2D": [
+            -5.5,
+            5.5
+          ]
+        },
+        "10": {
+          "Translate2D": [
+            -4.0,
+            0.0
+          ]
+        },
+        "11": {
+          "Translate2D": [
+            -3.0,
+            0.0
+          ]
+        },
+        "12": {
+          "Translate2D": [
+            -2.0,
+            0.0
+          ]
+        },
+        "13": {
+          "Translate2D": [
+            -1.0,
+            0.0
+          ]
+        },
+        "14": {
+          "Translate2D": [
+            0.0,
+            0.0
+          ]
+        },
+        "15": {
+          "Translate2D": [
+            1.0,
+            0.0
+          ]
+        },
+        "16": {
+          "Translate2D": [
+            2.0,
+            0.0
+          ]
+        },
+        "17": {
+          "Translate2D": [
+            3.0,
+            0.0
+          ]
+        },
+        "18": {
+          "Translate2D": [
+            4.0,
+            0.0
+          ]
+        },
+        "19": {
+          "Translate2D": [
+            0.0,
+            1.0
+          ]
+        },
+        "20": {
+          "Translate2D": [
+            0.0,
+            2.0
+          ]
+        },
+        "21": {
+          "Translate2D": [
+            0.0,
+            3.0
+          ]
+        },
+        "22": {
+          "Translate2D": [
+            0.0,
+            4.0
+          ]
+        },
+        "1000": {
+          "Translate2D": [
+            -4.5,
+            -0.5
+          ]
+        },
+        "1001": {
+          "Translate2D": [
+            -3.5,
+            -0.5
+          ]
+        },
+        "1002": {
+          "Translate2D": [
+            -3.5,
+            0.5
+          ]
+        },
+        "1003": {
+          "Translate2D": [
+            -4.5,
+            0.5
+          ]
+        },
+        "1004": {
+          "Translate2D": [
+            -2.5,
+            -0.5
+          ]
+        },
+        "1005": {
+          "Translate2D": [
+            -2.5,
+            0.5
+          ]
+        },
+        "1006": {
+          "Translate2D": [
+            -1.5,
+            -0.5
+          ]
+        },
+        "1007": {
+          "Translate2D": [
+            -1.5,
+            0.5
+          ]
+        },
+        "1008": {
+          "Translate2D": [
+            -0.5,
+            -0.5
+          ]
+        },
+        "1009": {
+          "Translate2D": [
+            -0.5,
+            0.5
+          ]
+        },
+        "1010": {
+          "Translate2D": [
+            0.5,
+            -0.5
+          ]
+        },
+        "1011": {
+          "Translate2D": [
+            0.5,
+            0.5
+          ]
+        },
+        "1012": {
+          "Translate2D": [
+            1.5,
+            -0.5
+          ]
+        },
+        "1013": {
+          "Translate2D": [
+            1.5,
+            0.5
+          ]
+        },
+        "1014": {
+          "Translate2D": [
+            2.5,
+            -0.5
+          ]
+        },
+        "1015": {
+          "Translate2D": [
+            2.5,
+            0.5
+          ]
+        },
+        "1016": {
+          "Translate2D": [
+            3.5,
+            -0.5
+          ]
+        },
+        "1017": {
+          "Translate2D": [
+            3.5,
+            0.5
+          ]
+        },
+        "1018": {
+          "Translate2D": [
+            4.5,
+            -0.5
+          ]
+        },
+        "1019": {
+          "Translate2D": [
+            4.5,
+            0.5
+          ]
+        },
+        "1020": {
+          "Translate2D": [
+            0.5,
+            1.5
+          ]
+        },
+        "1021": {
+          "Translate2D": [
+            -0.5,
+            1.5
+          ]
+        },
+        "1022": {
+          "Translate2D": [
+            0.5,
+            2.5
+          ]
+        },
+        "1023": {
+          "Translate2D": [
+            -0.5,
+            2.5
+          ]
+        },
+        "1024": {
+          "Translate2D": [
+            0.5,
+            3.5
+          ]
+        },
+        "1025": {
+          "Translate2D": [
+            -0.5,
+            3.5
+          ]
+        },
+        "1026": {
+          "Translate2D": [
+            0.5,
+            4.5
+          ]
+        },
+        "1027": {
+          "Translate2D": [
+            -0.5,
+            4.5
+          ]
+        }
+      },
+      "floors": {
+        "6": {
+          "anchors": [
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      }
+    }
+  },
+  "navigation": {
+    "guided": {
+      "graphs": {
+        "100": {
+          "name": "default",
+          "color": [
+            0.1,
+            0.5,
+            0.9
+          ]
+        }
+      },
+      "ranking": [
+        100
+      ],
+      "lanes": {
+        "101": {
+          "anchors": [
+            10,
+            11
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "102": {
+          "anchors": [
+            11,
+            12
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "103": {
+          "anchors": [
+            12,
+            13
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "104": {
+          "anchors": [
+            13,
+            14
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "105": {
+          "anchors": [
+            14,
+            15
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "106": {
+          "anchors": [
+            14,
+            19
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "107": {
+          "anchors": [
+            15,
+            16
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "108": {
+          "anchors": [
+            16,
+            17
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "109": {
+          "anchors": [
+            17,
+            18
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "110": {
+          "anchors": [
+            19,
+            20
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "111": {
+          "anchors": [
+            20,
+            21
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        },
+        "112": {
+          "anchors": [
+            21,
+            22
+          ],
+          "graphs": {
+            "Only": [
+              100
+            ]
+          }
+        }
+      },
+      "locations": {
+        "200": {
+          "anchor": 10,
+          "name": "west_4",
+          "tags": [
+            "ParkingSpot"
+          ],
+          "graphs": "All"
+        },
+        "201": {
+          "anchor": 11,
+          "name": "west_3",
+          "tags": [
+            "ParkingSpot"
+          ],
+          "graphs": "All"
+        },
+        "202": {
+          "anchor": 12,
+          "name": "west_2",
+          "tags": [
+            "ParkingSpot"
+          ],
+          "graphs": "All"
+        },
+        "203": {
+          "anchor": 14,
+          "name": "junction",
+          "tags": [
+            "ParkingSpot"
+          ],
+          "graphs": "All"
+        },
+        "204": {
+          "anchor": 16,
+          "name": "east_2",
+          "tags": [
+            "ParkingSpot"
+          ],
+          "graphs": "All"
+        },
+        "205": {
+          "anchor": 17,
+          "name": "east_3",
+          "tags": [
+            "ParkingSpot"
+          ],
+          "graphs": "All"
+        },
+        "206": {
+          "anchor": 18,
+          "name": "east_4",
+          "tags": [
+            "ParkingSpot"
+          ],
+          "graphs": "All"
+        },
+        "207": {
+          "anchor": 22,
+          "name": "stem_top",
+          "tags": [
+            "ParkingSpot"
+          ],
+          "graphs": "All"
+        }
+      }
+    },
+    "polygon": {
+      "grids": [],
+      "cells": [
+        {
+          "parent": 1,
+          "anchors": [
+            1000,
+            1001,
+            1002,
+            1003
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1001,
+            1004,
+            1005,
+            1002
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1004,
+            1006,
+            1007,
+            1005
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1006,
+            1008,
+            1009,
+            1007
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1008,
+            1010,
+            1011,
+            1009
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1010,
+            1012,
+            1013,
+            1011
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1012,
+            1014,
+            1015,
+            1013
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1014,
+            1016,
+            1017,
+            1015
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1016,
+            1018,
+            1019,
+            1017
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1009,
+            1011,
+            1020,
+            1021
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1021,
+            1020,
+            1022,
+            1023
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1023,
+            1022,
+            1024,
+            1025
+          ]
+        },
+        {
+          "parent": 1,
+          "anchors": [
+            1025,
+            1024,
+            1026,
+            1027
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "parent": 1,
+          "cells": [
+            0,
+            1
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            1,
+            2
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            2,
+            3
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            3,
+            4
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            4,
+            5
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            4,
+            9
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            5,
+            6
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            6,
+            7
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            7,
+            8
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            9,
+            10
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            10,
+            11
+          ]
+        },
+        {
+          "parent": 1,
+          "cells": [
+            11,
+            12
+          ]
+        }
+      ]
+    }
+  }
+}
