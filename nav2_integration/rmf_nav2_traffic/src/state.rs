@@ -1,5 +1,5 @@
 use crate::{
-    inner_navigation_client::{CancelInnerForAgent, InnerNavigationAction},
+    inner_navigation_client::CancelInnerForAgent,
     navigation_server::{NavigationActionUpdate, NavigationRequest},
     safe_zone::{CurrentSafeZone, PendingNavigationTarget},
 };
@@ -94,21 +94,27 @@ pub enum AgentNavPhase {
 /// Outcome of evaluating an incoming `SafeZone` against the current [`AgentNavState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SafeZoneDecision {
-    /// The `SafeZone` belongs to an inactive (completed/cancelled/superseded) session
-    /// or matches the current `SafeZone` ID; ignore it.
+    /// The `SafeZone` belongs to an inactive session, an older plan version, or has a
+    /// `safe_zone_version` that is not strictly newer than the current `SafeZone`.
     Ignore,
-    /// The `SafeZone` is active and valid. `preempted_request` is true if an active
-    /// outer `NavigateToPose` request was cancelled because an external `DestinationGoal`
+    /// The `SafeZone` arrived before its matching `Plan` while `~/plan` has an active
+    /// publisher; it has been held until the matching `Plan` arrives.
+    WaitForPlan,
+    /// The `SafeZone` matches the active `Plan` (or no `~/plan` publisher is active)
+    /// and is strictly newer. `preempted_request` is true if an active outer
+    /// `NavigateToPose` request was cancelled because an external `DestinationGoal`
     /// superseded it.
     Accept { preempted_request: bool },
 }
 
 /// Single source of truth for an agent's navigation lifecycle, active outer request,
-/// active `SafeZone`, costmap handshake, and finished/cancelled sessions.
+/// active `Plan`, active `SafeZone`, costmap handshake, and finished/cancelled sessions.
 #[derive(Component)]
 pub struct AgentNavState {
     pub phase: AgentNavPhase,
     pub handshake: CostmapHandshake,
+    active_plan_id: Option<PlanId>,
+    pending_safe_zone_for_plan: Option<SafeZone>,
     inactive_sessions: VecDeque<[u8; 16]>,
 }
 
@@ -117,6 +123,8 @@ impl Default for AgentNavState {
         Self {
             phase: AgentNavPhase::Idle,
             handshake: CostmapHandshake::default(),
+            active_plan_id: None,
+            pending_safe_zone_for_plan: None,
             inactive_sessions: VecDeque::with_capacity(MAX_INACTIVE_SESSIONS),
         }
     }
@@ -163,12 +171,62 @@ impl AgentNavState {
         }
     }
 
+    pub fn active_plan_id(&self) -> Option<&PlanId> {
+        self.active_plan_id.as_ref()
+    }
+
     pub fn has_active_request(&self) -> bool {
         self.active_request().is_some()
     }
 
-    pub fn matches_safe_zone(&self, other: &SafeZone) -> bool {
-        self.current_safe_zone().is_some_and(|sz| sz.id == other.id)
+    pub fn is_safe_zone_newer_than(incoming: &SafeZoneId, current: &SafeZoneId) -> bool {
+        if incoming.plan_id == current.plan_id {
+            incoming.safe_zone_version > current.safe_zone_version
+        } else if incoming.plan_id.destination_session == current.plan_id.destination_session {
+            incoming.plan_id.plan_version > current.plan_id.plan_version
+        } else {
+            true
+        }
+    }
+
+    /// Records an incoming `Plan` as the active plan (unless its session is inactive or
+    /// its `plan_version` is older than the current active plan for the same session).
+    ///
+    /// If a `SafeZone` for this exact `plan_id` arrived earlier and was held waiting for
+    /// its `Plan`, returns that held `SafeZone` so the caller can dispatch it immediately.
+    pub fn on_plan_received(&mut self, plan_id: &PlanId) -> Option<SafeZone> {
+        if self.is_session_inactive(&plan_id.destination_session) {
+            return None;
+        }
+        if let Some(active) = &self.active_plan_id {
+            if active.destination_session == plan_id.destination_session
+                && plan_id.plan_version < active.plan_version
+            {
+                return None;
+            }
+        }
+        self.active_plan_id = Some(plan_id.clone());
+
+        if self
+            .pending_safe_zone_for_plan
+            .as_ref()
+            .is_some_and(|sz| &sz.id.plan_id == plan_id)
+        {
+            self.pending_safe_zone_for_plan.take()
+        } else {
+            None
+        }
+    }
+
+    fn buffer_safe_zone_for_plan(&mut self, safe_zone: &SafeZone) {
+        let should_replace = self
+            .pending_safe_zone_for_plan
+            .as_ref()
+            .map(|existing| Self::is_safe_zone_newer_than(&safe_zone.id, &existing.id))
+            .unwrap_or(true);
+        if should_replace {
+            self.pending_safe_zone_for_plan = Some(safe_zone.clone());
+        }
     }
 
     pub fn should_update_target(&self, other: &SafeZone) -> bool {
@@ -181,6 +239,15 @@ impl AgentNavState {
     /// Returns `true` if an inner Nav2 goal should be cancelled.
     pub fn accept_new_request(&mut self, new_request: ActiveNavRequest) -> bool {
         let new_session = new_request.session().clone();
+        self.pending_safe_zone_for_plan = None;
+        if self
+            .active_plan_id
+            .as_ref()
+            .is_some_and(|p| p.destination_session != new_session)
+        {
+            let old_session = self.active_plan_id.take().unwrap().destination_session;
+            self.record_inactive_session(&old_session);
+        }
         let prev_phase = std::mem::replace(
             &mut self.phase,
             AgentNavPhase::WaitingForSafeZone {
@@ -233,6 +300,8 @@ impl AgentNavState {
         }
 
         let prev_phase = std::mem::replace(&mut self.phase, AgentNavPhase::Idle);
+        self.pending_safe_zone_for_plan = None;
+        self.active_plan_id = None;
         match prev_phase {
             AgentNavPhase::Idle => None,
             AgentNavPhase::WaitingForSafeZone { request } => {
@@ -258,16 +327,45 @@ impl AgentNavState {
         }
     }
 
-    /// Evaluates an incoming `SafeZone` against the current state. If an active outer
-    /// request has a different session (and the incoming session is not inactive),
-    /// the active request is cancelled and marked inactive (external preemption).
-    pub fn evaluate_safe_zone(&mut self, safe_zone: &SafeZone) -> SafeZoneDecision {
-        if self.matches_safe_zone(safe_zone) {
-            return SafeZoneDecision::Ignore;
-        }
+    /// Evaluates an incoming `SafeZone` against the current state:
+    /// 1. Rejects inactive sessions.
+    /// 2. Rejects any `SafeZone` that is not strictly newer than the current `SafeZone`
+    ///    (for the same `plan_id`, `safe_zone_version` must strictly increase; for the
+    ///    same `destination_session`, `plan_version` must strictly increase).
+    /// 3. When `require_matching_plan` is `true`, only accepts `SafeZone`s whose
+    ///    `plan_id` matches `active_plan_id`. Older plans are ignored; newer plans whose
+    ///    `Plan` message has not arrived yet are held in `pending_safe_zone_for_plan`.
+    /// 4. If an active outer request has a different session, cancels it (external preemption).
+    pub fn evaluate_safe_zone(
+        &mut self,
+        safe_zone: &SafeZone,
+        require_matching_plan: bool,
+    ) -> SafeZoneDecision {
         let incoming_session = &safe_zone.id.plan_id.destination_session;
         if self.is_session_inactive(incoming_session) {
             return SafeZoneDecision::Ignore;
+        }
+
+        if let Some(current) = self.current_safe_zone() {
+            if !Self::is_safe_zone_newer_than(&safe_zone.id, &current.id) {
+                return SafeZoneDecision::Ignore;
+            }
+        }
+
+        if require_matching_plan {
+            match &self.active_plan_id {
+                Some(active) if &safe_zone.id.plan_id == active => {}
+                Some(active)
+                    if active.destination_session == safe_zone.id.plan_id.destination_session
+                        && safe_zone.id.plan_id.plan_version < active.plan_version =>
+                {
+                    return SafeZoneDecision::Ignore;
+                }
+                _ => {
+                    self.buffer_safe_zone_for_plan(safe_zone);
+                    return SafeZoneDecision::WaitForPlan;
+                }
+            }
         }
 
         let mut preempted_request = false;
@@ -404,32 +502,6 @@ impl AgentNavState {
         }
     }
 
-    /// Upgrades the action type if a `Plan` arrived after its `SafeZone`.
-    /// Returns `Some(&SafeZone)` if the goal was already dispatched and needs re-dispatch.
-    pub fn upgrade_action_for_plan(
-        &mut self,
-        plan_id: &PlanId,
-        new_action: InnerNavigationAction,
-    ) -> Option<&SafeZone> {
-        match &mut self.phase {
-            AgentNavPhase::WaitingForCostmapAck { pending, .. }
-                if &pending.target.safe_zone_id.plan_id == plan_id =>
-            {
-                pending.target.action = new_action;
-                None
-            }
-            AgentNavPhase::Executing {
-                safe_zone,
-                inner_goal_completed,
-                ..
-            } if &safe_zone.id.plan_id == plan_id => {
-                *inner_goal_completed = false;
-                Some(safe_zone)
-            }
-            _ => None,
-        }
-    }
-
     /// Marks the currently executing inner goal as completed if `safe_zone_id` matches.
     pub fn mark_inner_goal_completed(&mut self, safe_zone_id: &SafeZoneId) {
         if let AgentNavPhase::Executing {
@@ -471,6 +543,8 @@ impl AgentNavState {
             } => {
                 self.record_inactive_session(req.session());
                 self.record_inactive_session(&safe_zone.id.plan_id.destination_session);
+                self.pending_safe_zone_for_plan = None;
+                self.active_plan_id = None;
                 req.complete();
                 Some(safe_zone)
             }
@@ -495,6 +569,8 @@ impl AgentNavState {
         if !matches_active {
             return;
         }
+        self.pending_safe_zone_for_plan = None;
+        self.active_plan_id = None;
         let prev = std::mem::replace(&mut self.phase, AgentNavPhase::Idle);
         match prev {
             AgentNavPhase::Idle => {}
@@ -607,7 +683,7 @@ mod tests {
 
         let sz1 = make_safe_zone(1, 0, 1, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz1),
+            state.evaluate_safe_zone(&sz1, false),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -633,7 +709,7 @@ mod tests {
         // Trailing Stage 1 SafeZone (even with a newer plan_version/sequence!) arrives
         let stale_sz1 = make_safe_zone(1, 1, 99, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&stale_sz1),
+            state.evaluate_safe_zone(&stale_sz1, false),
             SafeZoneDecision::Ignore
         );
 
@@ -652,7 +728,7 @@ mod tests {
         // Unseen external session 99 arrives
         let external_sz = make_safe_zone(99, 0, 1, 3.0, 4.0);
         assert_eq!(
-            state.evaluate_safe_zone(&external_sz),
+            state.evaluate_safe_zone(&external_sz, false),
             SafeZoneDecision::Accept {
                 preempted_request: true
             }
@@ -704,7 +780,7 @@ mod tests {
 
         let late_sz1 = make_safe_zone(1, 0, 1, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&late_sz1),
+            state.evaluate_safe_zone(&late_sz1, false),
             SafeZoneDecision::Ignore
         );
     }
@@ -739,5 +815,150 @@ mod tests {
             state.record_inactive_session(&RosUuid { uuid });
         }
         assert_eq!(state.inactive_sessions.len(), MAX_INACTIVE_SESSIONS);
+    }
+
+    #[test]
+    fn safe_zone_with_older_or_equal_version_is_ignored() {
+        let mut state = AgentNavState::default();
+        let sz_v2 = make_safe_zone(1, 0, 2, 5.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz_v2, false),
+            SafeZoneDecision::Accept {
+                preempted_request: false
+            }
+        );
+        state.queue_safe_zone_target(sz_v2.clone(), make_pending(&sz_v2, 1));
+
+        // Same version -> ignored
+        let sz_v2_dup = make_safe_zone(1, 0, 2, 6.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz_v2_dup, false),
+            SafeZoneDecision::Ignore
+        );
+
+        // Older version -> ignored
+        let sz_v1_old = make_safe_zone(1, 0, 1, 4.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz_v1_old, false),
+            SafeZoneDecision::Ignore
+        );
+
+        // Strictly newer version -> accepted
+        let sz_v3_new = make_safe_zone(1, 0, 3, 7.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz_v3_new, false),
+            SafeZoneDecision::Accept {
+                preempted_request: false
+            }
+        );
+    }
+
+    #[test]
+    fn safe_zone_for_older_plan_version_is_ignored() {
+        let mut state = AgentNavState::default();
+        let plan_v2 = PlanId {
+            destination_session: make_uuid(1),
+            plan_version: 2,
+        };
+        assert!(state.on_plan_received(&plan_v2).is_none());
+
+        // SafeZone for older plan_version=1 must be ignored even with high safe_zone_version
+        let sz_old_plan = make_safe_zone(1, 1, 99, 5.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz_old_plan, true),
+            SafeZoneDecision::Ignore
+        );
+
+        // SafeZone for active plan_version=2 is accepted
+        let sz_active_plan = make_safe_zone(1, 2, 1, 6.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz_active_plan, true),
+            SafeZoneDecision::Accept {
+                preempted_request: false
+            }
+        );
+    }
+
+    #[test]
+    fn safe_zone_arriving_before_plan_waits_and_joins_when_plan_arrives() {
+        let mut state = AgentNavState::default();
+        let (req1, _fb1, _cancel1) = make_active_request(1);
+        state.accept_new_request(req1);
+
+        // SafeZone arrives before its Plan while ~/plan has a publisher -> WaitForPlan
+        let sz1 = make_safe_zone(1, 0, 1, 5.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz1, true),
+            SafeZoneDecision::WaitForPlan
+        );
+        // Phase must still be WaitingForSafeZone (no premature dispatch!)
+        assert!(matches!(
+            state.phase,
+            AgentNavPhase::WaitingForSafeZone { .. }
+        ));
+
+        // Newer SafeZone for same plan replaces the held one
+        let sz2 = make_safe_zone(1, 0, 2, 6.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz2, true),
+            SafeZoneDecision::WaitForPlan
+        );
+
+        // Matching Plan arrives -> joins and returns the latest held SafeZone (sz2)
+        let joined = state
+            .on_plan_received(&sz2.id.plan_id)
+            .expect("Expected held SafeZone to join with arriving Plan");
+        assert_eq!(joined.id.safe_zone_version, 2);
+
+        // Now evaluate_safe_zone accepts it immediately
+        assert_eq!(
+            state.evaluate_safe_zone(&joined, true),
+            SafeZoneDecision::Accept {
+                preempted_request: false
+            }
+        );
+    }
+
+    #[test]
+    fn safe_zone_for_newer_unseen_plan_waits_without_disturbing_executing_plan() {
+        let mut state = AgentNavState::default();
+        let plan_v0 = PlanId {
+            destination_session: make_uuid(1),
+            plan_version: 0,
+        };
+        state.on_plan_received(&plan_v0);
+
+        let sz_v0 = make_safe_zone(1, 0, 1, 5.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz_v0, true),
+            SafeZoneDecision::Accept {
+                preempted_request: false
+            }
+        );
+        state.queue_safe_zone_target(sz_v0.clone(), make_pending(&sz_v0, 1));
+        state.handshake.acked_seq = 1;
+        assert!(state.try_promote_pending_target().is_some());
+
+        // SafeZone for replan v1 arrives before Plan v1 -> held without clobbering Executing(v0)
+        let sz_v1 = make_safe_zone(1, 1, 1, 8.0, 5.0);
+        assert_eq!(
+            state.evaluate_safe_zone(&sz_v1, true),
+            SafeZoneDecision::WaitForPlan
+        );
+        assert!(matches!(state.phase, AgentNavPhase::Executing { .. }));
+        assert_eq!(
+            state.current_safe_zone().unwrap().id.plan_id.plan_version,
+            0
+        );
+
+        // Plan v1 arrives -> joins and returns sz_v1
+        let joined = state.on_plan_received(&sz_v1.id.plan_id).unwrap();
+        assert_eq!(joined.id.plan_id.plan_version, 1);
+        assert_eq!(
+            state.evaluate_safe_zone(&joined, true),
+            SafeZoneDecision::Accept {
+                preempted_request: false
+            }
+        );
     }
 }

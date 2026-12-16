@@ -395,12 +395,11 @@ fn prepare_external_cancellation(
     let (prior_to_cancel, cancel_all_nav) = if let Some(active) = state.active_goal.as_mut() {
         active.superseded = true;
         let prior = active.goal_client.take();
-        let cancel_nav =
-            if prior.is_none() && matches!(active.action, InnerNavigationAction::NavigateToPose) {
-                Some(Arc::clone(&client.action_client))
-            } else {
-                None
-            };
+        let cancel_nav = if matches!(active.action, InnerNavigationAction::NavigateToPose) {
+            Some(Arc::clone(&client.action_client))
+        } else {
+            None
+        };
         (prior, cancel_nav)
     } else if matches!(
         state.last_action,
@@ -431,11 +430,11 @@ fn execute_external_cancellation(
     let agent = prepared.agent;
     executor_commands
         .run(async move {
-            if let Some(prior) = prepared.prior_to_cancel {
-                let _ = prior.is_cancellation_accepted().await;
-            } else if let Some(nav_client) = prepared.cancel_all_nav {
+            if let Some(nav_client) = prepared.cancel_all_nav {
                 let mut cancel_req = nav_client.cancel_all_goals();
                 let _ = (&mut *cancel_req).await;
+            } else if let Some(prior) = prepared.prior_to_cancel {
+                let _ = prior.is_cancellation_accepted().await;
             }
             agent
         })

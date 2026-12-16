@@ -36,6 +36,7 @@ pub struct SafeZoneSubscription {
 /// multi-waypoint trajectory of the active `Plan`.
 #[derive(Component)]
 pub struct PlanSubscription {
+    pub topic: String,
     pub subscriber: Arc<RosSubscription<Plan>>,
 }
 
@@ -1290,9 +1291,10 @@ fn create_plan_subscriber(
         return;
     };
     let topic = agent_name + "/plan";
-    let subscription = Arc::new(RosSubscription::<Plan>::new(&node, topic));
+    let subscription = Arc::new(RosSubscription::<Plan>::new(&node, topic.clone()));
     commands.entity(e).insert((
         PlanSubscription {
+            topic,
             subscriber: Arc::clone(&subscription),
         },
         LocalPlanRegistry::default(),
@@ -1367,6 +1369,7 @@ fn create_plan_error_publisher(
 pub(crate) fn process_plans_and_safe_zones_service(
     _: Blocking<()>,
     mut commands: Commands,
+    node: Res<RclrsNode>,
     nav_services: Res<InnerNavigationServices>,
     inner_nav_clients: Query<&InnerNavigationClient>,
     mut subscriptions: Query<(
@@ -1399,52 +1402,13 @@ pub(crate) fn process_plans_and_safe_zones_service(
         agent,
     ) in subscriptions.iter_mut()
     {
-        // 1. Drain incoming plans and upgrade action if SafeZone arrived first
+        // 1. Drain incoming plans and join any SafeZone held waiting for its Plan
+        let mut joined_safe_zone: Option<SafeZone> = None;
         while let Some(plan) = plan_sub.subscriber.take_data() {
-            let prev_action = progress_tracker.active_action.clone();
-            progress_tracker.set_plan(&plan, nav_state.current_safe_zone());
-            let new_action = progress_tracker.active_action.clone();
-
-            if prev_action != new_action {
-                if let Some(sz) =
-                    nav_state.upgrade_action_for_plan(&plan.plan_id, new_action.clone())
-                {
-                    if let Some((tx, ty, tyaw)) = next_target(sz) {
-                        let upgraded_target = InnerNavigationTarget::with_action(
-                            e,
-                            sz.id.clone(),
-                            tx as f64,
-                            ty as f64,
-                            tyaw as f64,
-                            new_action,
-                        );
-                        let _ = commands
-                            .request(upgraded_target, nav_services.dispatch_target.clone())
-                            .detach();
-                    }
-                }
-
-                if let Some(sz) = nav_state
-                    .current_safe_zone()
-                    .filter(|sz| sz.id.plan_id == plan.plan_id)
-                {
-                    let current_pose = amcl_pose.filter(|_| agent.localized).map(|p| p.xy_yaw());
-                    let base_progress =
-                        progress_tracker.compute_progress(current_pose, latest_progress.0.as_ref());
-                    let pose = amcl_pose
-                        .filter(|_| agent.localized)
-                        .map(|p| PoseStamped {
-                            header: p.0.header.clone(),
-                            pose: p.0.pose.pose.clone(),
-                        })
-                        .unwrap_or_default();
-                    let mode = progress_tracker.execution_mode(true);
-                    let progress_msg =
-                        build_progress_status(pose, mode, Some(&base_progress), Some(&sz.id));
-                    let _ = progress_pub.publisher.publish(progress_msg.clone());
-                    latest_progress.0 = Some(progress_msg);
-                }
+            if let Some(held_sz) = nav_state.on_plan_received(&plan.plan_id) {
+                joined_safe_zone = Some(held_sz);
             }
+            progress_tracker.set_plan(&plan, nav_state.current_safe_zone());
             plan_registry.insert(plan);
         }
 
@@ -1456,21 +1420,30 @@ pub(crate) fn process_plans_and_safe_zones_service(
             }
         }
 
-        // 3. Drain incoming SafeZones (only the latest matters)
+        // 3. Drain incoming SafeZones (only the latest matters) and evaluate against active Plan
         let mut latest_safe_zone = None;
         while let Some(safe_zone) = safe_zone_sub.subscriber.take_data() {
             latest_safe_zone = Some(safe_zone);
         }
 
-        if let Some(safe_zone) = latest_safe_zone {
+        let require_matching_plan = nav_state.active_plan_id().is_some()
+            || node.count_publishers(&plan_sub.topic).unwrap_or(0) > 0;
+
+        for safe_zone in joined_safe_zone.into_iter().chain(latest_safe_zone) {
             if is_valid(&safe_zone) {
                 if let Some((target_x, target_y, target_yaw)) = next_target(&safe_zone) {
-                    let decision = nav_state.evaluate_safe_zone(&safe_zone);
+                    let decision = nav_state.evaluate_safe_zone(&safe_zone, require_matching_plan);
                     match decision {
                         SafeZoneDecision::Ignore => {
                             debug!(
-                                "[{:?}] Ignoring SafeZone {:?} (matched or inactive session)",
-                                agent.name, safe_zone.id.plan_id
+                                "[{:?}] Ignoring SafeZone {:?} (inactive, older plan, or non-newer version)",
+                                agent.name, safe_zone.id
+                            );
+                        }
+                        SafeZoneDecision::WaitForPlan => {
+                            debug!(
+                                "[{:?}] Holding SafeZone {:?} until matching Plan arrives",
+                                agent.name, safe_zone.id
                             );
                         }
                         SafeZoneDecision::Accept { preempted_request } => {
