@@ -408,17 +408,30 @@ mod tests {
         assert_eq!(received.lock().unwrap().len(), 1);
         assert_eq!(received.lock().unwrap()[0].waypoint_id, 1);
 
-        // Sending a new plan version should publish a new PlanRelease
+        // Sending a new plan version should publish a new PlanRelease once (not twice)
         plan.plan_id.plan_version = 2;
         progress.plan_id = plan.plan_id.clone();
-        ros_node.handle_plan("robot_1", plan);
-        ros_node.handle_progress("robot_1", progress);
+        ros_node.handle_plan("robot_1", plan.clone());
+        ros_node.handle_progress("robot_1", progress.clone());
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && received.lock().unwrap().len() < 2 {
             executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
         }
+        // Spin briefly to verify the follow-up handle_progress did not emit a duplicate
+        for _ in 0..5 {
+            executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+        }
         assert_eq!(received.lock().unwrap().len(), 2);
         assert_eq!(received.lock().unwrap()[1].plan_id.plan_version, 2);
+
+        // Re-sending the identical v2 plan must clear last_published_plan_release and republish
+        ros_node.handle_plan("robot_1", plan);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && received.lock().unwrap().len() < 3 {
+            executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
+        }
+        assert_eq!(received.lock().unwrap().len(), 3);
+        assert_eq!(received.lock().unwrap()[2].plan_id.plan_version, 2);
     }
 }
