@@ -4,6 +4,50 @@
 
 This folder contains the various packages required for Nav2 integration and demonstrates how Next Gen prototype messages and traffic management design is used for multi-robot coordination. The core `rmf_nav2_traffic` plugin manages incoming navigation requests and plans produced by the path server, and publishes action goals to the Nav2 server accordingly. We also incorporate [spatio_temporal_partition_layer](https://github.com/arjo129/spatio_temporal_partitioning) into the `rmf_nav2_traffic` plugin, where safe zone data is used to update the Nav2 costmap and provide partitions to facilitate path-planning.
 
+## `Nav2TrafficTickWorkflow` & `AgentNavState` Architecture
+
+Each managed robot entity owns a single `AgentNavState` component (in `rmf_nav2_traffic/src/state.rs`) that serves as the source of truth for its navigation lifecycle, active outer `NavigateToPose` request, active `PlanId`, costmap handshake, and a bounded ring buffer of inactive (completed, cancelled, or superseded) `destination_session` UUIDs.
+
+Per-tick processing is scheduled deterministically by a single Crossflow workflow (`Nav2TrafficTickWorkflow`) driven on `Update`, replacing separate `PreUpdate` / `Update` / `PostUpdate` systems and the former `NavigationServices` continuous workflow. Inner Nav2 action feedback (`InnerNavigationFeedback`) is forwarded directly to the active outer request in `on_inner_navigation_feedback`.
+
+### `Nav2TrafficTickWorkflow` Diagram
+
+```mermaid
+graph TD
+    Start(["scope.start ()"]) --> Discovery[publish_discovery_service]
+    Discovery --> Amcl[update_amcl_pose_service]
+    Amcl --> Requests[process_nav_requests_and_cancellations_service]
+    Requests --> SafeZones[process_plans_and_safe_zones_service]
+    SafeZones --> Completion[reconcile_navigation_completion_service]
+    Completion --> Terminate(["scope.terminate ()"])
+```
+
+- **`publish_discovery_service`**: Publishes `/destination/discovery` and `/plan/discovery` participant lists when agents are added.
+- **`update_amcl_pose_service`**: Drains `/<robot>/inner/amcl_pose`, updates `AgentPose`, publishes `/<robot>/odom`, and emits `/<robot>/plan/progress` updates using `AgentNavState`.
+- **`process_nav_requests_and_cancellations_service`**: Single site for polling client cancellations on the active outer request and accepting new outer `/<robot>/navigate_to_pose` goals (recording superseded/cancelled sessions as inactive and triggering `InnerNavigationServices::cancel_agent`).
+- **`process_plans_and_safe_zones_service`**: Drains `/<robot>/plan`, costmap acks (`costmap_updated`), and `/<robot>/plan/safe_zone`. Enforces monotonic `SafeZone` versions (`safe_zone_version` within a `plan_id`; `plan_version` within a `destination_session`) and, when a `~/plan` publisher is active, joins each `SafeZone` with its matching `Plan` before publishing the costmap and promoting to `InnerNavigationServices::dispatch_target`.
+- **`reconcile_navigation_completion_service`**: Completes the active outer `NavigateToPose` action once `AgentNavState::is_ready_to_complete()` holds (an inner goal for the active `destination_session` succeeded), `!client.has_active_goal()`, and the robot is within `threshold` of the target—recording the session inactive and publishing final `MODE_IDLE` progress.
+
+### `AgentNavState` Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> WaitingForSafeZone: accept_new_request
+    Idle --> WaitingForCostmapAck: SafeZone accepted (direct)
+    WaitingForSafeZone --> WaitingForCostmapAck: matching (Plan, SafeZone) accepted
+    WaitingForCostmapAck --> Executing: costmap seq acked (dispatch_target)
+    Executing --> WaitingForCostmapAck: newer SafeZone accepted
+    Executing --> Idle: complete_active_request / fail_session
+    WaitingForSafeZone --> Idle: client cancel / fail_session
+    WaitingForCostmapAck --> Idle: client cancel / fail_session
+```
+
+Key invariants:
+- **Session isolation**: Completed, cancelled, and superseded `destination_session` UUIDs are recorded in `inactive_sessions` (bounded ring buffer, capacity 128) so trailing `SafeZone` or `Plan` messages from prior goals are ignored rather than preempting a newly submitted goal.
+- **`(Plan, SafeZone)` join**: When `~/plan` has an active publisher, `SafeZone`s that arrive before their matching `Plan` are held in `pending_safe_zone_for_plan` (without disturbing the current phase or prematurely calling `NavigateToPose`) and dispatched once the matching `Plan` arrives. When `~/plan` has no publishers (direct `SafeZone`-only mode), `SafeZone`s proceed directly with monotonic version enforcement.
+- **Monotonicity**: Within the same `plan_id`, `safe_zone_version` must strictly increase; within the same `destination_session`, `plan_version` must strictly increase.
+
 ## InnerNavigationServices Workflow Diagrams
 
 This document describes the two one-shot Crossflow workflows in `InnerNavigationServices`: `dispatch_target` (goal dispatch with `opennav_docking` and `NavigateToPose` branches) and `cancel_agent` (external cancellation). Active ROS 2 goal handles are tracked generically via the `NavActionStrategy` trait (`GoalClient<A>`).
@@ -47,39 +91,8 @@ graph TD
 - **`execute_dock_robot`**: Async service that cancels any prior goal if required, sends `DockRobot` to `/<robot>/inner/dock_robot`, registers (or immediately cancels if superseded) the `NavActionStrategy` handle, and returns `GoalOutcomeStatus::{Succeeded, Cancelled, DockingFailed}`.
 - **`execute_undock_robot`**: Async service that cancels any prior goal if required, sends `UndockRobot` to `/<robot>/inner/undock_robot`, registers (or cancels if superseded) the handle, and returns `GoalOutcomeStatus::{Succeeded, Cancelled, UndockingFailed}`.
 - **`execute_navigate_to_pose`**: Async service that cancels any prior goal if required, sends `NavigateToPose` to `/<robot>/inner/navigate_to_pose`, streams `InnerNavigationFeedback` events back into Bevy, and returns `GoalOutcomeStatus::{Succeeded, Cancelled, Aborted}`.
-- **`reconcile_goal_outcome`**: Blocking service that ignores outcomes from superseded goals, retries `NavigateToPose` if target pose/orientation is not yet satisfied, marks target reached in `ProgressTracker` on success, publishes `PlanError` with `CODE_PATH_BLOCKED` on navigation abort, and releases holds / cancels the session / publishes `PlanError` with `CODE_UNSPECIFIED_ERROR` (without triggering a replan) on docking or undocking failure.
-- **`prepare_external_cancellation` / `execute_external_cancellation` / `finish_external_cancellation`**: One-shot workflow triggered by `CancelInnerForAgent` events that advances `cancelled_up_to_seq`, cancels the active `NavActionStrategy` handle (or falls back to `cancel_all_goals`), clears stale active-goal state, and marks `CancellingInnerNavigation.success = true`.
-
-## NavigationServices Workflow Diagram
-
-This document describes the workflow in `NavigationServices`, implemented using Crossflow.
-
-### Workflow Diagram
-
-```mermaid
-graph TD
-    Start([scope.start]) --> ForkClone{Fork Clone}
-    
-    ForkClone --> MonitorClients[Monitor Clients]
-    ForkClone --> MonitorFeedback[Monitor Feedback]
-    
-    MonitorFeedback -- streams --> FeedbackBuffer[(Feedback Buffer)]
-    
-    MonitorClients -- streams --> BufferAccess[Buffer Access]
-    FeedbackBuffer -.-> BufferAccess
-    
-    BufferAccess --> PublishFeedback[Publish Feedback]
-    
-    MonitorClients -- output --> Terminate([scope.terminate])
-```
-
-### Node Descriptions
-
-- **`monitor_inner_navigation_clients`**: A continuous service that manages incoming navigation requests and responds to orders when the entire navigation is completed.
-- **`monitor_inner_navigation_feedback`**: A continuous service that monitors feedback from inner navigation clients.
-- **`FeedbackBuffer`**: A buffer that keeps the last 10 `InnerNavigationFeedback` items.
-- **`Buffer Access`**: Accesses the `FeedbackBuffer` to retrieve feedback for requests coming from `monitor_inner_navigation_clients`.
-- **`publish_navigation_feedback`**: A service that publishes the navigation feedback.
+- **`reconcile_goal_outcome`**: Blocking service that ignores outcomes from superseded goals, retries `NavigateToPose` up to `MAX_TARGET_POSE_RETRIES` (3) if target pose/orientation is not yet satisfied, marks target reached in `ProgressTracker` and `AgentNavState::mark_inner_goal_completed` on success, publishes `PlanError` with `CODE_PATH_BLOCKED` on navigation abort, and calls `AgentNavState::fail_session` + releases holds + publishes `PlanError` with `CODE_UNSPECIFIED_ERROR` (without triggering a replan) on docking or undocking failure.
+- **`prepare_external_cancellation` / `execute_external_cancellation` / `finish_external_cancellation`**: One-shot workflow triggered on cancellation or preemption that advances `cancelled_up_to_seq`, calls `cancel_all_goals()` for `NavigateToPose` (or cancels the active `NavActionStrategy` handle for `DockRobot` / `UndockRobot`), clears stale active-goal state, and marks `CancellingInnerNavigation.success = true`.
 
 
 ## Try out the demo
