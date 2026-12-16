@@ -1,13 +1,12 @@
 use crate::{
     inner_navigation_client::InnerNavigationClient,
-    navigation_server::{AgentPose, CurrentNavigationRequest},
-    safe_zone::{
-        build_progress_status, CurrentSafeZone, LatestProgress, ProgressPublisher, ProgressTracker,
-        SafeZoneSystems,
-    },
+    navigation_server::AgentPose,
+    safe_zone::{build_progress_status, LatestProgress, ProgressPublisher, ProgressTracker},
+    state::AgentNavState,
 };
 use bevy::prelude::*;
 use bevy_ros2::{RclrsNode, RosPublisher, RosSubscription};
+use crossflow::prelude::Blocking;
 use mapf::negotiation::scenario::Agent;
 use ros_env::{
     geometry_msgs::msg::{PoseStamped, PoseWithCovarianceStamped, TwistWithCovariance},
@@ -98,10 +97,6 @@ pub struct Nav2AgentPlugin {}
 impl Plugin for Nav2AgentPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DiscoveryPublisher>()
-            .add_systems(
-                PreUpdate,
-                (publish_discovery, update_amcl_pose.before(SafeZoneSystems)),
-            )
             .add_observer(create_amcl_pose_subscriber);
     }
 }
@@ -132,10 +127,12 @@ fn create_amcl_pose_subscriber(
             publisher: Arc::clone(&odom_publisher),
         },
         AmclPose(PoseWithCovarianceStamped::default()),
+        AgentNavState::default(),
     ));
 }
 
-fn update_amcl_pose(
+pub(crate) fn update_amcl_pose_service(
+    _: Blocking<()>,
     mut commands: Commands,
     mut agents: Query<(
         Entity,
@@ -146,8 +143,7 @@ fn update_amcl_pose(
         Option<&ProgressPublisher>,
         Option<&mut LatestProgress>,
         Option<&mut ProgressTracker>,
-        Option<&CurrentSafeZone>,
-        Option<&CurrentNavigationRequest>,
+        Option<&AgentNavState>,
         Option<&InnerNavigationClient>,
     )>,
 ) {
@@ -160,8 +156,7 @@ fn update_amcl_pose(
         progress_pub,
         mut latest_progress,
         mut progress_tracker,
-        current_safe_zone,
-        current_nav_req,
+        nav_state,
         inner_nav_client,
     ) in agents.iter_mut()
     {
@@ -205,8 +200,8 @@ fn update_amcl_pose(
                 header: amcl_pose.0.header.clone(),
                 pose: amcl_pose.0.pose.pose.clone(),
             };
-            let is_navigating =
-                current_nav_req.is_some() || inner_nav_client.is_some_and(|c| c.has_active_goal());
+            let is_navigating = nav_state.is_some_and(|s| s.has_active_request())
+                || inner_nav_client.is_some_and(|c| c.has_active_goal());
             let mode = progress_tracker
                 .as_ref()
                 .map(|t| t.execution_mode(is_navigating))
@@ -215,7 +210,7 @@ fn update_amcl_pose(
                 } else {
                     Progress::MODE_IDLE
                 });
-            let sz_id = current_safe_zone.and_then(|csz| csz.0.as_ref().map(|sz| &sz.id));
+            let sz_id = nav_state.and_then(|s| s.current_safe_zone().map(|sz| &sz.id));
             let progress_msg = build_progress_status(pose, mode, computed_prog.as_ref(), sz_id);
             if has_new_pose || prev_published.as_ref() != Some(&progress_msg) {
                 let _ = progress_pub.publisher.publish(progress_msg.clone());
@@ -231,14 +226,17 @@ fn update_amcl_pose(
     }
 }
 
-fn publish_discovery(
-    added: Query<(), Added<Nav2Agent>>,
+pub(crate) fn publish_discovery_service(
+    _: Blocking<()>,
+    mut published_count: Local<usize>,
     publisher: Res<DiscoveryPublisher>,
     agents: Query<&Nav2Agent>,
 ) {
-    if added.is_empty() {
+    let count = agents.iter().count();
+    if count == 0 || count == *published_count {
         return;
     }
+    *published_count = count;
     let mut msg = ParticipantList::default();
     for agent in agents.iter() {
         msg.participants.push(Participant {
