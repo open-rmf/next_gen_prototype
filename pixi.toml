@@ -109,6 +109,12 @@ xorg-libx11 = "*"
 # environments while preserving host vendor configs when present.
 __EGL_VENDOR_LIBRARY_DIRS = "/usr/share/glvnd/egl_vendor.d:$CONDA_PREFIX/share/glvnd/egl_vendor.d"
 LIBGL_DRIVERS_PATH = "$CONDA_PREFIX/lib/dri"
+# Prevent colcon-powershell (priority 300 > sh priority 200) from taking over
+# command environment generation on Linux hosts where pwsh and PSModulePath are
+# pre-installed (e.g. GitHub Actions ubuntu-latest). ament_cmake on Linux does
+# not generate local_setup.ps1, causing AMENT_PREFIX_PATH to omit built overlay
+# packages and breaking ros-env discovery.
+COLCON_EXTENSION_BLOCKLIST = "colcon_core.shell.powershell"
 
 [pypi-dependencies]
 colcon-ros-cargo = ">=0.2.0"
