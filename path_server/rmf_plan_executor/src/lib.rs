@@ -348,9 +348,19 @@ impl PlanExecutor {
             }
         }
 
+        let same_plan = state
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.plan_id == msg.plan_id);
+        let prev_max_released = state.max_released_waypoint;
+
         state.plan = Some(msg);
         state.reached_waypoint = initial_reached;
-        state.max_released_waypoint = initial_reached;
+        state.max_released_waypoint = if same_plan {
+            prev_max_released.max(initial_reached)
+        } else {
+            initial_reached
+        };
         state.safe_zone_version = 0;
         state.last_incremental_target_wp = None;
         state.blockage_monitor.begin_plan();
@@ -466,19 +476,24 @@ impl PlanExecutor {
 
     /// Decide whether a traffic dependency has been satisfied.
     ///
-    /// We check the blocker's reported `Progress` first whenever its `plan_id`
-    /// matches `blocker.plan_id`. If the blocker's active `Plan` has already
-    /// moved on to a different non-default `PlanId`, we treat the obsolete
-    /// dependency as satisfied when the blocker's new plan depends on
-    /// `(robot_id, robot_plan_id)` (meaning the blocker was replanned around
-    /// this robot's retained plan), and otherwise hold (`false`) until both
-    /// robots' plans and progress reports align. Otherwise, we fall back to
-    /// comparing the blocker's tracked `SemanticWaypoint` index against
-    /// `blocker.required_progress`.
+    /// 1. If `blocker.plan_id` is non-default and the blocker's active `Plan` has
+    ///    moved on to a different `PlanId`, we treat the obsolete dependency as
+    ///    satisfied if either (a) the blocker's active plan has an unpassed
+    ///    `departure_blocker` waiting for `(robot_id, robot_plan_id)` beyond
+    ///    `blocked_wp_progress` (meaning the blocker was replanned around this
+    ///    robot's retained plan), or (b) the blocker's `latest_progress` still
+    ///    reports `blocker.plan_id` with `progress >= blocker.required_progress`.
+    ///    Otherwise we hold (`false`) until both robots' plans align.
+    /// 2. Otherwise, we check the blocker's reported `Progress` when its
+    ///    `plan_id` matches `blocker.plan_id` (and either `blocker.plan_id` is
+    ///    non-default or `progress > 0.0`).
+    /// 3. Finally, we fall back to comparing the blocker's tracked
+    ///    `SemanticWaypoint` index against `blocker.required_progress`.
     fn blocker_is_satisfied(
         &self,
         robot_id: &str,
         robot_plan_id: &PlanId,
+        blocked_wp_progress: f32,
         blocker: &TrafficDependency,
         semantic_waypoints: &HashMap<String, SemanticWaypoint>,
     ) -> bool {
@@ -486,16 +501,31 @@ impl PlanExecutor {
             if let Some(active_plan) = &blocker_state.plan {
                 if blocker.plan_id != PlanId::default() && active_plan.plan_id != blocker.plan_id {
                     let blocker_depends_on_robot = *robot_plan_id != PlanId::default()
-                        && active_plan.waypoints.iter().any(|wp| {
-                            wp.departure_blockers
-                                .iter()
-                                .any(|dep| dep.name == robot_id && dep.plan_id == *robot_plan_id)
-                        });
+                        && active_plan
+                            .waypoints
+                            .iter()
+                            .skip(blocker_state.reached_waypoint)
+                            .any(|wp| {
+                                wp.departure_blockers.iter().any(|dep| {
+                                    dep.name == robot_id
+                                        && dep.plan_id == *robot_plan_id
+                                        && dep.required_progress > blocked_wp_progress
+                                })
+                            });
                     if blocker_depends_on_robot {
                         // The blocker was replanned around this robot's retained plan and now
                         // yields to `(robot_id, robot_plan_id)`. Holding on the obsolete
                         // `blocker.plan_id` would deadlock both robots.
                         return true;
+                    }
+                    if let Some(prog) = &blocker_state.latest_progress {
+                        if prog.plan_id == blocker.plan_id
+                            && prog.progress >= blocker.required_progress
+                        {
+                            // The blocker already satisfied the old-plan dependency before
+                            // switching to its new plan.
+                            return true;
+                        }
                     }
                     // The blocker is on a different plan or version (e.g. a replan or new
                     // destination session arrived for one robot before the other). Hold until
@@ -639,8 +669,13 @@ impl PlanExecutor {
             }
             let mut blocked = false;
             for blocker in &wp.departure_blockers {
-                if !self.blocker_is_satisfied(robot_id, &plan.plan_id, blocker, &semantic_waypoints)
-                {
+                if !self.blocker_is_satisfied(
+                    robot_id,
+                    &plan.plan_id,
+                    wp.progress,
+                    blocker,
+                    &semantic_waypoints,
+                ) {
                     blocked = true;
                     break;
                 }
@@ -651,9 +686,6 @@ impl PlanExecutor {
             released_wp_idx += 1;
         }
 
-        if released_wp_idx >= plan.waypoints.len() {
-            released_wp_idx = plan.waypoints.len() - 1;
-        }
         released_wp_idx = released_wp_idx
             .max(robot_state.max_released_waypoint)
             .min(plan.waypoints.len() - 1);
@@ -2170,5 +2202,208 @@ mod tests {
 
         let r2_unblocked = executor.handle_progress("robot_2", r2_prog_wp1).unwrap();
         assert_eq!(r2_unblocked.plan_release.unwrap().waypoint_id, 4);
+    }
+
+    #[test]
+    fn test_max_released_waypoint_clamps_without_reverse_dependency_and_resets_on_new_plan() {
+        let mut executor = PlanExecutor::new();
+        executor.handle_robot_added("robot_1", 0.45);
+        executor.handle_robot_added("robot_2", 0.45);
+
+        let mut plan_r1_v0 = plan_with_positions(&[[0.0, 0.0], [2.0, 0.0], [4.0, 0.0]]);
+        plan_r1_v0.plan_id.destination_session.uuid = [1; 16];
+        plan_r1_v0.plan_id.plan_version = 0;
+        let r1_v0_id = plan_r1_v0.plan_id.clone();
+
+        let mut plan_r2_v0 =
+            plan_with_positions(&[[6.0, 0.0], [5.0, 0.0], [4.0, 0.0], [2.0, 0.0], [0.0, 0.0]]);
+        plan_r2_v0.plan_id.destination_session.uuid = [2; 16];
+        plan_r2_v0.plan_id.plan_version = 0;
+        let r2_v0_id = plan_r2_v0.plan_id.clone();
+        plan_r2_v0.waypoints[2].departure_blockers = vec![TrafficDependency {
+            name: "robot_1".to_string(),
+            plan_id: r1_v0_id.clone(),
+            required_progress: 1.0,
+        }];
+
+        executor.handle_plan("robot_1", plan_r1_v0);
+        executor.handle_plan("robot_2", plan_r2_v0.clone());
+
+        // robot_1 satisfies v0 blocker, releasing robot_2 to wp 4.
+        executor
+            .handle_progress(
+                "robot_1",
+                progress_with_progress(2.0, 0.0, &r1_v0_id, 1, 1.0),
+            )
+            .unwrap();
+        let r2_prog_wp1 = progress_with_progress(5.0, 0.0, &r2_v0_id, 1, 1.0);
+        let r2_before = executor
+            .handle_progress("robot_2", r2_prog_wp1.clone())
+            .unwrap();
+        assert_eq!(r2_before.plan_release.unwrap().waypoint_id, 4);
+
+        // robot_1 replans to v1 with NO reverse dependency on robot_2 and reports v1 progress,
+        // so blocker_is_satisfied returns false. max_released_waypoint must still prevent rewind.
+        let mut plan_r1_v1 = plan_with_positions(&[[2.0, 0.0], [3.0, 0.0], [6.0, 0.0]]);
+        plan_r1_v1.plan_id.destination_session.uuid = [1; 16];
+        plan_r1_v1.plan_id.plan_version = 1;
+        let r1_v1_id = plan_r1_v1.plan_id.clone();
+        executor.handle_plan("robot_1", plan_r1_v1);
+        executor
+            .handle_progress(
+                "robot_1",
+                progress_with_progress(2.0, 0.0, &r1_v1_id, 0, 0.0),
+            )
+            .unwrap();
+
+        let r2_clamped = executor
+            .handle_progress("robot_2", r2_prog_wp1.clone())
+            .unwrap();
+        assert_eq!(r2_clamped.plan_release.unwrap().waypoint_id, 4);
+
+        // Redelivering the exact same plan_id must not reset max_released_waypoint or rewind.
+        executor.handle_plan("robot_2", plan_r2_v0);
+        let r2_after_dup = executor.handle_progress("robot_2", r2_prog_wp1).unwrap();
+        assert_eq!(r2_after_dup.plan_release.unwrap().waypoint_id, 4);
+
+        // Switching robot_2 to a new plan_version resets max_released_waypoint and holds at wp 1.
+        let mut plan_r2_v1 = plan_with_positions(&[[5.0, 0.0], [4.0, 0.0], [2.0, 0.0], [0.0, 0.0]]);
+        plan_r2_v1.plan_id.destination_session.uuid = [2; 16];
+        plan_r2_v1.plan_id.plan_version = 1;
+        let r2_v1_id = plan_r2_v1.plan_id.clone();
+        plan_r2_v1.waypoints[1].departure_blockers = vec![TrafficDependency {
+            name: "robot_1".to_string(),
+            plan_id: r1_v1_id,
+            required_progress: 2.0,
+        }];
+        executor.handle_plan("robot_2", plan_r2_v1);
+
+        let r2_new_plan = executor
+            .handle_progress(
+                "robot_2",
+                progress_with_progress(5.0, 0.0, &r2_v1_id, 0, 0.0),
+            )
+            .unwrap();
+        assert_eq!(r2_new_plan.plan_release.unwrap().waypoint_id, 1);
+    }
+
+    #[test]
+    fn test_satisfied_old_plan_progress_not_stalled_by_non_dependent_replan() {
+        let mut executor = PlanExecutor::new();
+        executor.handle_robot_added("robot_1", 0.45);
+        executor.handle_robot_added("robot_2", 0.45);
+
+        let mut plan_r1_v0 = plan_with_positions(&[[0.0, 0.0], [2.0, 0.0], [4.0, 0.0]]);
+        plan_r1_v0.plan_id.destination_session.uuid = [1; 16];
+        plan_r1_v0.plan_id.plan_version = 0;
+        let r1_v0_id = plan_r1_v0.plan_id.clone();
+
+        let mut plan_r2_v0 =
+            plan_with_positions(&[[6.0, 0.0], [5.0, 0.0], [4.0, 0.0], [2.0, 0.0], [0.0, 0.0]]);
+        plan_r2_v0.plan_id.destination_session.uuid = [2; 16];
+        plan_r2_v0.plan_id.plan_version = 0;
+        let r2_v0_id = plan_r2_v0.plan_id.clone();
+        plan_r2_v0.waypoints[2].departure_blockers = vec![TrafficDependency {
+            name: "robot_1".to_string(),
+            plan_id: r1_v0_id.clone(),
+            required_progress: 1.0,
+        }];
+
+        executor.handle_plan("robot_1", plan_r1_v0);
+        executor.handle_plan("robot_2", plan_r2_v0);
+
+        // robot_1 satisfies the v0 blocker, then immediately receives a new plan without
+        // depending on robot_2 before publishing v1 progress (and before robot_2 ticks).
+        executor
+            .handle_progress(
+                "robot_1",
+                progress_with_progress(2.0, 0.0, &r1_v0_id, 1, 1.0),
+            )
+            .unwrap();
+
+        let mut plan_r1_v1 = plan_with_positions(&[[2.0, 0.0], [3.0, 0.0], [6.0, 0.0]]);
+        plan_r1_v1.plan_id.destination_session.uuid = [1; 16];
+        plan_r1_v1.plan_id.plan_version = 1;
+        executor.handle_plan("robot_1", plan_r1_v1);
+
+        let r2_out = executor
+            .handle_progress(
+                "robot_2",
+                progress_with_progress(5.0, 0.0, &r2_v0_id, 1, 1.0),
+            )
+            .unwrap();
+        assert_eq!(r2_out.plan_release.unwrap().waypoint_id, 4);
+    }
+
+    #[test]
+    fn test_passed_or_low_progress_reverse_dependency_does_not_bypass_blocker() {
+        let mut executor = PlanExecutor::new();
+        executor.handle_robot_added("robot_1", 0.45);
+        executor.handle_robot_added("robot_2", 0.45);
+
+        let mut plan_r1_v0 = plan_with_positions(&[[0.0, 0.0], [2.0, 0.0], [4.0, 0.0]]);
+        plan_r1_v0.plan_id.destination_session.uuid = [1; 16];
+        plan_r1_v0.plan_id.plan_version = 0;
+        let r1_v0_id = plan_r1_v0.plan_id.clone();
+
+        let mut plan_r2_v0 =
+            plan_with_positions(&[[6.0, 0.0], [5.0, 0.0], [4.0, 0.0], [2.0, 0.0], [0.0, 0.0]]);
+        plan_r2_v0.plan_id.destination_session.uuid = [2; 16];
+        plan_r2_v0.plan_id.plan_version = 0;
+        let r2_v0_id = plan_r2_v0.plan_id.clone();
+        plan_r2_v0.waypoints[2].departure_blockers = vec![TrafficDependency {
+            name: "robot_1".to_string(),
+            plan_id: r1_v0_id.clone(),
+            required_progress: 1.0,
+        }];
+
+        executor.handle_plan("robot_1", plan_r1_v0);
+        executor.handle_plan("robot_2", plan_r2_v0);
+        executor
+            .handle_progress(
+                "robot_1",
+                progress_with_progress(0.0, 0.0, &r1_v0_id, 0, 0.0),
+            )
+            .unwrap();
+
+        // Case 1: reverse dependency only requires progress <= 2.0 (reachable without departing
+        // wp 2), so there is no cycle and robot_2 must remain held at wp 2.
+        let mut plan_r1_v1 = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [4.0, 0.0]]);
+        plan_r1_v1.plan_id.destination_session.uuid = [1; 16];
+        plan_r1_v1.plan_id.plan_version = 1;
+        plan_r1_v1.waypoints[1].departure_blockers = vec![TrafficDependency {
+            name: "robot_2".to_string(),
+            plan_id: r2_v0_id.clone(),
+            required_progress: 2.0,
+        }];
+        executor.handle_plan("robot_1", plan_r1_v1);
+
+        let r2_prog_wp1 = progress_with_progress(5.0, 0.0, &r2_v0_id, 1, 1.0);
+        let r2_held_low_req = executor
+            .handle_progress("robot_2", r2_prog_wp1.clone())
+            .unwrap();
+        assert_eq!(r2_held_low_req.plan_release.unwrap().waypoint_id, 2);
+
+        // Case 2: reverse dependency requires progress > 2.0, but sits on wp 0 which robot_1
+        // has already passed (reached_waypoint = 1), so robot_2 must still remain held at wp 2.
+        let mut plan_r1_v2 = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [4.0, 0.0]]);
+        plan_r1_v2.plan_id.destination_session.uuid = [1; 16];
+        plan_r1_v2.plan_id.plan_version = 2;
+        let r1_v2_id = plan_r1_v2.plan_id.clone();
+        plan_r1_v2.waypoints[0].departure_blockers = vec![TrafficDependency {
+            name: "robot_2".to_string(),
+            plan_id: r2_v0_id,
+            required_progress: 3.0,
+        }];
+        executor.handle_plan("robot_1", plan_r1_v2);
+        executor
+            .handle_progress(
+                "robot_1",
+                progress_with_progress(1.0, 0.0, &r1_v2_id, 1, 1.0),
+            )
+            .unwrap();
+
+        let r2_held_passed = executor.handle_progress("robot_2", r2_prog_wp1).unwrap();
+        assert_eq!(r2_held_passed.plan_release.unwrap().waypoint_id, 2);
     }
 }
