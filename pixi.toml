@@ -1,0 +1,123 @@
+[workspace]
+name = "next_gen_prototype"
+channels = ["https://prefix.dev/robostack-lyrical", "conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+# Build toolchain
+compilers = "*"
+cmake = "*"
+make = "*"
+pkg-config = "*"
+openssl = "*"
+git = "*"
+rust = ">=1.85"
+
+# Colcon & Python tooling
+colcon-common-extensions = "*"
+colcon-cargo = "*"
+pytest = "*"
+pillow = "*"
+numpy = "*"
+pyyaml = "*"
+setuptools = "*"
+
+# ROS 2 Lyrical core & RMW implementations
+ros-lyrical-ros-base = "*"
+ros-lyrical-rmw-fastrtps-cpp = "*"
+ros-lyrical-rmw-cyclonedds-cpp = "*"
+ros-lyrical-rmw-zenoh-cpp = "*"
+ros-lyrical-ros2launch = "*"
+
+# ROS 2 message generation & interfaces
+ros-lyrical-rosidl-default-generators = "*"
+ros-lyrical-rosidl-default-runtime = "*"
+ros-lyrical-action-msgs = "*"
+ros-lyrical-builtin-interfaces = "*"
+ros-lyrical-composition-interfaces = "*"
+ros-lyrical-example-interfaces = "*"
+ros-lyrical-geometry-msgs = "*"
+ros-lyrical-lifecycle-msgs = "*"
+ros-lyrical-nav-msgs = "*"
+ros-lyrical-rcl-interfaces = "*"
+ros-lyrical-sensor-msgs = "*"
+ros-lyrical-std-msgs = "*"
+ros-lyrical-test-msgs = "*"
+ros-lyrical-unique-identifier-msgs = "*"
+ros-lyrical-visualization-msgs = "*"
+
+# ROS 2 client libraries, transforms, plugins & web bridge
+ros-lyrical-ament-cmake = "*"
+ros-lyrical-ament-index-python = "*"
+ros-lyrical-launch = "*"
+ros-lyrical-launch-ros = "*"
+ros-lyrical-pluginlib = "*"
+ros-lyrical-rclcpp = "*"
+ros-lyrical-rclpy = "*"
+ros-lyrical-rosbridge-server = "*"
+ros-lyrical-tf2-ros = "*"
+ros-lyrical-tf2-ros-py = "*"
+
+# Nav2 stack
+ros-lyrical-navigation2 = "*"
+ros-lyrical-nav2-bringup = "*"
+ros-lyrical-nav2-common = "*"
+ros-lyrical-nav2-costmap-2d = "*"
+ros-lyrical-nav2-lifecycle-manager = "*"
+ros-lyrical-nav2-map-server = "*"
+ros-lyrical-nav2-msgs = "*"
+ros-lyrical-nav2-simple-commander = "*"
+
+# Simulation, visualization & bringup
+# Pin libabseil to match robostack-lyrical's ros2-ros-gz-bridge ABI (libabsl_hash.so.2605.0.0)
+# so the solver selects build _35 instead of falling back to unpinned build _30.
+libabseil = ">=20260526.0,<20260527.0a0"
+ros-lyrical-diff-drive-controller = "*"
+ros-lyrical-gz-tools-vendor = "*"
+ros-lyrical-joint-state-broadcaster = "*"
+ros-lyrical-nav2-minimal-tb3-sim = "*"
+ros-lyrical-nav2-minimal-tb4-sim = "*"
+ros-lyrical-ros-gz-bridge = "*"
+ros-lyrical-ros-gz-sim = "*"
+ros-lyrical-rviz2 = "*"
+ros-lyrical-slam-toolbox = "*"
+ros-lyrical-xacro = "*"
+
+# Testing & linting
+ros-lyrical-ament-cmake-gtest = "*"
+ros-lyrical-ament-cmake-pytest = "*"
+ros-lyrical-ament-copyright = "*"
+ros-lyrical-ament-flake8 = "*"
+ros-lyrical-ament-lint-auto = "*"
+ros-lyrical-ament-lint-common = "*"
+ros-lyrical-ament-pep257 = "*"
+ros-lyrical-launch-testing = "*"
+ros-lyrical-launch-testing-ros = "*"
+
+[target.linux.dependencies]
+# Native Linux libraries required by Bevy 0.16 (alsa-sys, libudev-sys, winit)
+# and headless Gazebo rendering (mesalib provides software GL/EGL via llvmpipe)
+alsa-lib = "*"
+libudev = "*"
+libxkbcommon = "*"
+mesalib = "*"
+wayland = "*"
+xorg-libx11 = "*"
+
+[target.linux.activation.env]
+# Allow libglvnd/Mesa inside the Pixi env to resolve EGL/DRI drivers in headless
+# environments while preserving host vendor configs when present.
+__EGL_VENDOR_LIBRARY_DIRS = "/usr/share/glvnd/egl_vendor.d:$CONDA_PREFIX/share/glvnd/egl_vendor.d"
+LIBGL_DRIVERS_PATH = "$CONDA_PREFIX/lib/dri"
+
+[pypi-dependencies]
+colcon-ros-cargo = ">=0.2.0"
+
+[tasks]
+build = "colcon build"
+build-release = "colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release"
+test-rust = { cmd = "colcon test --executor sequential --packages-select rmf_path_server rmf_plan_executor rmf_nav2_traffic --event-handlers console_direct+", env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" } }
+test-integration = { cmd = "bash -c 'source install/setup.bash && colcon test --executor sequential --packages-select rmf_path_server_test rmf_reservation_tests rmf_path_server_demo demo_world --event-handlers console_direct+'", env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" } }
+test-results = "colcon test-result --all"
+test = { depends-on = ["test-rust", "test-integration", "test-results"] }
+demo = "bash -c 'source install/setup.bash && ros2 launch rmf_path_server_demo demo.launch.py'"

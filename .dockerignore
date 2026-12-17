@@ -5,3 +5,7 @@ docker/*
 scripts/*
 .git/*
 LICENSE
+.pixi/*
+build/*
+install/*
+log/*
