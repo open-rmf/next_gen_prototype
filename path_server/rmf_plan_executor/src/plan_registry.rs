@@ -55,44 +55,73 @@ impl ExecutionSnapshot {
 pub(crate) struct PlanRegistry {
     /// Active plans keyed by robot ID (`BTreeMap` ensures deterministic agent ordering).
     active_plans: BTreeMap<String, Plan>,
-    /// Mapping between robot and its current waypoint index along its active plan.
-    robot_to_progress: HashMap<String, usize>,
     /// Robots with no active plan and their stationary position (if known).
     inactive_robots: BTreeMap<String, Option<Isometry2<f32>>>,
     /// Latest known real-world position for each robot.
     latest_positions: HashMap<String, Isometry2<f32>>,
     /// Footprint radius for each registered robot.
     robot_radii: HashMap<String, f32>,
+    /// Monotonically incremented whenever the reconstructed [`ExecutionSnapshot`] changes.
+    revision: u64,
 }
 
 impl PlanRegistry {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub(crate) fn add_robot(&mut self, robot: String, radius: f32) {
-        self.robot_radii.insert(robot.clone(), radius);
+        let prev_radius = self.robot_radii.insert(robot.clone(), radius);
+        let mut changed = prev_radius != Some(radius);
         if !self.active_plans.contains_key(&robot) {
             let known_pos = self.latest_positions.get(&robot).copied();
-            self.inactive_robots.entry(robot).or_insert(known_pos);
+            self.inactive_robots.entry(robot).or_insert_with(|| {
+                changed = true;
+                known_pos
+            });
+        }
+        if changed {
+            self.revision += 1;
         }
     }
 
     pub(crate) fn remove_robot(&mut self, robot: &str) {
-        self.active_plans.remove(robot);
-        self.robot_to_progress.remove(robot);
-        self.inactive_robots.remove(robot);
+        let removed = self.active_plans.remove(robot).is_some()
+            | self.inactive_robots.remove(robot).is_some()
+            | self.robot_radii.remove(robot).is_some();
         self.latest_positions.remove(robot);
-        self.robot_radii.remove(robot);
+        if removed {
+            self.revision += 1;
+        }
     }
 
     pub(crate) fn update_stationary_position(&mut self, robot: &str, position: Isometry2<f32>) {
-        self.latest_positions.insert(robot.to_string(), position);
+        // 1 cm^2 (1e-4 m^2) deadband filters normal localization jitter while still tracking drift.
+        const STATIONARY_DEADBAND_SQ: f32 = 1e-4;
+        if let Some(slot) = self.latest_positions.get_mut(robot) {
+            *slot = position;
+        } else {
+            self.latest_positions.insert(robot.to_string(), position);
+        }
         if let Some(pos) = self.inactive_robots.get_mut(robot) {
-            *pos = Some(position);
+            let moved = match pos {
+                Some(prev) => {
+                    (prev.translation.vector - position.translation.vector).norm_squared()
+                        > STATIONARY_DEADBAND_SQ
+                }
+                None => true,
+            };
+            if moved {
+                *pos = Some(position);
+                self.revision += 1;
+            }
         }
     }
 
     pub(crate) fn add_robot_plan(&mut self, robot: String, plan: Plan) {
         self.inactive_robots.remove(&robot);
-        self.robot_to_progress.insert(robot.clone(), 0);
         self.active_plans.insert(robot, plan);
+        self.revision += 1;
     }
 
     pub(crate) fn update_progress(&mut self, robot: &str, progress: usize, plan_id: PlanId) {
@@ -102,7 +131,6 @@ impl PlanRegistry {
         if plan.plan_id != plan_id {
             return;
         }
-        self.robot_to_progress.insert(robot.to_string(), progress);
 
         if progress >= plan.waypoints.len() {
             let last_pose = plan
@@ -111,6 +139,7 @@ impl PlanRegistry {
                 .map(|wp| Isometry2::new(Vector2::new(wp.position[0], wp.position[1]), 0.0));
             self.active_plans.remove(robot);
             self.inactive_robots.insert(robot.to_string(), last_pose);
+            self.revision += 1;
         }
     }
 
