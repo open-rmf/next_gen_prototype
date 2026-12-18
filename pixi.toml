@@ -122,10 +122,10 @@ ros-lyrical-xacro = "*"
 mesalib = "*"
 
 [feature.sim.target.linux.activation.env]
-# Allow libglvnd/Mesa inside the Pixi env to resolve EGL/DRI drivers in headless
-# environments while preserving host vendor configs when present.
-__EGL_VENDOR_LIBRARY_DIRS = "/usr/share/glvnd/egl_vendor.d:$CONDA_PREFIX/share/glvnd/egl_vendor.d"
-LIBGL_DRIVERS_PATH = "$CONDA_PREFIX/lib/dri"
+# Allow libglvnd inside the Pixi env to locate Mesa's 50_mesa.json in headless
+# Linux CI environments (conda-forge's libegl searches $CONDA_PREFIX/usr/share
+# rather than $CONDA_PREFIX/share).
+__EGL_VENDOR_LIBRARY_DIRS = "$CONDA_PREFIX/share/glvnd/egl_vendor.d"
 
 [feature.ci.dependencies]
 # Compiler cache for Rust/C/C++ build acceleration in CI
