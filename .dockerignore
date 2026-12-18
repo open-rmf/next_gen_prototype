@@ -5,7 +5,10 @@ docker/*
 scripts/*
 .git/*
 LICENSE
-.pixi/*
-build/*
-install/*
-log/*
+.pixi
+.cargo
+pixi.toml
+pixi.lock
+build
+install
+log

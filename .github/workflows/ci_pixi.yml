@@ -7,6 +7,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-pixi-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -15,6 +18,7 @@ jobs:
   ci-check:
     name: Pixi Build & Test Suite (${{ matrix.rmw_implementation }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     strategy:
       fail-fast: false
@@ -29,23 +33,63 @@ jobs:
       - name: Set up Pixi
         uses: prefix-dev/setup-pixi@v0.11.3
         with:
+          environments: ci
           cache: true
+          cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
+          locked: true
 
-      - name: Cache Cargo Registry and Git Dependencies
-        uses: actions/cache@v4
+      - name: Restore Cargo Registry, Git Dependencies, and sccache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+            ~/.cache/sccache
+          key: ${{ runner.os }}-cargo-sccache-${{ hashFiles('**/Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-sccache-${{ hashFiles('**/Cargo.toml') }}-
+            ${{ runner.os }}-cargo-sccache-
 
       - name: Build Prototype Packages
-        run: pixi run build
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_CACHE_SIZE: 2G
+        run: pixi run -e ci build
+
+      - name: Save Cargo Registry, Git Dependencies, and sccache
+        if: github.event_name == 'push' && github.ref_name == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cache/sccache
+          key: ${{ runner.os }}-cargo-sccache-${{ hashFiles('**/Cargo.toml') }}-${{ github.sha }}
 
       - name: Run Automated Verification Tests
         env:
           RMW_IMPLEMENTATION: ${{ matrix.rmw_implementation }}
-        run: pixi run test
+          ZENOH_LOG_FILE: log/rmw_zenohd.log
+        run: pixi run -e ci test
+
+      - name: Dump Zenoh Router Log on Failure
+        if: failure()
+        run: |
+          if [ -f log/rmw_zenohd.log ]; then
+            echo "=== log/rmw_zenohd.log ==="
+            cat log/rmw_zenohd.log
+          fi
+
+      - name: Upload Test Logs on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixi-test-logs-${{ matrix.rmw_implementation }}
+          path: |
+            log/latest_test/
+            log/rmw_zenohd.log
+          if-no-files-found: ignore
+          retention-days: 7
