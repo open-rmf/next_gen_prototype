@@ -61,14 +61,6 @@ ros-lyrical-tf2-ros-py = "*"
 ros-lyrical-nav2-costmap-2d = "*"
 ros-lyrical-nav2-msgs = "*"
 
-[target.linux.dependencies]
-# Native Linux libraries required by Bevy 0.16 (alsa-sys, libudev-sys, winit)
-alsa-lib = "*"
-libudev = "*"
-libxkbcommon = "*"
-wayland = "*"
-xorg-libx11 = "*"
-
 [target.linux.activation.env]
 # Prevent colcon-powershell (priority 300 > sh priority 200) from taking over
 # command environment generation on Linux hosts where pwsh and PSModulePath are
