@@ -1,0 +1,296 @@
+[workspace]
+name = "next_gen_prototype"
+channels = ["https://prefix.dev/robostack-lyrical", "conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+# Build toolchain
+compilers = "*"
+cmake = "*"
+make = "*"
+pkg-config = "*"
+openssl = "*"
+git = "*"
+rust = ">=1.85"
+
+# Colcon & Python tooling
+colcon-common-extensions = "*"
+colcon-cargo = "*"
+pillow = "*"
+numpy = "*"
+pyyaml = "*"
+setuptools = "*"
+
+# ROS 2 Lyrical core & RMW implementations
+ros-lyrical-ros-base = "*"
+ros-lyrical-rmw-fastrtps-cpp = "*"
+ros-lyrical-rmw-cyclonedds-cpp = "*"
+ros-lyrical-rmw-zenoh-cpp = "*"
+ros-lyrical-ros2launch = "*"
+
+# ROS 2 message generation & interfaces
+ros-lyrical-rosidl-default-generators = "*"
+ros-lyrical-rosidl-default-runtime = "*"
+ros-lyrical-action-msgs = "*"
+ros-lyrical-builtin-interfaces = "*"
+ros-lyrical-composition-interfaces = "*"
+ros-lyrical-example-interfaces = "*"
+ros-lyrical-geometry-msgs = "*"
+ros-lyrical-lifecycle-msgs = "*"
+ros-lyrical-nav-msgs = "*"
+ros-lyrical-rcl-interfaces = "*"
+ros-lyrical-sensor-msgs = "*"
+ros-lyrical-std-msgs = "*"
+ros-lyrical-test-msgs = "*"
+ros-lyrical-unique-identifier-msgs = "*"
+ros-lyrical-visualization-msgs = "*"
+
+# ROS 2 client libraries, transforms, plugins & web bridge
+ros-lyrical-ament-cmake = "*"
+ros-lyrical-ament-index-python = "*"
+ros-lyrical-launch = "*"
+ros-lyrical-launch-ros = "*"
+ros-lyrical-pluginlib = "*"
+ros-lyrical-rclcpp = "*"
+ros-lyrical-rclpy = "*"
+ros-lyrical-rosbridge-server = "*"
+ros-lyrical-tf2-ros = "*"
+ros-lyrical-tf2-ros-py = "*"
+
+# Core Nav2 interfaces & costmap (required by core Rust/C++ packages)
+ros-lyrical-nav2-costmap-2d = "*"
+ros-lyrical-nav2-msgs = "*"
+
+[target.linux.activation.env]
+# Prevent colcon-powershell (priority 300 > sh priority 200) from taking over
+# command environment generation on Linux hosts where pwsh and PSModulePath are
+# pre-installed (e.g. GitHub Actions ubuntu-latest). ament_cmake on Linux does
+# not generate local_setup.ps1, causing AMENT_PREFIX_PATH to omit built overlay
+# packages and breaking ros-env discovery.
+COLCON_EXTENSION_BLOCKLIST = "colcon_core.shell.powershell"
+
+[pypi-dependencies]
+colcon-ros-cargo = ">=0.2.0"
+
+[feature.test.dependencies]
+# Testing & linting
+pytest = "*"
+ros-lyrical-ament-cmake-gtest = "*"
+ros-lyrical-ament-cmake-pytest = "*"
+ros-lyrical-ament-copyright = "*"
+ros-lyrical-ament-flake8 = "*"
+ros-lyrical-ament-lint-auto = "*"
+ros-lyrical-ament-lint-common = "*"
+ros-lyrical-ament-pep257 = "*"
+ros-lyrical-launch-testing = "*"
+ros-lyrical-launch-testing-ros = "*"
+
+[feature.sim.dependencies]
+# Full Nav2 stack
+ros-lyrical-navigation2 = "*"
+ros-lyrical-nav2-bringup = "*"
+ros-lyrical-nav2-common = "*"
+ros-lyrical-nav2-lifecycle-manager = "*"
+ros-lyrical-nav2-map-server = "*"
+ros-lyrical-nav2-simple-commander = "*"
+
+# Simulation, visualization & bringup
+# Pin libabseil to match robostack-lyrical's ros2-ros-gz-bridge ABI (libabsl_hash.so.2605.0.0)
+# so the solver selects build _35 instead of falling back to unpinned build _30.
+libabseil = ">=20260526.0,<20260527.0a0"
+ros-lyrical-diff-drive-controller = "*"
+ros-lyrical-gz-tools-vendor = "*"
+ros-lyrical-joint-state-broadcaster = "*"
+ros-lyrical-nav2-minimal-tb3-sim = "*"
+ros-lyrical-nav2-minimal-tb4-sim = "*"
+ros-lyrical-ros-gz-bridge = "*"
+ros-lyrical-ros-gz-sim = "*"
+ros-lyrical-rviz2 = "*"
+ros-lyrical-slam-toolbox = "*"
+ros-lyrical-xacro = "*"
+
+[feature.sim.target.linux.dependencies]
+# Headless Gazebo rendering (mesalib provides software GL/EGL via llvmpipe)
+mesalib = "*"
+
+[feature.sim.target.linux.activation.env]
+# Allow libglvnd inside the Pixi env to locate Mesa's 50_mesa.json in headless
+# Linux CI environments (conda-forge's libegl searches $CONDA_PREFIX/usr/share
+# rather than $CONDA_PREFIX/share).
+__EGL_VENDOR_LIBRARY_DIRS = "$CONDA_PREFIX/share/glvnd/egl_vendor.d"
+
+[feature.ci.dependencies]
+# Compiler cache for Rust/C/C++ build acceleration in CI
+sccache = "*"
+
+[environments]
+default = { features = ["sim", "test"], solve-group = "default" }
+core = { features = ["test"], solve-group = "default" }
+ci = { features = ["sim", "test", "ci"], solve-group = "default" }
+
+[tasks]
+build = "colcon build"
+build-core = "colcon build --packages-ignore sp_demo_nav2_bringup"
+build-release = "colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release"
+test-results = "colcon test-result --all"
+demo = "bash -c 'source install/setup.bash && ros2 launch rmf_path_server_demo demo.launch.py'"
+
+[tasks._run-tests]
+args = [{ arg = "mode", default = "all" }]
+env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" }
+cmd = [
+  "python3",
+  "-c",
+  '''
+import os
+import pathlib
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+RUST_PKGS = [
+    "rmf_path_server",
+    "rmf_plan_executor",
+    "rmf_nav2_traffic",
+]
+INTEGRATION_PKGS = [
+    "rmf_path_server_test",
+    "rmf_reservation_tests",
+    "rmf_path_server_demo",
+    "demo_world",
+]
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "all"
+if mode not in ("rust", "integration", "all"):
+    sys.stderr.write(f"Usage: mode must be rust, integration, or all (got {mode!r})" + os.linesep)
+    sys.exit(2)
+
+if not pathlib.Path("install/setup.bash").is_file():
+    sys.stderr.write("Error: install/setup.bash not found. Run pixi run build first." + os.linesep)
+    sys.exit(1)
+
+def zenoh_is_listening():
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, 7447), timeout=0.2):
+                return True
+        except OSError:
+            continue
+    return False
+
+def dump_log(reason, path):
+    try:
+        contents = pathlib.Path(path).read_text(errors="replace").strip()
+    except OSError as exc:
+        contents = f"<unable to read {path}: {exc}>"
+    sys.stderr.write(
+        reason + os.linesep + f"--- rmw_zenohd log ({path}) ---" + os.linesep + contents + os.linesep
+    )
+
+zenoh_proc = None
+zenoh_log_path = None
+zenoh_log_fh = None
+cleanup_log = False
+
+def handle_sigterm(_signum, _frame):
+    sys.exit(143)
+
+signal.signal(signal.SIGTERM, handle_sigterm)
+
+try:
+    if os.environ.get("RMW_IMPLEMENTATION") == "rmw_zenoh_cpp" and not zenoh_is_listening():
+        log_override = os.environ.get("ZENOH_LOG_FILE", "")
+        if log_override:
+            p = pathlib.Path(log_override)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            zenoh_log_path = str(p)
+            zenoh_log_fh = open(zenoh_log_path, "wb")
+            cleanup_log = False
+        else:
+            tmp = tempfile.NamedTemporaryFile(prefix="rmw_zenohd.", suffix=".log", delete=False)
+            zenoh_log_path = tmp.name
+            zenoh_log_fh = tmp
+            cleanup_log = True
+
+        prefix = subprocess.check_output(["ros2", "pkg", "prefix", "rmw_zenoh_cpp"], text=True).strip()
+        zenoh_bin = pathlib.Path(prefix) / "lib" / "rmw_zenoh_cpp" / "rmw_zenohd"
+        if not (zenoh_bin.is_file() and os.access(zenoh_bin, os.X_OK)):
+            sys.stderr.write(f"Error: rmw_zenohd executable not found at {zenoh_bin}" + os.linesep)
+            sys.exit(1)
+
+        zenoh_proc = subprocess.Popen([str(zenoh_bin)], stdout=zenoh_log_fh, stderr=subprocess.STDOUT)
+        ready = False
+        for _ in range(50):
+            if zenoh_proc.poll() is not None:
+                zenoh_log_fh.flush()
+                dump_log(f"Error: rmw_zenohd (PID {zenoh_proc.pid}) exited before opening port 7447.", zenoh_log_path)
+                sys.exit(1)
+            if zenoh_is_listening():
+                ready = True
+                break
+            time.sleep(0.2)
+        if not ready:
+            zenoh_log_fh.flush()
+            dump_log("Error: Timed out waiting for rmw_zenohd on port 7447.", zenoh_log_path)
+            sys.exit(1)
+
+    def run_rust():
+        return subprocess.run(
+            ["colcon", "test", "--executor", "sequential", "--return-code-on-test-failure",
+             "--packages-select", *RUST_PKGS, "--event-handlers", "console_direct+"]
+        ).returncode
+
+    def run_integration():
+        colcon_cmd = shlex.join(
+            ["colcon", "test", "--executor", "sequential", "--return-code-on-test-failure",
+             "--packages-select", *INTEGRATION_PKGS, "--event-handlers", "console_direct+"]
+        )
+        return subprocess.run(
+            ["bash", "-e", "-c", "source install/setup.bash && exec " + colcon_cmd]
+        ).returncode
+
+    if mode == "rust":
+        sys.exit(run_rust())
+    elif mode == "integration":
+        sys.exit(run_integration())
+    else:
+        rc = 0
+        for step_rc in (
+            run_rust(),
+            run_integration(),
+            subprocess.run(["colcon", "test-result", "--all"]).returncode,
+        ):
+            if step_rc != 0 and rc == 0:
+                rc = step_rc
+        sys.exit(rc)
+finally:
+    if zenoh_proc is not None:
+        zenoh_proc.terminate()
+        try:
+            zenoh_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            zenoh_proc.kill()
+            zenoh_proc.wait()
+    if zenoh_log_fh is not None:
+        zenoh_log_fh.close()
+    if cleanup_log and zenoh_log_path:
+        try:
+            os.unlink(zenoh_log_path)
+        except OSError:
+            pass
+''',
+  "{{ mode }}",
+]
+
+[tasks.test-rust]
+depends-on = [{ task = "_run-tests", args = ["rust"] }]
+
+[tasks.test-integration]
+depends-on = [{ task = "_run-tests", args = ["integration"] }]
+
+[tasks.test]
+depends-on = [{ task = "_run-tests", args = ["all"] }]
