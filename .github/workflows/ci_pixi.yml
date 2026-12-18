@@ -20,8 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         rmw_implementation:
-          - rmw_fastrtps_cpp
-          - rmw_cyclonedds_cpp
+          - rmw_zenoh_cpp
 
     steps:
       - name: Checkout Prototype Repository

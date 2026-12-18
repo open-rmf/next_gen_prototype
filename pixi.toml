@@ -125,5 +125,27 @@ build-release = "colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release"
 test-rust = { cmd = "colcon test --executor sequential --packages-select rmf_path_server rmf_plan_executor rmf_nav2_traffic --event-handlers console_direct+", env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" } }
 test-integration = { cmd = "bash -c 'source install/setup.bash && colcon test --executor sequential --packages-select rmf_path_server_test rmf_reservation_tests rmf_path_server_demo demo_world --event-handlers console_direct+'", env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" } }
 test-results = "colcon test-result --all"
-test = { depends-on = ["test-rust", "test-integration", "test-results"] }
+test = { cmd = """bash -e -c '
+if [ "${RMW_IMPLEMENTATION:-}" = "rmw_zenoh_cpp" ]; then
+  if ! python3 -c "import socket; s=socket.create_connection((\\"127.0.0.1\\", 7447), 0.2); s.close()" 2>/dev/null; then
+    ros2 run rmw_zenoh_cpp rmw_zenohd >/tmp/rmw_zenohd.log 2>&1 &
+    ZENOH_PID=$!
+    trap "kill $ZENOH_PID 2>/dev/null || true; wait $ZENOH_PID 2>/dev/null || true" EXIT
+    python3 -c "
+import socket, time, sys
+for _ in range(50):
+    try:
+        with socket.create_connection((\\"127.0.0.1\\", 7447), timeout=0.2):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.2)
+sys.exit(\\"Timed out waiting for rmw_zenohd on 127.0.0.1:7447\\")
+"
+  fi
+fi
+colcon test --executor sequential --packages-select rmf_path_server rmf_plan_executor rmf_nav2_traffic --event-handlers console_direct+
+source install/setup.bash
+colcon test --executor sequential --packages-select rmf_path_server_test rmf_reservation_tests rmf_path_server_demo demo_world --event-handlers console_direct+
+colcon test-result --all
+'""", env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" } }
 demo = "bash -c 'source install/setup.bash && ros2 launch rmf_path_server_demo demo.launch.py'"
