@@ -26,6 +26,33 @@ pub(crate) const DEFAULT_PLANNING_GRID_RESOLUTION: f64 = 1.0;
 #[derive(Clone, Debug, Default)]
 pub struct Map {
     pub grid: OccupancyGrid,
+    pub committed_paths: Vec<(String, Vec<[f32; 2]>)>,
+}
+
+fn distance_to_cell_box(point: [f32; 2], min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> f32 {
+    let dx = if point[0] < min_x {
+        min_x - point[0]
+    } else if point[0] > max_x {
+        point[0] - max_x
+    } else {
+        0.0
+    };
+    let dy = if point[1] < min_y {
+        min_y - point[1]
+    } else if point[1] > max_y {
+        point[1] - max_y
+    } else {
+        0.0
+    };
+    dx.hypot(dy)
+}
+
+fn footprint_radius(shape: &dyn mapf_post::shape::Shape) -> f32 {
+    if let Some(ball) = shape.as_ball() {
+        ball.radius.max(0.0)
+    } else {
+        shape.compute_local_bounding_sphere().radius.max(0.0)
+    }
 }
 
 impl Map {
@@ -48,6 +75,10 @@ impl Map {
     }
 
     pub fn mark(&mut self, path: &[[f32; 2]]) {
+        self.mark_with_radius(path, 0.0);
+    }
+
+    pub fn mark_with_radius(&mut self, path: &[[f32; 2]], radius: f32) {
         if !self.is_usable() {
             return;
         }
@@ -55,7 +86,13 @@ impl Map {
             return;
         };
 
-        self.occupy(*first);
+        let radius = if radius.is_finite() {
+            radius.max(0.0)
+        } else {
+            0.0
+        };
+
+        self.occupy_with_radius(*first, radius);
         let resolution = self.grid.info.resolution;
         for pair in path.windows(2) {
             let (from, to) = (pair[0], pair[1]);
@@ -63,7 +100,7 @@ impl Map {
             let steps = ((dx.hypot(dy) / (resolution * 0.25)).ceil() as usize).max(1);
             for step in 1..=steps {
                 let t = step as f32 / steps as f32;
-                self.occupy([from[0] + dx * t, from[1] + dy * t]);
+                self.occupy_with_radius([from[0] + dx * t, from[1] + dy * t], radius);
             }
         }
     }
@@ -75,6 +112,46 @@ impl Map {
         let width = self.grid.info.width as usize;
         if let Some(cell) = self.grid.data.get_mut(y * width + x) {
             *cell = 100;
+        }
+    }
+
+    fn occupy_with_radius(&mut self, point: [f32; 2], radius: f32) {
+        if radius <= 0.0 {
+            self.occupy(point);
+            return;
+        }
+
+        let resolution = self.grid.info.resolution;
+        let origin_x = self.grid.info.origin.position.x as f32;
+        let origin_y = self.grid.info.origin.position.y as f32;
+        let width = self.grid.info.width as usize;
+        let height = self.grid.info.height as usize;
+
+        let min_cx = (((point[0] - radius - origin_x) / resolution).floor() as isize).max(0);
+        let max_cx = (((point[0] + radius - origin_x) / resolution).floor() as isize)
+            .min(width as isize - 1);
+        let min_cy = (((point[1] - radius - origin_y) / resolution).floor() as isize).max(0);
+        let max_cy = (((point[1] + radius - origin_y) / resolution).floor() as isize)
+            .min(height as isize - 1);
+
+        if min_cx > max_cx || min_cy > max_cy {
+            return;
+        }
+
+        for cy in min_cy as usize..=max_cy as usize {
+            let cell_min_y = origin_y + cy as f32 * resolution;
+            let cell_max_y = cell_min_y + resolution;
+            for cx in min_cx as usize..=max_cx as usize {
+                let cell_min_x = origin_x + cx as f32 * resolution;
+                let cell_max_x = cell_min_x + resolution;
+                if distance_to_cell_box(point, cell_min_x, cell_min_y, cell_max_x, cell_max_y)
+                    <= radius
+                {
+                    if let Some(cell) = self.grid.data.get_mut(cy * width + cx) {
+                        *cell = 100;
+                    }
+                }
+            }
         }
     }
 }
@@ -196,12 +273,103 @@ fn planning_grid(
     )
 }
 
+fn mark_planning_grid_point(
+    cells: &mut [Vec<usize>],
+    width: usize,
+    height: usize,
+    resolution: f32,
+    offset_x: f32,
+    offset_y: f32,
+    point: [f32; 2],
+    radius: f32,
+) {
+    if radius <= 0.0 {
+        let x = (point[0] - offset_x) / resolution - 0.5;
+        let y = (point[1] - offset_y) / resolution - 0.5;
+        if x < -0.5 || y < -0.5 {
+            return;
+        }
+        let cx = x.round().max(0.0) as usize;
+        let cy = y.round().max(0.0) as usize;
+        if cx < width && cy < height {
+            cells[cx][cy] = 1;
+        }
+        return;
+    }
+
+    let min_cx = (((point[0] - radius - offset_x) / resolution).floor() as isize).max(0);
+    let max_cx =
+        (((point[0] + radius - offset_x) / resolution).floor() as isize).min(width as isize - 1);
+    let min_cy = (((point[1] - radius - offset_y) / resolution).floor() as isize).max(0);
+    let max_cy =
+        (((point[1] + radius - offset_y) / resolution).floor() as isize).min(height as isize - 1);
+
+    if min_cx > max_cx || min_cy > max_cy {
+        return;
+    }
+
+    for cx in min_cx as usize..=max_cx as usize {
+        let cell_min_x = offset_x + cx as f32 * resolution;
+        let cell_max_x = cell_min_x + resolution;
+        for cy in min_cy as usize..=max_cy as usize {
+            let cell_min_y = offset_y + cy as f32 * resolution;
+            let cell_max_y = cell_min_y + resolution;
+            if distance_to_cell_box(point, cell_min_x, cell_min_y, cell_max_x, cell_max_y) <= radius
+            {
+                cells[cx][cy] = 1;
+            }
+        }
+    }
+}
+
+fn mark_planning_grid(
+    cells: &mut [Vec<usize>],
+    width: usize,
+    height: usize,
+    resolution: f32,
+    offset_x: f32,
+    offset_y: f32,
+    path: &[[f32; 2]],
+    radius: f32,
+) {
+    let Some(first) = path.first() else {
+        return;
+    };
+    let radius = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+
+    mark_planning_grid_point(
+        cells, width, height, resolution, offset_x, offset_y, *first, radius,
+    );
+    for pair in path.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        let steps = ((dx.hypot(dy) / (resolution * 0.25)).ceil() as usize).max(1);
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            mark_planning_grid_point(
+                cells,
+                width,
+                height,
+                resolution,
+                offset_x,
+                offset_y,
+                [from[0] + dx * t, from[1] + dy * t],
+                radius,
+            );
+        }
+    }
+}
+
 impl MapfPlanner for PibtPlanner {
     fn plan(
         &self,
         starts: &HashMap<String, Progress>,
         goals: &HashMap<String, Destination>,
-        _footprints: &HashMap<String, Arc<dyn mapf_post::shape::Shape>>,
+        footprints: &HashMap<String, Arc<dyn mapf_post::shape::Shape>>,
         robot_ids: &[String],
         map: &Map,
         _cancellation: Arc<AtomicBool>,
@@ -213,7 +381,7 @@ impl MapfPlanner for PibtPlanner {
         let use_map =
             map.grid.info.width > 0 && map.grid.info.height > 0 && map.grid.info.resolution > 0.0;
 
-        let (width, height, resolution, offset_x, offset_y, grid) = if use_map {
+        let (width, height, resolution, offset_x, offset_y, mut grid) = if use_map {
             planning_grid(&map.grid, self.grid_resolution)
         } else {
             let mut min_x = f32::MAX;
@@ -281,6 +449,16 @@ impl MapfPlanner for PibtPlanner {
             let g = vec![vec![0; h]; w];
             (w, h, resolution, ox, oy, g)
         };
+
+        for (committed_id, path) in &map.committed_paths {
+            let radius = footprints
+                .get(committed_id)
+                .map(|shape| footprint_radius(shape.as_ref()))
+                .unwrap_or(0.0);
+            mark_planning_grid(
+                &mut grid, width, height, resolution, offset_x, offset_y, path, radius,
+            );
+        }
 
         let mut grid_starts = Vec::new();
         let mut grid_ends = Vec::new();
@@ -559,6 +737,94 @@ mod tests {
             let at_mark =
                 (pose.translation.x - 2.0).abs() < 0.01 && (pose.translation.y - 1.0).abs() < 0.01;
             assert!(!at_mark, "mover drove through marked space: {:?}", path);
+        }
+
+        let end = path.last().unwrap();
+        assert!((end.translation.x - 4.0).abs() < 0.01);
+        assert!((end.translation.y - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn mark_with_radius_inflates_overlapping_cells() {
+        let mut map = Map::default();
+        map.grid.info.resolution = 1.0;
+        map.grid.info.width = 5;
+        map.grid.info.height = 5;
+        map.grid.info.origin.position.x = -0.5;
+        map.grid.info.origin.position.y = -0.5;
+        map.grid.data = vec![0; 25];
+
+        // Radius 0.49 centered in cell (2, 2) stays strictly within (2, 2).
+        map.mark_with_radius(&[[2.0, 2.0]], 0.49);
+        assert_eq!(map.grid.data[2 * 5 + 2], 100);
+        assert_eq!(map.grid.data[2 * 5 + 1], 0);
+        assert_eq!(map.grid.data[2 * 5 + 3], 0);
+        assert_eq!(map.grid.data[1 * 5 + 2], 0);
+        assert_eq!(map.grid.data[3 * 5 + 2], 0);
+
+        // Radius 0.6 reaches cardinal neighbors (distance 0.5) but not diagonals (distance ~0.707).
+        map.mark_with_radius(&[[2.0, 2.0]], 0.6);
+        assert_eq!(map.grid.data[2 * 5 + 2], 100);
+        assert_eq!(map.grid.data[2 * 5 + 1], 100);
+        assert_eq!(map.grid.data[2 * 5 + 3], 100);
+        assert_eq!(map.grid.data[1 * 5 + 2], 100);
+        assert_eq!(map.grid.data[3 * 5 + 2], 100);
+        assert_eq!(map.grid.data[1 * 5 + 1], 0);
+        assert_eq!(map.grid.data[3 * 5 + 3], 0);
+    }
+
+    #[test]
+    fn committed_paths_inflated_by_footprint_without_occupancy_grid() {
+        let mut map = Map::default();
+        // No /map received yet (grid is empty), only committed_paths is populated.
+        map.committed_paths
+            .push(("docking_bot".to_string(), vec![[2.0, 1.0]]));
+
+        let mut starts = HashMap::new();
+        let mut progress = Progress::default();
+        progress.pose.pose.position.x = 0.0;
+        progress.pose.pose.position.y = 1.0;
+        starts.insert("mover".to_string(), progress);
+
+        let mut goals = HashMap::new();
+        let mut dest = Destination::default();
+        dest.constraints.regions.push(TargetRegion {
+            region: Region {
+                points: vec![4.0, 1.0],
+                hint: Region::HINT_POINT,
+            },
+            ..Default::default()
+        });
+        goals.insert("mover".to_string(), dest);
+
+        let mut footprints: HashMap<String, Arc<dyn mapf_post::shape::Shape>> = HashMap::new();
+        footprints.insert(
+            "docking_bot".to_string(),
+            Arc::new(mapf_post::shape::Ball::new(0.8)),
+        );
+
+        let trajectories = PibtPlanner::new(50)
+            .plan(
+                &starts,
+                &goals,
+                &footprints,
+                &["mover".to_string()],
+                &map,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect("planner should route around inflated committed robot without /map");
+
+        let path = &trajectories[0];
+        for pose in path {
+            let dist = (pose.translation.x - 2.0).hypot(pose.translation.y - 1.0);
+            assert!(
+                dist > 1.05,
+                "mover entered inflated footprint around (2.0, 1.0): pos=({}, {}), dist={}, path={:?}",
+                pose.translation.x,
+                pose.translation.y,
+                dist,
+                path
+            );
         }
 
         let end = path.last().unwrap();
