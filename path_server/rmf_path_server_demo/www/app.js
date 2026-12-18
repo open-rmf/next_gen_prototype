@@ -21,7 +21,8 @@ let config = {
   use_destination_server: false,
   site_file: '',
   docks: [],
-  lanes: []
+  lanes: [],
+  locations: []
 };
 let robots = [];
 let reservationConfig = null;
@@ -76,6 +77,24 @@ function initSSE() {
     statusText.textContent = 'Connected';
     statusIcon.className = 'fa-solid fa-circle-dot status-icon online';
     console.log('Connected to SSE stream successfully.');
+    fetch('/config')
+      .then(r => r.json())
+      .then(data => {
+        if (data && typeof data === 'object') {
+          Object.assign(config, data);
+        }
+      })
+      .catch(() => {});
+    fetch('/map')
+      .then(r => r.json())
+      .then(data => {
+        if (data && data.info && data.data) {
+          mapData = data;
+          fitViewToConfig();
+          mapFitted = true;
+        }
+      })
+      .catch(() => {});
     updateRobotListUI();
   };
 
@@ -181,9 +200,40 @@ function initSSE() {
 
 // Coordinate mapping helpers
 function toGrid(px, py) {
+  const rawX = (px - centerX) / scale;
+  const rawY = (centerY - py) / scale;
+
+  // Snap to the nearest navgraph location or lane endpoint when clicking near one
+  if (config) {
+    let bestDist = 0.6;
+    let bestPt = null;
+    const consider = (x, y) => {
+      const d = Math.hypot(rawX - x, rawY - y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPt = { x, y };
+      }
+    };
+    if (Array.isArray(config.locations)) {
+      config.locations.forEach(loc => consider(loc.x, loc.y));
+    }
+    if (Array.isArray(config.docks)) {
+      config.docks.forEach(dock => consider(dock.x, dock.y));
+    }
+    if (Array.isArray(config.lanes)) {
+      config.lanes.forEach(lane => {
+        consider(lane.x1, lane.y1);
+        consider(lane.x2, lane.y2);
+      });
+    }
+    if (bestPt) {
+      return bestPt;
+    }
+  }
+
   return {
-    x: Math.round((px - centerX) / scale / SNAP_M) * SNAP_M,
-    y: Math.round((centerY - py) / scale / SNAP_M) * SNAP_M
+    x: Math.round(rawX / SNAP_M) * SNAP_M,
+    y: Math.round(rawY / SNAP_M) * SNAP_M
   };
 }
 
@@ -692,6 +742,48 @@ document.getElementById('btn-preset-dock-pass')?.addEventListener('click', async
   await fetch('/send_scenario');
 });
 
+async function stagePresetRobots(specs, stagingMsg, readyMsg) {
+  if (!isConnected) {
+    alert('Not connected to backend server yet.');
+    return;
+  }
+
+  await fetch('/reset').catch(() => {});
+  resetScenarioUI();
+
+  const created = specs.map((s, idx) => ({
+    idNum: s.idNum,
+    name: s.name,
+    color: robotColors[idx % robotColors.length],
+    start_x: s.sx,
+    start_y: s.sy,
+    current_x: s.sx,
+    current_y: s.sy,
+    goal_x: s.gx,
+    goal_y: s.gy,
+    goals: [{ x: s.gx, y: s.gy }],
+    status: 'Idle',
+    waypoints: [],
+    progress: 0.0,
+    radius: s.radius || 0.45
+  }));
+
+  robots.push(...created);
+  systemMode = 'setup';
+  document.getElementById('btn-send').disabled = true;
+  showInstruction(stagingMsg);
+  updateRobotListUI();
+
+  for (const r of created) {
+    await sendSpawnRequest(r);
+    await sendGoalRequest(r);
+  }
+
+  document.getElementById('btn-send').disabled = false;
+  showInstruction(readyMsg);
+  updateRobotListUI();
+}
+
 
 // Helper to draw dependency arrow with optional dash animation
 function drawDependencyArrow(ctx, fromX, fromY, toX, toY, isBlocking) {
@@ -865,6 +957,26 @@ function drawDocks() {
       ctx.moveTo(p1.x, p1.y);
       ctx.lineTo(p2.x, p2.y);
       ctx.stroke();
+    });
+    ctx.restore();
+  }
+
+  if (Array.isArray(config.locations) && config.locations.length > 0) {
+    const dockNames = new Set((config.docks || []).map(d => d.name));
+    ctx.save();
+    ctx.shadowBlur = 0;
+    config.locations.forEach(loc => {
+      if (dockNames.has(loc.name)) return;
+      const p = toPixel(loc.x, loc.y);
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.75)';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.8)';
+      ctx.font = '500 10px Outfit';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(loc.name, p.x, p.y - 5);
     });
     ctx.restore();
   }
