@@ -140,8 +140,165 @@ ci = { features = ["sim", "test", "ci"], solve-group = "default" }
 build = "colcon build"
 build-core = "colcon build --packages-ignore sp_demo_nav2_bringup"
 build-release = "colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release"
-test-rust = { cmd = "bash scripts/run_tests.sh rust", env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" } }
-test-integration = { cmd = "bash scripts/run_tests.sh integration", env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" } }
 test-results = "colcon test-result --all"
-test = { cmd = "bash scripts/run_tests.sh all", env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" } }
 demo = "bash -c 'source install/setup.bash && ros2 launch rmf_path_server_demo demo.launch.py'"
+
+[tasks._run-tests]
+args = [{ arg = "mode", default = "all" }]
+env = { ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST", FASTDDS_BUILTIN_TRANSPORTS = "UDPv4" }
+cmd = [
+  "python3",
+  "-c",
+  '''
+import os
+import pathlib
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+RUST_PKGS = [
+    "rmf_path_server",
+    "rmf_plan_executor",
+    "rmf_nav2_traffic",
+]
+INTEGRATION_PKGS = [
+    "rmf_path_server_test",
+    "rmf_reservation_tests",
+    "rmf_path_server_demo",
+    "demo_world",
+]
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "all"
+if mode not in ("rust", "integration", "all"):
+    sys.stderr.write(f"Usage: mode must be rust, integration, or all (got {mode!r})" + os.linesep)
+    sys.exit(2)
+
+if not pathlib.Path("install/setup.bash").is_file():
+    sys.stderr.write("Error: install/setup.bash not found. Run pixi run build first." + os.linesep)
+    sys.exit(1)
+
+def zenoh_is_listening():
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, 7447), timeout=0.2):
+                return True
+        except OSError:
+            continue
+    return False
+
+def dump_log(reason, path):
+    try:
+        contents = pathlib.Path(path).read_text(errors="replace").strip()
+    except OSError as exc:
+        contents = f"<unable to read {path}: {exc}>"
+    sys.stderr.write(
+        reason + os.linesep + f"--- rmw_zenohd log ({path}) ---" + os.linesep + contents + os.linesep
+    )
+
+zenoh_proc = None
+zenoh_log_path = None
+zenoh_log_fh = None
+cleanup_log = False
+
+def handle_sigterm(_signum, _frame):
+    sys.exit(143)
+
+signal.signal(signal.SIGTERM, handle_sigterm)
+
+try:
+    if os.environ.get("RMW_IMPLEMENTATION") == "rmw_zenoh_cpp" and not zenoh_is_listening():
+        log_override = os.environ.get("ZENOH_LOG_FILE", "")
+        if log_override:
+            p = pathlib.Path(log_override)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            zenoh_log_path = str(p)
+            zenoh_log_fh = open(zenoh_log_path, "wb")
+            cleanup_log = False
+        else:
+            tmp = tempfile.NamedTemporaryFile(prefix="rmw_zenohd.", suffix=".log", delete=False)
+            zenoh_log_path = tmp.name
+            zenoh_log_fh = tmp
+            cleanup_log = True
+
+        prefix = subprocess.check_output(["ros2", "pkg", "prefix", "rmw_zenoh_cpp"], text=True).strip()
+        zenoh_bin = pathlib.Path(prefix) / "lib" / "rmw_zenoh_cpp" / "rmw_zenohd"
+        if not (zenoh_bin.is_file() and os.access(zenoh_bin, os.X_OK)):
+            sys.stderr.write(f"Error: rmw_zenohd executable not found at {zenoh_bin}" + os.linesep)
+            sys.exit(1)
+
+        zenoh_proc = subprocess.Popen([str(zenoh_bin)], stdout=zenoh_log_fh, stderr=subprocess.STDOUT)
+        ready = False
+        for _ in range(50):
+            if zenoh_proc.poll() is not None:
+                zenoh_log_fh.flush()
+                dump_log(f"Error: rmw_zenohd (PID {zenoh_proc.pid}) exited before opening port 7447.", zenoh_log_path)
+                sys.exit(1)
+            if zenoh_is_listening():
+                ready = True
+                break
+            time.sleep(0.2)
+        if not ready:
+            zenoh_log_fh.flush()
+            dump_log("Error: Timed out waiting for rmw_zenohd on port 7447.", zenoh_log_path)
+            sys.exit(1)
+
+    def run_rust():
+        return subprocess.run(
+            ["colcon", "test", "--executor", "sequential", "--return-code-on-test-failure",
+             "--packages-select", *RUST_PKGS, "--event-handlers", "console_direct+"]
+        ).returncode
+
+    def run_integration():
+        colcon_cmd = shlex.join(
+            ["colcon", "test", "--executor", "sequential", "--return-code-on-test-failure",
+             "--packages-select", *INTEGRATION_PKGS, "--event-handlers", "console_direct+"]
+        )
+        return subprocess.run(
+            ["bash", "-e", "-c", "source install/setup.bash && exec " + colcon_cmd]
+        ).returncode
+
+    if mode == "rust":
+        sys.exit(run_rust())
+    elif mode == "integration":
+        sys.exit(run_integration())
+    else:
+        rc = 0
+        for step_rc in (
+            run_rust(),
+            run_integration(),
+            subprocess.run(["colcon", "test-result", "--all"]).returncode,
+        ):
+            if step_rc != 0 and rc == 0:
+                rc = step_rc
+        sys.exit(rc)
+finally:
+    if zenoh_proc is not None:
+        zenoh_proc.terminate()
+        try:
+            zenoh_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            zenoh_proc.kill()
+            zenoh_proc.wait()
+    if zenoh_log_fh is not None:
+        zenoh_log_fh.close()
+    if cleanup_log and zenoh_log_path:
+        try:
+            os.unlink(zenoh_log_path)
+        except OSError:
+            pass
+''',
+  "{{ mode }}",
+]
+
+[tasks.test-rust]
+depends-on = [{ task = "_run-tests", args = ["rust"] }]
+
+[tasks.test-integration]
+depends-on = [{ task = "_run-tests", args = ["integration"] }]
+
+[tasks.test]
+depends-on = [{ task = "_run-tests", args = ["all"] }]
