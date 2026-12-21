@@ -1,0 +1,23 @@
+[workspace]
+name = "next_gen_prototype"
+version = "0.1.0"
+description = "Next-Generation RMF Prototype and live visualizer tasks"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = ">=3.11"
+git = "*"
+pkg-config = "*"
+binaryen = "*"
+
+[pypi-dependencies]
+vcstool = "*"
+
+[tasks]
+zenohd = { cmd = "bash -c 'CMD=\"source /opt/ros/lyrical/setup.bash && export RMW_IMPLEMENTATION=rmw_zenoh_cpp && ros2 run rmw_zenoh_cpp rmw_zenohd\"; if [ -f /opt/ros/lyrical/setup.bash ]; then bash -c \"$CMD\"; else distrobox enter lyrical -- bash -c \"$CMD\"; fi'", description = "Start the rmw_zenoh_cpp router daemon" }
+viz = { cmd = "bash -c 'if [ -f \"$PIXI_PROJECT_ROOT/install/setup.bash\" ]; then WS=\"$PIXI_PROJECT_ROOT\"; else WS=\"$(cd \"$PIXI_PROJECT_ROOT/../..\" && pwd)\"; fi; CMD=\"source /opt/ros/lyrical/setup.bash && source $WS/install/setup.bash && export RMW_IMPLEMENTATION=rmw_zenoh_cpp && ros2 launch rmf_path_server_demo visualize.launch.py\"; if [ -f /opt/ros/lyrical/setup.bash ]; then bash -c \"$CMD\"; else distrobox enter lyrical -- bash -c \"$CMD\"; fi'", description = "Launch browser visualizer (rmf_site_viz_web) and rosbridge_websocket" }
+swap_demo = { cmd = "bash -c 'if [ -f \"$PIXI_PROJECT_ROOT/install/setup.bash\" ]; then WS=\"$PIXI_PROJECT_ROOT\"; else WS=\"$(cd \"$PIXI_PROJECT_ROOT/../..\" && pwd)\"; fi; CMD=\"source /opt/ros/lyrical/setup.bash && source $WS/install/setup.bash && export RMW_IMPLEMENTATION=rmw_zenoh_cpp && ros2 launch rmf_path_server_demo demo_corridor_swap.launch.py headless:=True use_rviz:=false swap_loop:=True\"; if [ -f /opt/ros/lyrical/setup.bash ]; then bash -c \"$CMD\"; else distrobox enter lyrical -- bash -c \"$CMD\"; fi'", description = "Launch the Nav2 corridor swap demo (continuous loop)" }
+viz-desktop = { cmd = "cd /tmp && cargo run --manifest-path \"$PIXI_PROJECT_ROOT/rmf_site_viz/Cargo.toml\" -p rmf_site_viz", description = "Run native desktop rmf_site_viz" }
+build-web = { cmd = "bash \"$PIXI_PROJECT_ROOT/rmf_site_viz/scripts/build-web.sh\"", description = "Build optimized rmf_site_viz_web WASM bundle" }
+test-viz = { cmd = "cd /tmp && cargo test --manifest-path \"$PIXI_PROJECT_ROOT/rmf_site_viz/Cargo.toml\"", description = "Run rmf_site_viz unit tests" }

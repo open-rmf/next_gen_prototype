@@ -126,6 +126,20 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_ok_response(config or {})
             return
 
+        elif self.path == '/site_file':
+            site_path = spawner_node.site_file if spawner_node else ''
+            if site_path and os.path.exists(site_path):
+                with open(site_path, 'rb') as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self.send_error_response('Site file not found')
+            return
+
         elif self.path.startswith('/map'):
             map_data = spawner_node.current_map if spawner_node else None
             self.send_ok_response(map_data or {})
