@@ -17,7 +17,7 @@ use ros_env::{
     nav_msgs::msg::OccupancyGrid,
     rmf_prototype_msgs::{
         self,
-        msg::{Destination, Plan, PlanError, PlanId, Progress},
+        msg::{Destination, DestinationError, Plan, PlanError, PlanId, Progress},
     },
 };
 use std::{
@@ -42,7 +42,11 @@ pub struct PlanSuccess {
 
 pub enum PlanResult {
     Success(PlanSuccess),
-    Failure { session_id: u64, error: String },
+    Failure {
+        session_id: u64,
+        error: String,
+        goals: HashMap<String, Destination>,
+    },
 }
 
 pub struct PlanningSnapshot<P: MapfPlanner> {
@@ -95,10 +99,10 @@ impl<P: MapfPlanner> PlanningSnapshot<P> {
         ) {
             Ok(plan) => plan,
             Err(err) => {
-                // TODO(arjoc): publish an error on the {robot}/destination/errors
                 return Some(PlanResult::Failure {
                     session_id: self.session_id,
-                    error: format!("{:?}", err),
+                    error: err.to_string(),
+                    goals: self.goals,
                 });
             }
         };
@@ -138,6 +142,7 @@ pub struct PlanServer<P: MapfPlanner> {
     pub pending_replans: HashSet<String>,
     pub planner: Arc<P>,
     pub plan_publishers: HashMap<String, rclrs::Publisher<Plan>>,
+    pub destination_error_publishers: HashMap<String, rclrs::Publisher<DestinationError>>,
     pub plan_receiver: std::sync::Mutex<std::sync::mpsc::Receiver<PlanResult>>,
     pub plan_sender: std::sync::mpsc::Sender<PlanResult>,
     pub is_planning: bool,
@@ -198,6 +203,7 @@ impl<P: MapfPlanner> PlanServer<P> {
             pending_replans: HashSet::new(),
             planner: Arc::new(planner),
             plan_publishers: HashMap::new(),
+            destination_error_publishers: HashMap::new(),
             plan_sender,
             plan_receiver: std::sync::Mutex::new(plan_receiver),
             is_planning: false,
@@ -487,23 +493,12 @@ impl<P: MapfPlanner> PlanServer<P> {
                         }
                     }
                 }
-                PlanResult::Failure { session_id, error } => {
-                    // TODO(arjoc): Publish error message
-                    if Some(session_id) != self.current_planning_session {
-                        continue;
-                    }
-                    self.is_planning = false;
-                    self.current_cancellation = None;
-                    self.current_planning_session = None;
-                    let committed: HashSet<String> = self
-                        .pending_replans
-                        .iter()
-                        .filter(|robot_id| self.is_executing_action(robot_id))
-                        .cloned()
-                        .collect();
-                    self.pending_replans = committed;
-
-                    rclrs::log_error!(self.node.logger(), "Background planner failed: {}", error);
+                PlanResult::Failure {
+                    session_id,
+                    error,
+                    goals,
+                } => {
+                    self.handle_plan_failure(session_id, error, goals);
                 }
             }
         }
@@ -521,6 +516,91 @@ impl<P: MapfPlanner> PlanServer<P> {
             }
         });
     }
+
+    fn handle_plan_failure(
+        &mut self,
+        session_id: u64,
+        error: String,
+        failed_goals: HashMap<String, Destination>,
+    ) {
+        if Some(session_id) != self.current_planning_session {
+            return;
+        }
+        self.is_planning = false;
+        self.current_cancellation = None;
+        self.current_planning_session = None;
+
+        for (robot_id, error_msg) in collect_plan_failure_errors(
+            &self.active_destinations,
+            &mut self.pending_replans,
+            failed_goals,
+            &error,
+        ) {
+            let publisher = match self.destination_error_publishers.entry(robot_id.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let topic = format!("{}/destination/error", robot_id);
+                    match self.node.create_publisher::<DestinationError>(
+                        topic.as_str().transient_local().reliable(),
+                    ) {
+                        Ok(pub_) => entry.insert(pub_),
+                        Err(err) => {
+                            rclrs::log_error!(
+                                self.node.logger(),
+                                "Failed to create destination error publisher for {}: {:?}",
+                                robot_id,
+                                err
+                            );
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            if let Err(err) = publisher.publish(&error_msg) {
+                rclrs::log_error!(
+                    self.node.logger(),
+                    "Failed to publish destination error for {}: {:?}",
+                    robot_id,
+                    err
+                );
+            }
+        }
+
+        rclrs::log_error!(self.node.logger(), "Background planner failed: {}", error);
+    }
+}
+
+/// Builds `DestinationError` messages for active sessions in `failed_goals` and
+/// removes only those reported robots from `pending_replans`, keeping robots
+/// that were excluded from the failed snapshot (such as action-executing robots)
+/// or received a newer destination session queued for the next replan.
+fn collect_plan_failure_errors(
+    active_destinations: &HashMap<String, Destination>,
+    pending_replans: &mut HashSet<String>,
+    failed_goals: HashMap<String, Destination>,
+    error: &str,
+) -> Vec<(String, DestinationError)> {
+    failed_goals
+        .into_iter()
+        .filter(|(robot_id, destination)| {
+            active_destinations
+                .get(robot_id)
+                .is_some_and(|active| active.session.uuid == destination.session.uuid)
+        })
+        .map(|(robot_id, destination)| {
+            pending_replans.remove(&robot_id);
+            let error_msg = DestinationError {
+                error: rmf_prototype_msgs::msg::Error {
+                    code: DestinationError::CODE_UNREACHABLE,
+                    message: error.to_string(),
+                    parameters: String::new(),
+                },
+                session: destination.session,
+            };
+            (robot_id, error_msg)
+        })
+        .collect()
 }
 
 pub struct RobotPathConnections<P: MapfPlanner> {
@@ -629,9 +709,39 @@ pub fn start_path_server_with_site_file<P: MapfPlanner + 'static>(
                     robot_id
                 );
 
+                let destination_error_topic = robot_id.to_string() + "/destination/error";
+
+                // Create the destination error publisher eagerly on discovery so
+                // volatile subscribers do not miss the first planning failure.
+                match server.node.create_publisher::<DestinationError>(
+                    destination_error_topic
+                        .as_str()
+                        .transient_local()
+                        .reliable(),
+                ) {
+                    Ok(error_pub) => {
+                        let register_id = robot_id.to_string();
+                        let _ = server.destinations_worker.run(
+                            move |dest_server: &mut PlanServer<P>| {
+                                dest_server
+                                    .destination_error_publishers
+                                    .entry(register_id)
+                                    .or_insert(error_pub);
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        rclrs::log_error!(
+                            server.node.logger(),
+                            "Failed to create destination error publisher for {}: {:?}",
+                            robot_id,
+                            err
+                        );
+                    }
+                }
+
                 let robot_id_clone = robot_id.to_string();
                 let destination_topic = robot_id.to_string() + "/destination";
-                let progress_topic = robot_id.to_string() + "/plan/progress";
 
                 // Create the subscription on the destinations_worker thread context!
                 let destination_sub = match server
@@ -656,6 +766,7 @@ pub fn start_path_server_with_site_file<P: MapfPlanner + 'static>(
                 };
 
                 let robot_id_clone2 = robot_id.to_string();
+                let progress_topic = robot_id.to_string() + "/plan/progress";
                 let progress_sub = match server
                     .destinations_worker
                     .create_subscription::<Progress, _>(
@@ -715,6 +826,12 @@ pub fn start_path_server_with_site_file<P: MapfPlanner + 'static>(
         |server: &mut DiscoveryServer<P>, robot_id: &str| {
             if server.active_robots.remove(robot_id).is_some() {
                 rclrs::log!(server.node.logger(), "Participant left: {}", robot_id);
+                let leave_id = robot_id.to_string();
+                let _ = server
+                    .destinations_worker
+                    .run(move |dest_server: &mut PlanServer<P>| {
+                        dest_server.destination_error_publishers.remove(&leave_id);
+                    });
             }
         },
     )?;
@@ -727,4 +844,132 @@ pub fn start_path_server_with_site_file<P: MapfPlanner + 'static>(
         discovery_subscription,
         map_subscription,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    struct FailingPlanner {
+        message: &'static str,
+    }
+
+    impl MapfPlanner for FailingPlanner {
+        fn plan(
+            &self,
+            _starts: &HashMap<String, Progress>,
+            _goals: &HashMap<String, Destination>,
+            _footprints: &HashMap<String, Arc<dyn mapf_post::shape::Shape>>,
+            _robot_ids: &[String],
+            _map: &Map,
+            _cancellation: Arc<AtomicBool>,
+        ) -> Result<Vec<Vec<Isometry2<f32>>>, Box<dyn std::error::Error>> {
+            Err(Box::<dyn std::error::Error>::from(self.message))
+        }
+    }
+
+    fn destination_with_session(seed: u8) -> Destination {
+        let mut dest = Destination::default();
+        dest.session.uuid = [seed; 16];
+        dest
+    }
+
+    fn make_snapshot<P: MapfPlanner>(
+        planner: P,
+        session_id: u64,
+        goals: HashMap<String, Destination>,
+        cancelled: bool,
+    ) -> PlanningSnapshot<P> {
+        let robot_ids: Vec<String> = goals.keys().cloned().collect();
+        let starts: HashMap<String, Progress> = robot_ids
+            .iter()
+            .map(|id| (id.clone(), Progress::default()))
+            .collect();
+        PlanningSnapshot {
+            session_id,
+            planner: Arc::new(planner),
+            starts,
+            goals,
+            robot_ids,
+            footprints: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            map: Map::default(),
+            plan_registry: PlanRegistry::default(),
+            cancellation: Arc::new(AtomicBool::new(cancelled)),
+        }
+    }
+
+    #[test]
+    fn snapshot_replan_returns_failure_with_goals_and_display_error() {
+        let mut goals = HashMap::new();
+        goals.insert("robot_a".to_string(), destination_with_session(1));
+        let snapshot = make_snapshot(
+            FailingPlanner {
+                message: "PIBT failed to solve",
+            },
+            7,
+            goals,
+            false,
+        );
+
+        match snapshot.replan() {
+            Some(PlanResult::Failure {
+                session_id,
+                error,
+                goals,
+            }) => {
+                assert_eq!(session_id, 7);
+                assert_eq!(error, "PIBT failed to solve");
+                assert_eq!(goals.get("robot_a").unwrap().session.uuid, [1; 16]);
+            }
+            _ => panic!("expected PlanResult::Failure"),
+        }
+    }
+
+    #[test]
+    fn snapshot_replan_returns_none_when_cancelled() {
+        let mut goals = HashMap::new();
+        goals.insert("robot_a".to_string(), destination_with_session(1));
+        let snapshot = make_snapshot(
+            FailingPlanner {
+                message: "should not run",
+            },
+            3,
+            goals,
+            true,
+        );
+
+        assert!(snapshot.replan().is_none());
+    }
+
+    #[test]
+    fn collect_plan_failure_errors_reports_active_and_preserves_other_pending() {
+        let mut active = HashMap::new();
+        active.insert("robot_a".to_string(), destination_with_session(1));
+        active.insert("robot_b".to_string(), destination_with_session(9));
+        active.insert("robot_c".to_string(), destination_with_session(3));
+
+        let mut pending = HashSet::from([
+            "robot_a".to_string(),
+            "robot_b".to_string(),
+            "robot_c".to_string(),
+        ]);
+
+        let mut failed = HashMap::new();
+        failed.insert("robot_a".to_string(), destination_with_session(1));
+        // Superseded session for robot_b; robot_c was excluded from this snapshot.
+        failed.insert("robot_b".to_string(), destination_with_session(2));
+
+        let errors =
+            collect_plan_failure_errors(&active, &mut pending, failed, "PIBT failed to solve");
+        assert_eq!(errors.len(), 1);
+        let (robot_id, msg) = &errors[0];
+        assert_eq!(robot_id, "robot_a");
+        assert_eq!(msg.error.code, DestinationError::CODE_UNREACHABLE);
+        assert_eq!(msg.error.message, "PIBT failed to solve");
+        assert_eq!(msg.session.uuid, [1; 16]);
+        assert!(!pending.contains("robot_a"));
+        assert!(pending.contains("robot_b"));
+        assert!(pending.contains("robot_c"));
+    }
 }

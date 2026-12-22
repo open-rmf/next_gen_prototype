@@ -367,6 +367,25 @@ pub fn shortest_angular_distance(a: f32, b: f32) -> f32 {
 /// Monotonically tracks `reached_waypoint` along the active `Plan` and `SafeZone`,
 /// using floating-point `progress` as a rough non-decreasing estimate between
 /// waypoint indices.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub struct ProgressTrackerConfig {
+    pub max_segment_lookahead: usize,
+    pub max_cross_track_dist: f32,
+    pub waypoint_pass_tolerance: f32,
+    pub default_max_step_dist: f32,
+}
+
+impl Default for ProgressTrackerConfig {
+    fn default() -> Self {
+        Self {
+            max_segment_lookahead: ProgressTracker::MAX_SEGMENT_LOOKAHEAD,
+            max_cross_track_dist: ProgressTracker::MAX_CROSS_TRACK_DIST,
+            waypoint_pass_tolerance: ProgressTracker::WAYPOINT_PASS_TOLERANCE,
+            default_max_step_dist: ProgressTracker::DEFAULT_MAX_STEP_DIST,
+        }
+    }
+}
+
 #[derive(Component, Debug, Clone)]
 pub struct ProgressTracker {
     pub plan_id: Option<PlanId>,
@@ -383,6 +402,7 @@ pub struct ProgressTracker {
     pub target_yaw: Option<f32>,
     pub target_yaw_tolerance: f32,
     pub max_step_dist: f32,
+    pub config: ProgressTrackerConfig,
     last_confirmed_pose: Option<(f32, f32, f32)>,
     pending_jump_pose: Option<(f32, f32, f32)>,
     pending_plan_recompute: bool,
@@ -410,6 +430,7 @@ impl Default for ProgressTracker {
             target_yaw: None,
             target_yaw_tolerance: std::f32::consts::PI,
             max_step_dist: Self::DEFAULT_MAX_STEP_DIST,
+            config: ProgressTrackerConfig::default(),
             last_confirmed_pose: None,
             pending_jump_pose: None,
             pending_plan_recompute: false,
@@ -452,14 +473,54 @@ impl ProgressTracker {
 
     pub fn clear(&mut self) {
         let max_step_dist = self.max_step_dist;
+        let config = self.config;
         let dock_registry = std::mem::take(&mut self.dock_registry);
         let docked_at = self.docked_at.take();
         *self = Self {
             max_step_dist,
+            config,
             dock_registry,
             docked_at,
             ..Self::default()
         };
+    }
+
+    pub fn with_config(mut self, config: ProgressTrackerConfig) -> Self {
+        if config.max_segment_lookahead > 0 {
+            self.config.max_segment_lookahead = config.max_segment_lookahead;
+        }
+        if config.max_cross_track_dist.is_finite() && config.max_cross_track_dist > 0.0 {
+            self.config.max_cross_track_dist = config.max_cross_track_dist;
+        }
+        if config.waypoint_pass_tolerance.is_finite() && config.waypoint_pass_tolerance > 0.0 {
+            self.config.waypoint_pass_tolerance = config.waypoint_pass_tolerance;
+        }
+        if config.default_max_step_dist.is_finite() && config.default_max_step_dist > 0.0 {
+            self.config.default_max_step_dist = config.default_max_step_dist;
+            self.max_step_dist = config.default_max_step_dist;
+        }
+        self
+    }
+
+    pub fn with_segment_lookahead(mut self, max_segment_lookahead: usize) -> Self {
+        if max_segment_lookahead > 0 {
+            self.config.max_segment_lookahead = max_segment_lookahead;
+        }
+        self
+    }
+
+    pub fn with_cross_track_dist(mut self, max_cross_track_dist: f32) -> Self {
+        if max_cross_track_dist.is_finite() && max_cross_track_dist > 0.0 {
+            self.config.max_cross_track_dist = max_cross_track_dist;
+        }
+        self
+    }
+
+    pub fn with_waypoint_pass_tolerance(mut self, waypoint_pass_tolerance: f32) -> Self {
+        if waypoint_pass_tolerance.is_finite() && waypoint_pass_tolerance > 0.0 {
+            self.config.waypoint_pass_tolerance = waypoint_pass_tolerance;
+        }
+        self
     }
 
     pub fn with_max_step_distance(mut self, max_step_dist: f32) -> Self {
@@ -961,9 +1022,11 @@ impl ProgressTracker {
                 let seg_len_sq = dx * dx + dy * dy;
                 let start_prog = self.index_progress(self.start_waypoint);
                 let pre_final_cap = (self.target_progress - 1e-3).max(start_prog);
-                let max_cross_track = self.target_tolerance.max(Self::MAX_CROSS_TRACK_DIST);
+                let max_cross_track = self.target_tolerance.max(self.config.max_cross_track_dist);
                 let max_cross_track_sq = max_cross_track * max_cross_track;
-                let pass_tol = self.target_tolerance.max(Self::WAYPOINT_PASS_TOLERANCE);
+                let pass_tol = self
+                    .target_tolerance
+                    .max(self.config.waypoint_pass_tolerance);
                 let pass_tol_sq = pass_tol * pass_tol;
 
                 if pos_reached && !ori_reached {
@@ -1002,7 +1065,7 @@ impl ProgressTracker {
                                     rx,
                                     ry,
                                     pass_tol_sq,
-                                    Some(Self::MAX_SEGMENT_LOOKAHEAD),
+                                    Some(self.config.max_segment_lookahead),
                                 )
                             })
                             .or_else(|| {
@@ -1257,7 +1320,58 @@ impl Plugin for SafeZoneSubscriptionPlugin {
             })
             .unwrap_or_default();
 
+        let tracker_config = app
+            .world()
+            .get_resource::<RclrsNode>()
+            .map(|node| {
+                let mut cfg = ProgressTrackerConfig::default();
+                if let Ok(p) = node
+                    .declare_parameter("progress_max_segment_lookahead")
+                    .default(cfg.max_segment_lookahead as i64)
+                    .mandatory()
+                {
+                    if let Ok(v) = usize::try_from(p.get()) {
+                        if v > 0 {
+                            cfg.max_segment_lookahead = v;
+                        }
+                    }
+                }
+                if let Ok(p) = node
+                    .declare_parameter("progress_max_cross_track_dist")
+                    .default(cfg.max_cross_track_dist as f64)
+                    .mandatory()
+                {
+                    let v = p.get() as f32;
+                    if v.is_finite() && v > 0.0 {
+                        cfg.max_cross_track_dist = v;
+                    }
+                }
+                if let Ok(p) = node
+                    .declare_parameter("progress_waypoint_pass_tolerance")
+                    .default(cfg.waypoint_pass_tolerance as f64)
+                    .mandatory()
+                {
+                    let v = p.get() as f32;
+                    if v.is_finite() && v > 0.0 {
+                        cfg.waypoint_pass_tolerance = v;
+                    }
+                }
+                if let Ok(p) = node
+                    .declare_parameter("progress_max_step_dist")
+                    .default(cfg.default_max_step_dist as f64)
+                    .mandatory()
+                {
+                    let v = p.get() as f32;
+                    if v.is_finite() && v > 0.0 {
+                        cfg.default_max_step_dist = v;
+                    }
+                }
+                cfg
+            })
+            .unwrap_or_default();
+
         app.insert_resource(dock_registry)
+            .insert_resource(tracker_config)
             .add_systems(PreUpdate, update_incremental_target.in_set(SafeZoneSystems))
             .add_observer(create_safe_zone_subscriber)
             .add_observer(create_plan_subscriber)
@@ -1339,6 +1453,7 @@ fn create_progress_publisher(
     agents: Query<&Nav2Agent>,
     node: Res<RclrsNode>,
     dock_registry: Option<Res<DockRegistry>>,
+    tracker_config: Option<Res<ProgressTrackerConfig>>,
 ) {
     let e = trigger.target();
     let Ok(agent_name) = agents.get(e).map(|agent| agent.name.clone()) else {
@@ -1347,12 +1462,13 @@ fn create_progress_publisher(
     let topic = agent_name + "/plan/progress";
     let publisher = Arc::new(RosPublisher::<Progress>::new_transient_local(&node, topic));
     let registry = dock_registry.map(|r| (*r).clone()).unwrap_or_default();
+    let cfg = tracker_config.map(|c| *c).unwrap_or_default();
     commands.entity(e).insert((
         ProgressPublisher {
             publisher: Arc::clone(&publisher),
         },
         LatestProgress::default(),
-        ProgressTracker::with_dock_registry(registry),
+        ProgressTracker::with_dock_registry(registry).with_config(cfg),
     ));
 }
 
@@ -2981,5 +3097,30 @@ mod tests {
             "Detour at y=0.75 past wp 1 must keep progress < 1.0, got {}",
             d2.progress
         );
+    }
+
+    #[test]
+    fn test_progress_tracker_custom_config_and_clear() {
+        let custom = ProgressTrackerConfig {
+            max_segment_lookahead: 6,
+            max_cross_track_dist: 2.25,
+            waypoint_pass_tolerance: 0.75,
+            default_max_step_dist: 3.0,
+        };
+        let mut tracker = ProgressTracker::default().with_config(custom);
+        assert_eq!(tracker.config, custom);
+        assert!((tracker.max_step_dist - 3.0).abs() < 1e-6);
+
+        // Invalid values must not overwrite valid configuration.
+        tracker = tracker
+            .with_segment_lookahead(0)
+            .with_cross_track_dist(-1.0)
+            .with_waypoint_pass_tolerance(f32::NAN);
+        assert_eq!(tracker.config, custom);
+
+        // clear() must preserve custom tuning configuration.
+        tracker.clear();
+        assert_eq!(tracker.config, custom);
+        assert!((tracker.max_step_dist - 3.0).abs() < 1e-6);
     }
 }

@@ -6,6 +6,10 @@ Cargo.lock
 *.pyc
 mock_sim_logs/
 .pixi/
+.cargo/
+build/
+install/
+log/
 rmf_site_viz/external/
 rmf_site_viz/target/
 rmf_site_viz/web/*.wasm
