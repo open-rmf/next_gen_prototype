@@ -62,6 +62,11 @@ ros-lyrical-tf2-ros-py = "*"
 ros-lyrical-nav2-costmap-2d = "*"
 ros-lyrical-nav2-msgs = "*"
 
+[target.linux.dependencies]
+# Native Linux libraries required to compile Bevy desktop visualizer (rmf_site_viz)
+libudev = "*"
+alsa-lib = "*"
+
 [target.linux.activation.env]
 # Prevent colcon-powershell (priority 300 > sh priority 200) from taking over
 # command environment generation on Linux hosts where pwsh and PSModulePath are
@@ -69,6 +74,9 @@ ros-lyrical-nav2-msgs = "*"
 # not generate local_setup.ps1, causing AMENT_PREFIX_PATH to omit built overlay
 # packages and breaking ros-env discovery.
 COLCON_EXTENSION_BLOCKLIST = "colcon_core.shell.powershell"
+# Use the system git CLI for Cargo git dependencies so SSH insteadOf / credential
+# helpers work instead of failing inside Cargo's bundled libgit2.
+CARGO_NET_GIT_FETCH_WITH_CLI = "true"
 
 [pypi-dependencies]
 colcon-ros-cargo = ">=0.2.0"

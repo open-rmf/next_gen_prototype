@@ -42,33 +42,35 @@ const SAFE_ZONE_BORDER_PX: i32 = 3;
 const SAFE_ZONE_FILL_ALPHA: u8 = 70;
 const SAFE_ZONE_OUTLINE_ALPHA: u8 = 245;
 
-// Distinct high-contrast RGB hues per robot so adjacent Voronoi SafeZones are
-// immediately distinguishable in multi-robot views.
-const SAFE_ZONE_PALETTE: [[u8; 3]; 6] = [
-    [0, 230, 118],  // emerald green
-    [0, 196, 255],  // cyan blue
-    [255, 171, 0],  // amber
-    [234, 88, 255], // magenta
-    [255, 92, 92],  // coral red
-    [174, 234, 0],  // lime
-];
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV1A_PRIME: u64 = 0x00000100000001b3;
 
+fn hash_robot_name(robot_name: &str) -> u64 {
+    let mut hash = FNV1A_OFFSET_BASIS;
+    for byte in robot_name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    // SplitMix64 finalizer so similar names (e.g. robot0, robot1) spread evenly across hues.
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d049bb133111eb);
+    hash ^ (hash >> 31)
+}
+
+// Deterministic pseudo-random vivid color per robot name so large fleets get
+// distinct SafeZone hues without flickering across updates.
 fn safe_zone_colors_for_robot(robot_name: &str) -> ([u8; 4], [u8; 4]) {
-    let idx = robot_name
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect::<String>()
-        .parse::<usize>()
-        .unwrap_or_else(|_| {
-            robot_name.bytes().fold(0usize, |acc, b| {
-                acc.wrapping_mul(31).wrapping_add(b as usize)
-            })
-        });
-    let [r, g, b] = SAFE_ZONE_PALETTE[idx % SAFE_ZONE_PALETTE.len()];
+    let hash = hash_robot_name(robot_name);
+    let hue = ((hash & 0xFFFF) as f32 / 65536.0) * 360.0;
+    let saturation = 0.78 + (((hash >> 16) & 0xFF) as f32 / 255.0) * 0.20;
+    let lightness = 0.48 + (((hash >> 24) & 0xFF) as f32 / 255.0) * 0.14;
+
+    let srgba = Srgba::from(Hsla::hsl(hue, saturation, lightness));
+    let r = (srgba.red.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (srgba.green.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (srgba.blue.clamp(0.0, 1.0) * 255.0).round() as u8;
     (
         [r, g, b, SAFE_ZONE_FILL_ALPHA],
         [r, g, b, SAFE_ZONE_OUTLINE_ALPHA],
@@ -103,6 +105,8 @@ impl LiveStreamHandler for LiveEventSafeZone {
     ) {
         let topic_name = format!("/{}/plan/safe_zone", robot_name);
 
+        let (fill_rgba, outline_rgba) = safe_zone_colors_for_robot(&robot_name);
+
         let task = async move {
             if let Ok(safezone_sub) = client
                 .subscribe_transient_local::<SafeZone>(&topic_name)
@@ -116,7 +120,6 @@ impl LiveStreamHandler for LiveEventSafeZone {
                     |safezone_msg| {
                         let size_x = safezone_msg.costmap.metadata.size_x;
                         let size_y = safezone_msg.costmap.metadata.size_y;
-                        let (fill_rgba, outline_rgba) = safe_zone_colors_for_robot(&robot_name);
                         // Convert costmap array to image metadata
                         let (image_size, rgba_data) = convert_costmap_to_texture(
                             size_x,
@@ -471,12 +474,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn distinct_colors_for_numbered_robots() {
+    fn distinct_colors_for_many_robots_and_stable_per_robot() {
         let (fill0, outline0) = safe_zone_colors_for_robot("robot0");
+        let (fill0_again, outline0_again) = safe_zone_colors_for_robot("robot0");
         let (fill1, outline1) = safe_zone_colors_for_robot("robot1");
+        assert_eq!(fill0, fill0_again);
+        assert_eq!(outline0, outline0_again);
         assert_ne!(fill0, fill1);
+        assert_eq!(fill0[3], SAFE_ZONE_FILL_ALPHA);
         assert_eq!(outline0[3], SAFE_ZONE_OUTLINE_ALPHA);
         assert_eq!(outline1[3], SAFE_ZONE_OUTLINE_ALPHA);
+
+        let unique_rgb: std::collections::HashSet<[u8; 3]> = (0..100)
+            .map(|i| {
+                let (fill, _) = safe_zone_colors_for_robot(&format!("robot{i}"));
+                [fill[0], fill[1], fill[2]]
+            })
+            .collect();
+        assert!(
+            unique_rgb.len() >= 95,
+            "expected >= 95 unique RGB colors for 100 robots, got {}",
+            unique_rgb.len()
+        );
     }
 
     #[test]
