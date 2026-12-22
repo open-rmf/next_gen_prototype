@@ -504,6 +504,22 @@ canvas.addEventListener('mouseleave', () => {
   hoveredRobotName = null;
 });
 
+function hasGoalOverlap(robot, gridPos) {
+  const robotRadius = robot.radius || config.default_radius || 0.49;
+  return robots.some(r => {
+    if (r.name === robot.name) {
+      return false;
+    }
+    const minDist = robotRadius + (r.radius || config.default_radius || 0.49);
+    const overlapsStart = systemMode === 'setup' &&
+      r.start_x != null && r.start_y != null &&
+      Math.hypot(r.start_x - gridPos.x, r.start_y - gridPos.y) < minDist;
+    const overlapsGoal = r.goal_x != null && r.goal_y != null &&
+      Math.hypot(r.goal_x - gridPos.x, r.goal_y - gridPos.y) < minDist;
+    return overlapsStart || overlapsGoal;
+  });
+}
+
 canvas.addEventListener('click', (e) => {
   if (!isConnected) {
     alert('Connecting/Not connected to spawner web server! Please wait.');
@@ -550,55 +566,45 @@ canvas.addEventListener('click', (e) => {
   } 
   else if (interactionMode === 'set-goal') {
     const robot = robots.find(r => r.name === selectedRobotName);
-    if (robot) {
-      if (!config.use_destination_server) {
-        // Goal is strictly checked to prevent overlaying on active poses or other goals
-        const cellOccupied = robots.some(r => 
-          (r.name !== robot.name) && 
-          (
-            (systemMode === 'setup' && r.start_x === gridPos.x && r.start_y === gridPos.y) || 
-            (r.goal_x === gridPos.x && r.goal_y === gridPos.y)
-          )
-        );
-        
-        if (cellOccupied) {
-          alert('This grid coordinate is already occupied by another active goal!');
-          return;
-        }
-      }
+    if (!robot) {
+      return;
+    }
 
-      if (config.use_destination_server) {
-        if (!robot.goals) {
-          robot.goals = [];
-        }
-        // A live re-selection starts a new set of goal alternatives.
-        if (pendingGoalReset) {
-          robot.goals = [];
-          robot.active_goal_x = undefined;
-          robot.active_goal_y = undefined;
-          pendingGoalReset = false;
-        }
-        if (robot.goals.some(g => g.x === gridPos.x && g.y === gridPos.y)) {
-          alert('This goal is already added for this robot!');
-          return;
-        }
-        robot.goals.push({x: gridPos.x, y: gridPos.y});
-        robot.status = systemMode === 'live' ? 'Planning' : 'Pending';
-        
-        sendGoalRequest(robot);
-        updateRobotListUI();
-      } else {
-        robot.goal_x = gridPos.x;
-        robot.goal_y = gridPos.y;
-        robot.status = systemMode === 'live' ? 'Planning' : 'Pending';
-        
-        sendGoalRequest(robot);
-
-        selectedRobotName = null;
-        interactionMode = 'normal';
-        showInstruction(null);
-        updateRobotListUI();
+    if (config.use_destination_server) {
+      if (!robot.goals) {
+        robot.goals = [];
       }
+      // A live re-selection starts a new set of goal alternatives.
+      if (pendingGoalReset) {
+        robot.goals = [];
+        robot.active_goal_x = undefined;
+        robot.active_goal_y = undefined;
+        pendingGoalReset = false;
+      }
+      if (robot.goals.some(g => g.x === gridPos.x && g.y === gridPos.y)) {
+        alert('This goal is already added for this robot!');
+        return;
+      }
+      robot.goals.push({x: gridPos.x, y: gridPos.y});
+      robot.status = systemMode === 'live' ? 'Planning' : 'Pending';
+      
+      sendGoalRequest(robot);
+      updateRobotListUI();
+    } else {
+      if (hasGoalOverlap(robot, gridPos)) {
+        alert('This goal overlaps with another robot\'s position or goal!');
+        return;
+      }
+      robot.goal_x = gridPos.x;
+      robot.goal_y = gridPos.y;
+      robot.status = systemMode === 'live' ? 'Planning' : 'Pending';
+      
+      sendGoalRequest(robot);
+
+      selectedRobotName = null;
+      interactionMode = 'normal';
+      showInstruction(null);
+      updateRobotListUI();
     }
   } 
   else {
@@ -1275,9 +1281,10 @@ function drawGrid() {
     if (config.use_destination_server) {
       const goals = r.goals || [];
       goals.forEach((g, idx) => {
-        const isChosen = r.active_goal_x !== undefined && r.active_goal_y !== undefined &&
-                         r.active_goal_x === g.x && r.active_goal_y === g.y;
-        const hasChosenAny = r.active_goal_x !== undefined && r.active_goal_y !== undefined;
+        const hasChosenAny = r.active_goal_x != null && r.active_goal_y != null;
+        const isChosen = hasChosenAny &&
+                         Math.fround(r.active_goal_x) === Math.fround(g.x) &&
+                         Math.fround(r.active_goal_y) === Math.fround(g.y);
         
         const pix = toPixel(g.x, g.y);
         
