@@ -107,6 +107,18 @@
         "157": { "anchors": [17, 47], "graphs": { "Only": [100] } }
       },
       "locations": {
+        "198": {
+          "anchor": 24,
+          "name": "parking_north",
+          "tags": ["ParkingSpot"],
+          "graphs": "All"
+        },
+        "199": {
+          "anchor": 44,
+          "name": "parking_south",
+          "tags": ["ParkingSpot"],
+          "graphs": "All"
+        },
         "200": {
           "anchor": 10,
           "name": "parking_west",
@@ -156,6 +168,80 @@
           "graphs": "All"
         }
       }
+    }
+  },
+  "scenarios": {
+    "400": {
+      "instances": {
+        "301": {
+          "pose": {
+            "trans": [-2.0, 0.0, 0.0],
+            "rot": { "yaw": { "deg": 0.0 } }
+          },
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "302": {
+          "pose": {
+            "trans": [5.0, 0.0, 0.0],
+            "rot": { "yaw": { "deg": 180.0 } }
+          },
+          "inclusion": "Included",
+          "on_level": 1
+        }
+      },
+      "name": "Default Scenario",
+      "parent_scenario": null
+    }
+  },
+  "model_descriptions": {
+    "300": {
+      "name": "TinyRobot",
+      "source": {
+        "Search": "Open-RMF/TinyRobot"
+      }
+    }
+  },
+  "robots": {
+    "300": {
+      "properties": {
+        "Collision": {
+          "config": {
+            "offset": [0.0, 0.0],
+            "radius": 0.285
+          },
+          "kind": "Circle Collision"
+        },
+        "Mobility": {
+          "config": {
+            "bidirectional": true,
+            "rotation_center_offset": [0.0, 0.0],
+            "rotational_speed": 0.6,
+            "translational_speed": 0.5
+          },
+          "kind": "Differential Drive"
+        }
+      }
+    }
+  },
+  "model_instances": {
+    "301": {
+      "parent": 1,
+      "name": "robot0",
+      "pose": {
+        "trans": [-2.0, 0.0, 0.0],
+        "rot": { "yaw": { "deg": 0.0 } }
+      },
+      "description": 300
+    },
+    "302": {
+      "parent": 1,
+      "name": "robot1",
+      "pose": {
+        "trans": [5.0, 0.0, 0.0],
+        "rot": { "yaw": { "deg": 180.0 } }
+      },
+      "description": 300
     }
   }
 }
