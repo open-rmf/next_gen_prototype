@@ -23,7 +23,6 @@ use crate::{
     plan_registry::{ExecutionSnapshot, PlanRegistry},
 };
 use mapf_post::{
-    mapf_post,
     na::{Isometry2, Vector2},
     spatial_allocation::{CurrentPosition, Grid2D},
     SemanticPlan, SemanticWaypoint,
@@ -737,13 +736,8 @@ impl PlanExecutor {
                 cached
             }
             _ => {
-                let mut snapshot = self.plan_registry.get_mapf_snapshot();
-                for traj in &mut snapshot.mapf_result.trajectories {
-                    for pose in &mut traj.poses {
-                        pose.translation.vector -= origin_offset;
-                    }
-                }
-                let semantic_plan = mapf_post(&snapshot.mapf_result);
+                let (snapshot, semantic_plan) =
+                    self.plan_registry.build_semantic_snapshot(origin_offset);
                 #[cfg(test)]
                 {
                     self.semantic_plan_rebuilds += 1;

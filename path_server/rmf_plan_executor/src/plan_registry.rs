@@ -15,7 +15,7 @@
 use mapf_post::{
     na::{Isometry2, Vector2},
     shape::{Ball, Shape},
-    MapfResult, Trajectory,
+    MapfResult, SemanticPlan, SemanticWaypoint, Trajectory,
 };
 use ros_env::rmf_prototype_msgs::msg::{Plan, PlanId};
 use std::{
@@ -159,6 +159,7 @@ impl PlanRegistry {
 
     /// Recursively resolves `(arrival_time, departure_time)` for `(robot, wp_idx)`
     /// via DFS over sequential plan edges and cross-plan `departure_blockers`.
+    #[cfg(test)]
     fn resolve_waypoint(
         &self,
         robot: &str,
@@ -208,6 +209,7 @@ impl PlanRegistry {
         (arrival, departure)
     }
 
+    #[cfg(test)]
     pub(crate) fn get_mapf_snapshot(&self) -> ExecutionSnapshot {
         let mut memo: HashMap<(String, usize), (usize, usize)> = HashMap::new();
         let mut visiting: HashSet<(String, usize)> = HashSet::new();
@@ -282,6 +284,118 @@ impl PlanRegistry {
             included_robots,
             waypoint_arrival_times,
         }
+    }
+
+    /// Reconstructs an [`ExecutionSnapshot`] and [`SemanticPlan`] directly from
+    /// active plans and their serialized `departure_blockers` in O(V + E),
+    /// avoiding geometric `mapf_post` sweep-line recomputation.
+    pub(crate) fn build_semantic_snapshot(
+        &self,
+        origin_offset: Vector2<f32>,
+    ) -> (ExecutionSnapshot, SemanticPlan) {
+        let mut trajectories_by_robot: BTreeMap<String, Vec<Isometry2<f32>>> = BTreeMap::new();
+        let mut waypoint_arrival_times: HashMap<(String, usize), usize> = HashMap::new();
+
+        for (robot, plan) in &self.active_plans {
+            if plan.waypoints.is_empty() {
+                continue;
+            }
+            let poses = plan
+                .waypoints
+                .iter()
+                .enumerate()
+                .map(|(wp_idx, wp)| {
+                    waypoint_arrival_times.insert((robot.clone(), wp_idx), wp_idx);
+                    Isometry2::new(
+                        Vector2::new(
+                            wp.position[0] - origin_offset.x,
+                            wp.position[1] - origin_offset.y,
+                        ),
+                        0.0,
+                    )
+                })
+                .collect();
+            trajectories_by_robot.insert(robot.clone(), poses);
+        }
+
+        for (robot, maybe_pos) in &self.inactive_robots {
+            if !trajectories_by_robot.contains_key(robot) {
+                if let Some(pos) =
+                    (*maybe_pos).or_else(|| self.latest_positions.get(robot).copied())
+                {
+                    let shifted = Isometry2::new(
+                        pos.translation.vector - origin_offset,
+                        pos.rotation.angle(),
+                    );
+                    trajectories_by_robot.insert(robot.clone(), vec![shifted]);
+                }
+            }
+        }
+
+        let mut trajectories = Vec::with_capacity(trajectories_by_robot.len());
+        let mut footprints = Vec::with_capacity(trajectories_by_robot.len());
+        let mut included_robots = Vec::with_capacity(trajectories_by_robot.len());
+        let mut trajectory_lengths = Vec::with_capacity(trajectories_by_robot.len());
+        let mut robot_to_agent: HashMap<String, usize> =
+            HashMap::with_capacity(trajectories_by_robot.len());
+
+        for (robot, poses) in trajectories_by_robot {
+            let agent_idx = included_robots.len();
+            let radius = self.robot_radii.get(&robot).copied().unwrap_or(0.5);
+            trajectory_lengths.push(poses.len());
+            robot_to_agent.insert(robot.clone(), agent_idx);
+            included_robots.push(robot);
+            trajectories.push(Trajectory { poses });
+            footprints.push(Arc::new(Ball::new(radius)) as Arc<dyn Shape>);
+        }
+
+        let mut dependencies: Vec<(SemanticWaypoint, SemanticWaypoint)> = Vec::new();
+        for (robot, plan) in &self.active_plans {
+            let Some(&agent_idx) = robot_to_agent.get(robot) else {
+                continue;
+            };
+            for (wp_idx, wp) in plan.waypoints.iter().enumerate() {
+                for blocker in &wp.departure_blockers {
+                    let Some(&blocker_agent_idx) = robot_to_agent.get(&blocker.name) else {
+                        continue;
+                    };
+                    if let Some(blocker_plan) = self.active_plans.get(&blocker.name) {
+                        if blocker_plan.plan_id == blocker.plan_id
+                            && !blocker_plan.waypoints.is_empty()
+                        {
+                            let req_wp = Self::required_waypoint_index(
+                                blocker_plan,
+                                blocker.required_progress,
+                            );
+                            if req_wp > 0 {
+                                dependencies.push((
+                                    SemanticWaypoint {
+                                        agent: agent_idx,
+                                        trajectory_index: wp_idx,
+                                    },
+                                    SemanticWaypoint {
+                                        agent: blocker_agent_idx,
+                                        trajectory_index: req_wp - 1,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let semantic_plan = SemanticPlan::from_dependencies(&trajectory_lengths, &dependencies);
+        let snapshot = ExecutionSnapshot {
+            mapf_result: MapfResult {
+                trajectories,
+                footprints,
+                discretization_timestep: 1.0,
+            },
+            included_robots,
+            waypoint_arrival_times,
+        };
+        (snapshot, semantic_plan)
     }
 }
 
