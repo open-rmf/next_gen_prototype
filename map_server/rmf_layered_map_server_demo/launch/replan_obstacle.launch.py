@@ -32,7 +32,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'scenario',
             default_value='simple',
-            choices=['simple', 'warehouse'],
+            choices=['simple', 'warehouse', 'parallel'],
             description='Replanning environment to launch.',
         ),
         OpaqueFunction(function=_launch_scenario),

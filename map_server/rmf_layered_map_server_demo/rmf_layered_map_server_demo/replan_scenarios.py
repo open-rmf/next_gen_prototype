@@ -44,6 +44,7 @@ class ReplanScenario:
     bar_name: str
     bar_center: tuple[float, float]
     bar_size: tuple[float, float, float]
+    spawn_in_gazebo: bool = True
 
 
 SIMPLE_SCENARIO = ReplanScenario(
@@ -76,10 +77,27 @@ WAREHOUSE_SCENARIO = ReplanScenario(
     bar_size=(15.0, 0.5, 1.0),
 )
 
+PARALLEL_SCENARIO = ReplanScenario(
+    name='parallel',
+    map_name='single_room',
+    world_name='single_room',
+    robots=(
+        RobotLayout('robot0', (-1.0, -5.0, pi / 2.0), (-1.0, 5.0)),
+        RobotLayout('robot1', (1.0, -5.0, pi / 2.0), (1.0, 5.0)),
+    ),
+    scan_radius=4.0,
+    ttl_sec=60.0,
+    bar_name='parallel_replan_bar',
+    bar_center=(1.0, -1.5),
+    bar_size=(0.7, 0.5, 1.0),
+    spawn_in_gazebo=False,
+)
+
 
 SCENARIOS = {
     SIMPLE_SCENARIO.name: SIMPLE_SCENARIO,
     WAREHOUSE_SCENARIO.name: WAREHOUSE_SCENARIO,
+    PARALLEL_SCENARIO.name: PARALLEL_SCENARIO,
 }
 
 

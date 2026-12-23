@@ -453,6 +453,14 @@ class ReplanObstacleDemo(Node):
             return
 
         if self.state == 'waiting_to_spawn' and now >= self.spawn_at:
+            if not self.scenario.spawn_in_gazebo:
+                self.bar_spawned = True
+                self.state = 'waiting_for_replan'
+                self.get_logger().info(
+                    f'Obstacle already present in Gazebo at '
+                    f'{self.scenario.bar_center}'
+                )
+                return
             if self.next_spawn_attempt is not None and now < self.next_spawn_attempt:
                 return
             try:

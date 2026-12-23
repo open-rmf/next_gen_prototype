@@ -23,7 +23,7 @@ from launch.actions import (
     RegisterEventHandler,
     TimerAction,
 )
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
@@ -49,9 +49,14 @@ def generate_replan_launch_description(scenario_name):
     demo_share = get_package_share_directory('rmf_layered_map_server_demo')
     nav2_share = get_package_share_directory('sp_demo_nav2_bringup')
 
-    if scenario_name == 'simple':
+    if scenario_config.map_name == 'single_room':
         default_map = os.path.join(demo_share, 'maps', 'single_room.yaml')
-        default_world = os.path.join(demo_share, 'worlds', 'single_room.sdf')
+        world_filename = (
+            'single_room_parallel.sdf'
+            if scenario_name == 'parallel'
+            else 'single_room.sdf'
+        )
+        default_world = os.path.join(demo_share, 'worlds', world_filename)
     else:
         default_map = os.path.join(nav2_share, 'maps', 'warehouse.yaml')
         default_world = os.path.join(
@@ -66,10 +71,14 @@ def generate_replan_launch_description(scenario_name):
     params_file = LaunchConfiguration('params_file')
     use_nav2_rviz = LaunchConfiguration('use_nav2_rviz')
     use_global_rviz = LaunchConfiguration('use_global_rviz')
+    headless = LaunchConfiguration('headless')
     spawn_delay_sec = LaunchConfiguration('spawn_delay_sec')
     scenario_timeout_sec = LaunchConfiguration('scenario_timeout_sec')
     ttl_sec = LaunchConfiguration('ttl_sec')
     self_filter_radius = LaunchConfiguration('self_filter_radius')
+    grid_subdivision = LaunchConfiguration('grid_subdivision')
+    blur_radius = LaunchConfiguration('blur_radius')
+    use_layered_map = LaunchConfiguration('use_layered_map')
     demo_params_file = RewrittenYaml(
         source_file=params_file,
         param_rewrites={
@@ -123,6 +132,11 @@ def generate_replan_launch_description(scenario_name):
             description='Whether to open the combined map and plan view.',
         ),
         DeclareLaunchArgument(
+            'headless',
+            default_value='False',
+            description='Run Gazebo headless without GUI.',
+        ),
+        DeclareLaunchArgument(
             'spawn_delay_sec',
             default_value='1.0',
             description='Delay between initial plans and obstacle spawn.',
@@ -142,6 +156,28 @@ def generate_replan_launch_description(scenario_name):
             default_value='0.22',
             description='Radius excluded from each robot scan.',
         ),
+        DeclareLaunchArgument(
+            'grid_subdivision',
+            default_value='1',
+            description='Subdivision factor applied to /map cells for SafeZone allocation.',
+        ),
+        DeclareLaunchArgument(
+            'blur_radius',
+            default_value='14.0',
+            description=(
+                'Footprint dilation / blur radius in subdivided grid cells '
+                'for SafeZone allocation (14.0 on a 0.1m map gives 1.4m half-width).'
+            ),
+        ),
+        DeclareLaunchArgument(
+            'use_layered_map',
+            default_value='True',
+            description=(
+                'When True, run rmf_layered_map_server with live scan updates '
+                '(global replan). When False, serve the static map_server on /map '
+                'so Nav2 detours locally inside its SafeZone without global replan.'
+            ),
+        ),
     ]
 
     nav2_simulation = ExecuteProcess(
@@ -155,6 +191,7 @@ def generate_replan_launch_description(scenario_name):
             ['world:=', world_file],
             ['params_file:=', demo_params_file],
             ['use_rviz:=', use_nav2_rviz],
+            ['headless:=', headless],
             'use_navigation:=True',
             'staged_startup:=True',
         ],
@@ -162,10 +199,34 @@ def generate_replan_launch_description(scenario_name):
     )
 
     layered_map_server = Node(
+        condition=IfCondition(use_layered_map),
         package='rmf_layered_map_server',
         executable='rmf_layered_map_server',
         output='screen',
         remappings=[('/map/static', '/robot0/inner/map')],
+    )
+    static_map_server = Node(
+        condition=UnlessCondition(use_layered_map),
+        package='nav2_map_server',
+        executable='map_server',
+        name='map_server',
+        output='screen',
+        parameters=[
+            {'yaml_filename': map_file},
+            {'use_sim_time': True},
+        ],
+    )
+    static_map_lifecycle = Node(
+        condition=UnlessCondition(use_layered_map),
+        package='nav2_lifecycle_manager',
+        executable='lifecycle_manager',
+        name='lifecycle_manager_map',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'autostart': True,
+            'node_names': ['map_server'],
+        }],
     )
     region_visualizer = Node(
         condition=IfCondition(use_global_rviz),
@@ -185,6 +246,7 @@ def generate_replan_launch_description(scenario_name):
     )
     observation_nodes = [
         Node(
+            condition=IfCondition(use_layered_map),
             package='rmf_layered_map_server_demo',
             executable='scan_region_publisher',
             namespace=f'{robot.name}/inner',
@@ -224,12 +286,24 @@ def generate_replan_launch_description(scenario_name):
         executable='rmf_plan_executor',
         name='rmf_plan_executor',
         output='both',
+        parameters=[{
+            'grid_subdivision': ParameterValue(grid_subdivision, value_type=int),
+            'blur_radius': ParameterValue(blur_radius, value_type=float),
+        }],
     )
     nav2_traffic = Node(
         package='rmf_nav2_traffic',
         executable='nav2_traffic',
         name='nav2_traffic',
         output='both',
+        arguments=[
+            '--config',
+            os.path.join(
+                get_package_share_directory('rmf_nav2_traffic'),
+                'config',
+                'config.yaml',
+            ),
+        ],
         parameters=[{'use_sim_time': True}],
     )
     path_visualizer = Node(
@@ -284,6 +358,8 @@ def generate_replan_launch_description(scenario_name):
         *declarations,
         nav2_simulation,
         layered_map_server,
+        static_map_server,
+        static_map_lifecycle,
         region_visualizer,
         source_contribution_visualizer,
         *observation_nodes,

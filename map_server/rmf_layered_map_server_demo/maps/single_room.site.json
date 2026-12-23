@@ -1,0 +1,121 @@
+{
+  "format_version": "0.1",
+  "properties": {
+    "name": "single_room"
+  },
+  "levels": {
+    "1": {
+      "properties": {
+        "name": "L1",
+        "elevation": 0.0
+      },
+      "anchors": {
+        "2": { "Translate2D": [-10.0, -8.0] },
+        "3": { "Translate2D": [10.0, -8.0] },
+        "4": { "Translate2D": [10.0, 8.0] },
+        "5": { "Translate2D": [-10.0, 8.0] },
+        "6": { "Translate2D": [-9.5, -7.5] },
+        "7": { "Translate2D": [9.5, -7.5] },
+        "8": { "Translate2D": [9.5, 7.5] },
+        "9": { "Translate2D": [-9.5, 7.5] }
+      },
+      "floors": {
+        "10": {
+          "anchors": [2, 3, 4, 5]
+        }
+      },
+      "walls": {
+        "11": { "anchors": [6, 7] },
+        "12": { "anchors": [7, 8] },
+        "13": { "anchors": [8, 9] },
+        "14": { "anchors": [9, 6] }
+      }
+    }
+  },
+  "scenarios": {
+    "200": {
+      "instances": {
+        "301": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "302": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "310": {
+          "inclusion": "Included",
+          "on_level": 1
+        }
+      },
+      "name": "Default Scenario",
+      "parent_scenario": null
+    }
+  },
+  "model_descriptions": {
+    "300": {
+      "name": "TinyRobot",
+      "source": {
+        "Search": "Open-RMF/TinyRobot"
+      }
+    },
+    "305": {
+      "name": "MetalCabinetYellow",
+      "source": {
+        "Search": "OpenRobotics/MetalCabinetYellow"
+      },
+      "is_static": true
+    }
+  },
+  "robots": {
+    "300": {
+      "properties": {
+        "Collision": {
+          "config": {
+            "offset": [0.0, 0.0],
+            "radius": 0.285
+          },
+          "kind": "Circle Collision"
+        },
+        "Mobility": {
+          "config": {
+            "bidirectional": true,
+            "rotation_center_offset": [0.0, 0.0],
+            "rotational_speed": 0.6,
+            "translational_speed": 0.5
+          },
+          "kind": "Differential Drive"
+        }
+      }
+    }
+  },
+  "model_instances": {
+    "301": {
+      "parent": 1,
+      "name": "robot0",
+      "pose": {
+        "trans": [-1.0, -5.0, 0.0],
+        "rot": { "yaw": { "deg": 90.0 } }
+      },
+      "description": 300
+    },
+    "302": {
+      "parent": 1,
+      "name": "robot1",
+      "pose": {
+        "trans": [1.0, -5.0, 0.0],
+        "rot": { "yaw": { "deg": 90.0 } }
+      },
+      "description": 300
+    },
+    "310": {
+      "parent": 1,
+      "name": "obstacle_cabinet",
+      "pose": {
+        "trans": [1.0, -1.5, 0.0],
+        "rot": { "yaw": { "deg": 0.0 } }
+      },
+      "description": 305
+    }
+  }
+}

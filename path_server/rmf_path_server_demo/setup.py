@@ -61,6 +61,7 @@ setup(
                 'corridor_swap_demo = '
                 'rmf_path_server_demo.corridor_swap_demo:main'
             ),
+            'fleet_swap_demo = rmf_path_server_demo.fleet_swap_demo:main',
         ],
     },
 )
