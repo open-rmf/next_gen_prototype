@@ -811,6 +811,110 @@ impl PlanRegistry {
 
         (plans, mapf_result, traffic_dependencies)
     }
+
+    /// Checks the combined execution dependency graph (`new_plans` overlaid onto
+    /// retained `active_plans`) for directed cycles across intra-robot progression
+    /// (Type-1) and inter-robot `departure_blockers` (Type-2) edges.
+    pub fn detect_dependency_cycle(&self, new_plans: &HashMap<String, Plan>) -> Result<(), String> {
+        let mut combined: BTreeMap<&str, &Plan> = BTreeMap::new();
+        for (name, plan) in &self.active_plans {
+            combined.insert(name.as_str(), plan);
+        }
+        for (name, plan) in new_plans {
+            combined.insert(name.as_str(), plan);
+        }
+
+        let entries: Vec<(&str, &Plan)> = combined.into_iter().collect();
+        let name_to_idx: HashMap<&str, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, &(name, _))| (name, idx))
+            .collect();
+
+        let mut offsets = Vec::with_capacity(entries.len() + 1);
+        offsets.push(0usize);
+        for &(_, plan) in &entries {
+            offsets.push(offsets.last().copied().unwrap_or(0) + plan.waypoints.len());
+        }
+        let total_nodes = *offsets.last().unwrap_or(&0);
+        if total_nodes == 0 {
+            return Ok(());
+        }
+
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+        let mut labels: Vec<String> = Vec::with_capacity(total_nodes);
+        for (r_idx, &(name, plan)) in entries.iter().enumerate() {
+            let base = offsets[r_idx];
+            for wp_idx in 0..plan.waypoints.len() {
+                labels.push(format!("{name}@wp{wp_idx}"));
+                if wp_idx == 0 {
+                    continue;
+                }
+                let node = base + wp_idx;
+                adj[node].push(base + wp_idx - 1);
+                for blocker in &plan.waypoints[wp_idx - 1].departure_blockers {
+                    let Some(&b_idx) = name_to_idx.get(blocker.name.as_str()) else {
+                        continue;
+                    };
+                    let b_plan = entries[b_idx].1;
+                    if b_plan.plan_id != blocker.plan_id || b_plan.waypoints.is_empty() {
+                        continue;
+                    }
+                    let req_wp = Self::required_waypoint_index(b_plan, blocker.required_progress);
+                    adj[node].push(offsets[b_idx] + req_wp);
+                }
+            }
+        }
+
+        find_directed_cycle(&adj, &labels)
+    }
+}
+
+fn find_directed_cycle(adj: &[Vec<usize>], labels: &[String]) -> Result<(), String> {
+    let mut state = vec![0u8; adj.len()]; // 0=unvisited, 1=visiting, 2=done
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut path: Vec<usize> = Vec::new();
+
+    for start in 0..adj.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        stack.push((start, 0));
+        path.push(start);
+
+        while let Some((u, next_edge)) = stack.last_mut() {
+            let u = *u;
+            if *next_edge >= adj[u].len() {
+                state[u] = 2;
+                stack.pop();
+                path.pop();
+                continue;
+            }
+            let v = adj[u][*next_edge];
+            *next_edge += 1;
+
+            if state[v] == 1 {
+                let cycle_start = path.iter().position(|&n| n == v).unwrap_or(0);
+                let mut chain: Vec<&str> = path[cycle_start..]
+                    .iter()
+                    .map(|&n| labels[n].as_str())
+                    .collect();
+                chain.push(labels[v].as_str());
+                return Err(format!(
+                    "Traffic dependency cycle detected after mapf_post: {}",
+                    chain.join(" -> ")
+                ));
+            }
+            if state[v] == 0 {
+                state[v] = 1;
+                stack.push((v, 0));
+                path.push(v);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1247,5 +1351,55 @@ mod tests {
         let expected_diag = (2.0f32).atan2(-2.0f32);
         assert!((ori_2.orientation_radians - expected_diag).abs() < 1e-5);
         assert!((ori_2.tolerance_radians - std::f32::consts::PI).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_detect_dependency_cycle_catches_four_robot_rotation() {
+        let registry = PlanRegistry::new();
+        let robot_ids: Vec<String> = (0..4).map(|i| format!("robot_{i}")).collect();
+        let mut footprints: HashMap<String, Arc<dyn Shape>> = HashMap::new();
+        let mut goals = HashMap::new();
+        for (i, id) in robot_ids.iter().enumerate() {
+            footprints.insert(id.clone(), Arc::new(Ball::new(0.49)));
+            goals.insert(id.clone(), make_destination((i + 1) as u8));
+        }
+
+        // Simultaneous 2x2 clockwise rotation: each robot moves into the next robot's cell at t=0->1.
+        let basic_plan = vec![
+            make_poses(&[[0.0, 0.0], [0.0, 1.0]]),
+            make_poses(&[[0.0, 1.0], [1.0, 1.0]]),
+            make_poses(&[[1.0, 1.0], [1.0, 0.0]]),
+            make_poses(&[[1.0, 0.0], [0.0, 0.0]]),
+        ];
+
+        let (plans, _, _) =
+            registry.build_session_plans(&basic_plan, &goals, &robot_ids, &footprints, 1.0);
+        let err = registry
+            .detect_dependency_cycle(&plans)
+            .expect_err("4-robot simultaneous rotation must be rejected as cyclic");
+        assert!(
+            err.contains("Traffic dependency cycle"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_detect_dependency_cycle_accepts_acyclic_following() {
+        let registry = PlanRegistry::new();
+        let robot_ids = vec!["robot_1".to_string(), "robot_2".to_string()];
+        let mut footprints: HashMap<String, Arc<dyn Shape>> = HashMap::new();
+        footprints.insert("robot_1".to_string(), Arc::new(Ball::new(0.49)));
+        footprints.insert("robot_2".to_string(), Arc::new(Ball::new(0.49)));
+        let mut goals = HashMap::new();
+        goals.insert("robot_1".to_string(), make_destination(1));
+        goals.insert("robot_2".to_string(), make_destination(2));
+
+        let basic_plan = vec![
+            make_poses(&[[1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]),
+            make_poses(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]),
+        ];
+        let (plans, _, _) =
+            registry.build_session_plans(&basic_plan, &goals, &robot_ids, &footprints, 1.0);
+        assert!(registry.detect_dependency_cycle(&plans).is_ok());
     }
 }

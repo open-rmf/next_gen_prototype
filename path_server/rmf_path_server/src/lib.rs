@@ -119,6 +119,14 @@ impl<P: MapfPlanner> PlanningSnapshot<P> {
             1.0,
         );
 
+        if let Err(cycle_error) = self.plan_registry.detect_dependency_cycle(&plans) {
+            return Some(PlanResult::Failure {
+                session_id: self.session_id,
+                error: cycle_error,
+                goals: self.goals,
+            });
+        }
+
         if self.cancellation.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
