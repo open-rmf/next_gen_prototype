@@ -61,6 +61,7 @@ setup(
                 'corridor_swap_demo = '
                 'rmf_path_server_demo.corridor_swap_demo:main'
             ),
+            'viz_web_server = rmf_path_server_demo.viz_web_server:main',
         ],
     },
 )
