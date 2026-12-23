@@ -18,6 +18,27 @@ use ros_env::nav_msgs::msg::OccupancyGrid;
 use ros_env::rmf_prototype_msgs::msg::{Plan, PlanError, PlanRelease, Progress, SafeZone};
 use std::collections::HashMap;
 
+#[derive(PartialEq)]
+struct SafeZoneSignature {
+    plan_id: ros_env::rmf_prototype_msgs::msg::PlanId,
+    target_waypoint: Vec<u64>,
+    size_x: u32,
+    size_y: u32,
+    data: Vec<u8>,
+}
+
+impl SafeZoneSignature {
+    fn from_safe_zone(sz: &SafeZone) -> Self {
+        Self {
+            plan_id: sz.id.plan_id.clone(),
+            target_waypoint: sz.target_waypoint.to_vec(),
+            size_x: sz.costmap.metadata.size_x,
+            size_y: sz.costmap.metadata.size_y,
+            data: sz.costmap.data.clone(),
+        }
+    }
+}
+
 pub struct PlanExecutorRosNode {
     pub node: Node,
     pub executor: PlanExecutor,
@@ -25,6 +46,7 @@ pub struct PlanExecutorRosNode {
     pub safezone_publishers: HashMap<String, rclrs::Publisher<SafeZone>>,
     pub plan_error_publishers: HashMap<String, rclrs::Publisher<PlanError>>,
     last_published_plan_release: HashMap<String, PlanRelease>,
+    last_published_safe_zone: HashMap<String, SafeZoneSignature>,
 }
 
 impl PlanExecutorRosNode {
@@ -44,6 +66,7 @@ impl PlanExecutorRosNode {
             safezone_publishers: HashMap::new(),
             plan_error_publishers: HashMap::new(),
             last_published_plan_release: HashMap::new(),
+            last_published_safe_zone: HashMap::new(),
         }
     }
 
@@ -69,6 +92,7 @@ impl PlanExecutorRosNode {
             self.safezone_publishers.remove(robot_id);
             self.plan_error_publishers.remove(robot_id);
             self.last_published_plan_release.remove(robot_id);
+            self.last_published_safe_zone.remove(robot_id);
         }
     }
 
@@ -89,6 +113,7 @@ impl PlanExecutorRosNode {
 
         if self.executor.handle_plan(robot_id, msg) {
             self.last_published_plan_release.remove(robot_id);
+            self.last_published_safe_zone.remove(robot_id);
             if let Some(cached_progress) = self.executor.cached_progress(robot_id) {
                 self.handle_progress(robot_id, cached_progress);
             }
@@ -191,6 +216,11 @@ impl PlanExecutorRosNode {
     }
 
     fn publish_safe_zone(&mut self, robot_id: &str, safe_zone: SafeZone) {
+        let signature = SafeZoneSignature::from_safe_zone(&safe_zone);
+        if self.last_published_safe_zone.get(robot_id) == Some(&signature) {
+            return;
+        }
+
         let publisher = match self.safezone_publishers.entry(robot_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -211,11 +241,15 @@ impl PlanExecutorRosNode {
             }
         };
 
-        if let Err(err) = publisher.publish(safe_zone) {
-            rclrs::log_warn!(
+        match publisher.publish(safe_zone) {
+            Ok(_) => {
+                self.last_published_safe_zone
+                    .insert(robot_id.to_string(), signature);
+            }
+            Err(err) => rclrs::log_warn!(
                 self.node.logger(),
                 "Failed to publish safe_zone for {robot_id}: {err:?}"
-            );
+            ),
         }
     }
 
@@ -348,9 +382,9 @@ mod tests {
     }
 
     #[test]
-    fn ros_node_deduplicates_unchanged_plan_releases() {
+    fn ros_node_deduplicates_unchanged_plan_releases_and_safe_zones() {
         use rclrs::{IntoPrimitiveOptions, SpinOptions};
-        use ros_env::rmf_prototype_msgs::msg::PlanRelease;
+        use ros_env::rmf_prototype_msgs::msg::{PlanRelease, SafeZone};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
 
@@ -374,6 +408,17 @@ mod tests {
             )
             .unwrap();
 
+        let received_sz: Arc<Mutex<Vec<SafeZone>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_sz_cb = Arc::clone(&received_sz);
+        let _sz_sub = listener
+            .create_subscription::<SafeZone, _>(
+                "robot_1/plan/safe_zone".transient_local().reliable(),
+                move |msg: SafeZone| {
+                    received_sz_cb.lock().unwrap().push(msg);
+                },
+            )
+            .unwrap();
+
         let mut ros_node = PlanExecutorRosNode::new(node);
         ros_node.handle_robot_added("robot_1", 0.4);
 
@@ -392,13 +437,15 @@ mod tests {
         progress.pose.pose.position.y = 0.0;
 
         ros_node.handle_plan("robot_1", plan.clone());
-        // Send 5 identical progress ticks; only 1 PlanRelease should be published
+        // Send 5 identical progress ticks; only 1 PlanRelease and 1 SafeZone should be published
         for _ in 0..5 {
             ros_node.handle_progress("robot_1", progress.clone());
         }
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && received.lock().unwrap().is_empty() {
+        while Instant::now() < deadline
+            && (received.lock().unwrap().is_empty() || received_sz.lock().unwrap().is_empty())
+        {
             executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
         }
         // Spin briefly to ensure no duplicate messages are in flight
@@ -407,15 +454,19 @@ mod tests {
         }
         assert_eq!(received.lock().unwrap().len(), 1);
         assert_eq!(received.lock().unwrap()[0].waypoint_id, 1);
+        assert_eq!(received_sz.lock().unwrap().len(), 1);
+        assert_eq!(received_sz.lock().unwrap()[0].id.plan_id.plan_version, 1);
 
-        // Sending a new plan version should publish a new PlanRelease once (not twice)
+        // Sending a new plan version should publish a new PlanRelease and SafeZone once (not twice)
         plan.plan_id.plan_version = 2;
         progress.plan_id = plan.plan_id.clone();
         ros_node.handle_plan("robot_1", plan.clone());
         ros_node.handle_progress("robot_1", progress.clone());
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && received.lock().unwrap().len() < 2 {
+        while Instant::now() < deadline
+            && (received.lock().unwrap().len() < 2 || received_sz.lock().unwrap().len() < 2)
+        {
             executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
         }
         // Spin briefly to verify the follow-up handle_progress did not emit a duplicate
@@ -424,14 +475,20 @@ mod tests {
         }
         assert_eq!(received.lock().unwrap().len(), 2);
         assert_eq!(received.lock().unwrap()[1].plan_id.plan_version, 2);
+        assert_eq!(received_sz.lock().unwrap().len(), 2);
+        assert_eq!(received_sz.lock().unwrap()[1].id.plan_id.plan_version, 2);
 
-        // Re-sending the identical v2 plan must clear last_published_plan_release and republish
+        // Re-sending the identical v2 plan must clear caches and republish
         ros_node.handle_plan("robot_1", plan);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && received.lock().unwrap().len() < 3 {
+        while Instant::now() < deadline
+            && (received.lock().unwrap().len() < 3 || received_sz.lock().unwrap().len() < 3)
+        {
             executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(20)));
         }
         assert_eq!(received.lock().unwrap().len(), 3);
         assert_eq!(received.lock().unwrap()[2].plan_id.plan_version, 2);
+        assert_eq!(received_sz.lock().unwrap().len(), 3);
+        assert_eq!(received_sz.lock().unwrap()[2].id.plan_id.plan_version, 2);
     }
 }
