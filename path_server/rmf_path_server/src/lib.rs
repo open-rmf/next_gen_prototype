@@ -119,6 +119,14 @@ impl<P: MapfPlanner> PlanningSnapshot<P> {
             1.0,
         );
 
+        if let Err(cycle_error) = self.plan_registry.detect_dependency_cycle(&plans) {
+            return Some(PlanResult::Failure {
+                session_id: self.session_id,
+                error: cycle_error,
+                goals: self.goals,
+            });
+        }
+
         if self.cancellation.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
@@ -936,5 +944,64 @@ mod tests {
         assert!(!pending.contains("robot_a"));
         assert!(pending.contains("robot_b"));
         assert!(pending.contains("robot_c"));
+    }
+
+    struct CyclicRotationPlanner;
+
+    impl MapfPlanner for CyclicRotationPlanner {
+        fn plan(
+            &self,
+            _starts: &HashMap<String, Progress>,
+            _goals: &HashMap<String, Destination>,
+            _footprints: &HashMap<String, Arc<dyn mapf_post::shape::Shape>>,
+            robot_ids: &[String],
+            _map: &Map,
+            _cancellation: Arc<AtomicBool>,
+        ) -> Result<Vec<Vec<Isometry2<f32>>>, Box<dyn std::error::Error>> {
+            let pose = |x: f32, y: f32| Isometry2::new(mapf_post::na::Vector2::new(x, y), 0.0);
+            let paths = robot_ids
+                .iter()
+                .map(|id| match id.as_str() {
+                    "robot_0" => vec![pose(0.0, 0.0), pose(0.0, 1.0)],
+                    "robot_1" => vec![pose(0.0, 1.0), pose(1.0, 1.0)],
+                    "robot_2" => vec![pose(1.0, 1.0), pose(1.0, 0.0)],
+                    "robot_3" => vec![pose(1.0, 0.0), pose(0.0, 0.0)],
+                    other => panic!("unexpected robot_id: {other}"),
+                })
+                .collect();
+            Ok(paths)
+        }
+    }
+
+    #[test]
+    fn snapshot_replan_rejects_cyclic_plan_from_mock_planner() {
+        let mut goals = HashMap::new();
+        let mut footprints: HashMap<String, f32> = HashMap::new();
+        for i in 0..4 {
+            let id = format!("robot_{i}");
+            goals.insert(id.clone(), destination_with_session((i + 1) as u8));
+            footprints.insert(id, 0.49);
+        }
+        let mut snapshot = make_snapshot(CyclicRotationPlanner, 42, goals, false);
+        snapshot.footprints = Arc::new(std::sync::Mutex::new(footprints));
+
+        match snapshot.replan() {
+            Some(PlanResult::Failure {
+                session_id,
+                error,
+                goals,
+            }) => {
+                assert_eq!(session_id, 42);
+                assert!(
+                    error.contains("Traffic dependency cycle"),
+                    "unexpected error: {error}"
+                );
+                assert_eq!(goals.len(), 4);
+            }
+            Some(PlanResult::Success(_)) => {
+                panic!("expected cyclic plan to fail, but replan succeeded")
+            }
+            None => panic!("expected PlanResult::Failure, got None"),
+        }
     }
 }
