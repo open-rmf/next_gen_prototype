@@ -64,7 +64,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'trace_file',
             default_value='',
-            description='Optional JSONL path to record robot trajectories for offline video rendering.',
+            description=(
+                'Optional JSONL path to record robot trajectories for '
+                'offline video rendering.'
+            ),
         ),
     ]
 
