@@ -134,6 +134,10 @@ build-core = "colcon build --packages-ignore sp_demo_nav2_bringup"
 build-release = "colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release"
 test-results = "colcon test-result --all"
 demo = "bash -c 'source install/setup.bash && ros2 launch rmf_path_server_demo demo.launch.py'"
+parallel_demo = { cmd = "bash -c 'source install/setup.bash && ros2 launch rmf_layered_map_server_demo replan_obstacle.launch.py scenario:=parallel headless:=True use_global_rviz:=False use_nav2_rviz:=False'", env = { RMW_IMPLEMENTATION = "rmw_zenoh_cpp" }, description = "Launch the two-robot parallel obstacle-reroute demo (layered map + global replan)" }
+parallel_demo_static = { cmd = "bash -c 'source install/setup.bash && ros2 launch rmf_layered_map_server_demo replan_obstacle.launch.py scenario:=parallel use_layered_map:=False headless:=True use_global_rviz:=False use_nav2_rviz:=False'", env = { RMW_IMPLEMENTATION = "rmw_zenoh_cpp" }, description = "Launch the two-robot parallel obstacle-reroute demo (static map + local Nav2 detour)" }
+parallel_demo_clear = { cmd = "bash -c 'source install/setup.bash && ros2 launch rmf_layered_map_server_demo replan_obstacle.launch.py scenario:=parallel use_layered_map:=False world:=$PIXI_PROJECT_ROOT/map_server/rmf_layered_map_server_demo/worlds/single_room.sdf headless:=True use_global_rviz:=False use_nav2_rviz:=False'", env = { RMW_IMPLEMENTATION = "rmw_zenoh_cpp" }, description = "Launch the two-robot parallel demo with no obstacle (baseline)" }
+fleet_100_demo = { cmd = "bash -c 'source install/setup.bash && ros2 launch rmf_path_server_demo demo_fleet_swap.launch.py num_robots:=100 loop:=True'", env = { RMW_IMPLEMENTATION = "rmw_zenoh_cpp" }, description = "Launch 100-robot empty-space swap demo (Python sim, no Nav2)" }
 
 [tasks._run-tests]
 args = [{ arg = "mode", default = "all" }]
