@@ -17,6 +17,7 @@ use mapf_post::{
     shape::{Ball, Shape},
     MapfResult, SemanticPlan, SemanticWaypoint, Trajectory,
 };
+use rmf_plan_utils::required_waypoint_index;
 use ros_env::{
     builtin_interfaces,
     rmf_prototype_msgs::msg::{
@@ -440,20 +441,6 @@ impl PlanRegistry {
         path
     }
 
-    fn required_waypoint_index(plan: &Plan, required_progress: f32) -> usize {
-        if plan.waypoints.is_empty() {
-            return 0;
-        }
-        if plan.waypoints.last().is_some_and(|w| w.progress > 0.0) {
-            plan.waypoints
-                .iter()
-                .position(|w| w.progress + 1e-4 >= required_progress)
-                .unwrap_or(plan.waypoints.len() - 1)
-        } else {
-            (required_progress.round().max(0.0) as usize).min(plan.waypoints.len() - 1)
-        }
-    }
-
     fn resolve_retained_waypoint(
         robot: &str,
         wp_idx: usize,
@@ -485,9 +472,10 @@ impl PlanRegistry {
                         if blocker_plan.plan_id == blocker.plan_id
                             && !blocker_plan.waypoints.is_empty()
                         {
-                            let dep_wp_idx = Self::required_waypoint_index(
-                                blocker_plan,
+                            let dep_wp_idx = required_waypoint_index(
+                                &blocker_plan.waypoints,
                                 blocker.required_progress,
+                                |w| w.progress,
                             );
                             let (blocker_arrival, _blocker_departure) =
                                 Self::resolve_retained_waypoint(

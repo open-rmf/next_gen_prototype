@@ -10,3 +10,4 @@ ros-env = "0.3"
 
 mapf_post = { git = "https://github.com/arjo129/mapf_post", rev = "ce43ac3" }
 rmf_participant_discovery = { path = "../../rmf_participant_discovery" }
+rmf_plan_utils = { path = "../rmf_plan_utils" }

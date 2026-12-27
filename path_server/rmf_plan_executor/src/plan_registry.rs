@@ -17,6 +17,7 @@ use mapf_post::{
     shape::{Ball, Shape},
     MapfResult, Trajectory,
 };
+use rmf_plan_utils::required_waypoint_index;
 use ros_env::rmf_prototype_msgs::msg::{Plan, PlanId};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -143,20 +144,6 @@ impl PlanRegistry {
         }
     }
 
-    fn required_waypoint_index(plan: &Plan, required_progress: f32) -> usize {
-        if plan.waypoints.is_empty() {
-            return 0;
-        }
-        if plan.waypoints.last().is_some_and(|w| w.progress > 0.0) {
-            plan.waypoints
-                .iter()
-                .position(|w| w.progress + 1e-4 >= required_progress)
-                .unwrap_or(plan.waypoints.len() - 1)
-        } else {
-            (required_progress.round().max(0.0) as usize).min(plan.waypoints.len() - 1)
-        }
-    }
-
     /// Recursively resolves `(arrival_time, departure_time)` for `(robot, wp_idx)`
     /// via DFS over sequential plan edges and cross-plan `departure_blockers`.
     fn resolve_waypoint(
@@ -190,9 +177,10 @@ impl PlanRegistry {
                         if blocker_plan.plan_id == blocker.plan_id
                             && !blocker_plan.waypoints.is_empty()
                         {
-                            let dep_wp_idx = Self::required_waypoint_index(
-                                blocker_plan,
+                            let dep_wp_idx = required_waypoint_index(
+                                &blocker_plan.waypoints,
                                 blocker.required_progress,
+                                |w| w.progress,
                             );
                             let (blocker_arrival, _blocker_departure) =
                                 self.resolve_waypoint(&blocker.name, dep_wp_idx, memo, visiting);
