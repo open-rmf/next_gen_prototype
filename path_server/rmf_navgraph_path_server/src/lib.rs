@@ -52,6 +52,7 @@ pub struct NavGraphCcbsConfig {
     pub max_iterations: usize,
     /// Maximum distance (m) from the nearest nav-graph vertex within which a `HINT_POINT`
     /// goal is clamped to its exact `[x, y]` coordinates when the final segment is clear.
+    /// TODO: allow per-robot snap distance overrides in a future PR.
     pub max_snap_distance: f64,
 }
 
