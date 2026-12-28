@@ -169,6 +169,16 @@ pub trait MapfPlanner: Send + Sync + 'static {
         map: &Map,
         cancellation: Arc<AtomicBool>,
     ) -> Result<Vec<Vec<Isometry2<f32>>>, Box<dyn std::error::Error>>;
+
+    /// Discretization timestep (s) between consecutive trajectory poses returned by [`plan`](Self::plan).
+    fn timestep(&self) -> f32 {
+        1.0
+    }
+
+    /// Default circular footprint radius (m) used when a robot has no explicit footprint entry.
+    fn default_footprint_radius(&self) -> f32 {
+        0.49
+    }
 }
 
 #[derive(Clone, Default)]

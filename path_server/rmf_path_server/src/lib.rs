@@ -82,9 +82,10 @@ impl<P: MapfPlanner> PlanningSnapshot<P> {
                     .collect(),
                 Err(_) => HashMap::new(),
             };
+            let default_radius = self.planner.default_footprint_radius();
             for id in &self.robot_ids {
                 map.entry(id.clone())
-                    .or_insert_with(|| Arc::new(mapf_post::shape::Ball::new(0.49)));
+                    .or_insert_with(|| Arc::new(mapf_post::shape::Ball::new(default_radius)));
             }
             map
         };
@@ -111,12 +112,13 @@ impl<P: MapfPlanner> PlanningSnapshot<P> {
             return None;
         }
 
+        let timestep = self.planner.timestep();
         let (plans, mapf_result, traffic_dependencies) = self.plan_registry.build_session_plans(
             &basic_plan,
             &self.goals,
             &self.robot_ids,
             &footprints_map,
-            1.0,
+            timestep,
         );
 
         if self.cancellation.load(std::sync::atomic::Ordering::Relaxed) {
@@ -650,6 +652,7 @@ pub fn start_path_server_with_site_file<P: MapfPlanner + 'static>(
 ) -> Result<PathServerRunning<P>, Box<dyn std::error::Error>> {
     let footprints = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let footprints_clone = Arc::clone(&footprints);
+    let default_radius = planner.default_footprint_radius();
 
     // Create the Destinations worker
     let plan_server = match site_file {
@@ -691,7 +694,7 @@ pub fn start_path_server_with_site_file<P: MapfPlanner + 'static>(
                   msg: rmf_prototype_msgs::msg::ParticipantList| {
                 if let Ok(mut map) = footprints_clone2.lock() {
                     for p in msg.participants {
-                        map.insert(p.name, 0.49);
+                        map.entry(p.name).or_insert(default_radius);
                     }
                 }
             },
