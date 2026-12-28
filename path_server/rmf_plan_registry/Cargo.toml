@@ -1,0 +1,10 @@
+[package]
+name = "rmf_plan_registry"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+mapf_post = { git = "https://github.com/arjo129/mapf_post", rev = "ce43ac3" }
+ros-env = "0.3"
+serde_json = "1.0"

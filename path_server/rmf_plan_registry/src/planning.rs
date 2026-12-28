@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::timeline::{reconstruct_poses, reconstruct_waypoint_times};
 use mapf_post::{
     na::{Isometry2, Vector2},
     shape::{Ball, Shape},
     MapfResult, SemanticPlan, SemanticWaypoint, Trajectory,
 };
-use rmf_plan_utils::required_waypoint_index;
 use ros_env::{
     builtin_interfaces,
     rmf_prototype_msgs::msg::{
@@ -26,7 +26,7 @@ use ros_env::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::Arc,
 };
@@ -441,62 +441,6 @@ impl PlanRegistry {
         path
     }
 
-    fn resolve_retained_waypoint(
-        robot: &str,
-        wp_idx: usize,
-        retained_plans: &BTreeMap<String, &Plan>,
-        memo: &mut HashMap<(String, usize), (usize, usize)>,
-        visiting: &mut HashSet<(String, usize)>,
-    ) -> (usize, usize) {
-        let key = (robot.to_string(), wp_idx);
-        if let Some(&times) = memo.get(&key) {
-            return times;
-        }
-        if !visiting.insert(key.clone()) {
-            return (0, 0);
-        }
-
-        let arrival = if wp_idx == 0 {
-            0
-        } else {
-            let (_prev_arr, prev_dep) =
-                Self::resolve_retained_waypoint(robot, wp_idx - 1, retained_plans, memo, visiting);
-            prev_dep + 1
-        };
-
-        let mut departure = arrival;
-        if let Some(plan) = retained_plans.get(robot) {
-            if let Some(wp) = plan.waypoints.get(wp_idx) {
-                for blocker in &wp.departure_blockers {
-                    if let Some(blocker_plan) = retained_plans.get(&blocker.name) {
-                        if blocker_plan.plan_id == blocker.plan_id
-                            && !blocker_plan.waypoints.is_empty()
-                        {
-                            let dep_wp_idx = required_waypoint_index(
-                                &blocker_plan.waypoints,
-                                blocker.required_progress,
-                                |w| w.progress,
-                            );
-                            let (blocker_arrival, _blocker_departure) =
-                                Self::resolve_retained_waypoint(
-                                    &blocker.name,
-                                    dep_wp_idx,
-                                    retained_plans,
-                                    memo,
-                                    visiting,
-                                );
-                            departure = departure.max(blocker_arrival);
-                        }
-                    }
-                }
-            }
-        }
-
-        visiting.remove(&key);
-        memo.insert(key, (arrival, departure));
-        (arrival, departure)
-    }
-
     /// Reconstructs the timeline of retained active plans via DFS over their
     /// `departure_blockers`, appends the newly planned cohort (`basic_plan` for
     /// `robot_ids`), and runs [`mapf_post::mapf_post`] to compute both intra-plan
@@ -521,33 +465,13 @@ impl PlanRegistry {
             .map(|(r_id, plan)| (r_id.clone(), plan))
             .collect();
 
-        let mut memo: HashMap<(String, usize), (usize, usize)> = HashMap::new();
-        let mut visiting: HashSet<(String, usize)> = HashSet::new();
-        for (robot_id, plan) in &retained_plans {
-            for wp_idx in 0..plan.waypoints.len() {
-                Self::resolve_retained_waypoint(
-                    robot_id,
-                    wp_idx,
-                    &retained_plans,
-                    &mut memo,
-                    &mut visiting,
-                );
-            }
-        }
+        let memo = reconstruct_waypoint_times(&retained_plans);
 
         for (robot_id, plan) in &retained_plans {
-            let mut poses = Vec::new();
             let mut step_to_local_wp = Vec::new();
-            for (wp_idx, wp) in plan.waypoints.iter().enumerate() {
-                let (arr, dep) = memo
-                    .get(&(robot_id.clone(), wp_idx))
-                    .copied()
-                    .unwrap_or((poses.len(), poses.len()));
-                let hold_steps = dep.saturating_sub(arr) + 1;
-                let pose = Isometry2::new(Vector2::new(wp.position[0], wp.position[1]), 0.0);
-                poses.extend(std::iter::repeat_n(pose, hold_steps));
+            let poses = reconstruct_poses(robot_id, plan, &memo, |wp_idx, _, hold_steps| {
                 step_to_local_wp.extend(std::iter::repeat_n(wp_idx, hold_steps));
-            }
+            });
             let active_end_step = poses.len().saturating_sub(1);
             collated_agents.push(CollatedAgent {
                 robot_id: robot_id.clone(),

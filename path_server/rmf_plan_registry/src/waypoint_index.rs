@@ -16,7 +16,7 @@
 ///
 /// Empty plans return zero. If the final waypoint's progress is not
 /// positive, required progress is rounded and clamped to an index.
-pub fn required_waypoint_index<T>(
+pub(crate) fn required_waypoint_index<T>(
     waypoints: &[T],
     required_progress: f32,
     progress_of: impl Fn(&T) -> f32,

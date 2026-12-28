@@ -25,7 +25,7 @@ use std::{
     sync::Arc,
 };
 
-pub mod plan_registry;
+pub use rmf_plan_registry::planning as plan_registry;
 pub mod planner;
 pub use plan_registry::{DockRegistry, KnownDock, PlanRegistry};
 pub use planner::{Map, MapfPlanner, MockPlanner, PibtPlanner};
