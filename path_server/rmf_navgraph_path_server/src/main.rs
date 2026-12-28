@@ -94,6 +94,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get()
         .max(1) as usize;
 
+    let max_snap_distance = node
+        .declare_parameter::<f64>("max_snap_distance")
+        .default(1.0)
+        .description("Max distance (m) from nearest vertex to clamp HINT_POINT goals")
+        .mandatory()?
+        .get();
+
     let filter = GuidedGraphFilter {
         level_name: (!level_name.trim().is_empty()).then_some(level_name),
         graph_id: None,
@@ -107,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         resample_dt,
         focal_weight,
         max_iterations,
+        max_snap_distance,
         ..Default::default()
     };
 

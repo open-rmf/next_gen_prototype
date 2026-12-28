@@ -279,3 +279,101 @@ fn ros2_navgraph_replans_around_action_mode_robot() -> Result<(), Box<dyn std::e
 
     Ok(())
 }
+
+#[test]
+fn ros2_navgraph_propagates_resample_dt_and_default_radius(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = isolated_context()?;
+    let mut executor = context.create_basic_executor();
+    let test_node = Arc::new(executor.create_node("test_navgraph_params_node")?);
+    let server_node = Arc::new(executor.create_node("navgraph_params_server_test")?);
+
+    let site = make_3x2_guided_site();
+    let extracted = extract_guided_graph(&site, &GuidedGraphFilter::default())?;
+    let config = NavGraphCcbsConfig {
+        default_radius: 0.30,
+        resample_dt: 0.5,
+        ..Default::default()
+    };
+    let planner = NavGraphCcbsPlanner::from_extracted(extracted, config);
+    let path_server_guard = start_path_server(Arc::clone(&server_node), planner)?;
+
+    let discovery_pub = test_node.create_publisher::<ParticipantList>(
+        "/destination/discovery".transient_local().reliable(),
+    )?;
+    let r1_progress_pub = test_node
+        .create_publisher::<Progress>("robot1/plan/progress".transient_local().reliable())?;
+    let r1_dest_pub = test_node
+        .create_publisher::<Destination>("robot1/destination".transient_local().reliable())?;
+
+    let r1_plans: Arc<Mutex<Vec<Plan>>> = Arc::new(Mutex::new(Vec::new()));
+    let r1_plans_clone = Arc::clone(&r1_plans);
+    let _r1_plan_sub = test_node.create_subscription::<Plan, _>(
+        "robot1/plan".transient_local().reliable(),
+        move |msg: Plan| {
+            r1_plans_clone.lock().unwrap().push(msg);
+        },
+    )?;
+
+    let mut discovery_msg = ParticipantList::default();
+    discovery_msg.participants.push(Participant {
+        name: "robot1".to_string(),
+        components: vec![],
+    });
+    discovery_pub.publish(&discovery_msg)?;
+
+    let mut r1_progress = Progress::default();
+    r1_progress.pose.pose.position.x = 0.0;
+    r1_progress.pose.pose.position.y = 0.0;
+    r1_progress.pose.pose.orientation.w = 1.0;
+    r1_progress.mode = Progress::MODE_IDLE;
+    r1_dest_pub.publish(&make_named_dest(7, "mid"))?;
+
+    let timeout = std::time::Duration::from_secs(5);
+    let start = std::time::Instant::now();
+    let mut plan = None;
+    while start.elapsed() < timeout {
+        r1_progress_pub.publish(&r1_progress)?;
+        executor.spin(SpinOptions::spin_once().timeout(std::time::Duration::from_millis(100)));
+        if let Some(p) = r1_plans.lock().unwrap().first().cloned() {
+            plan = Some(p);
+            break;
+        }
+    }
+    let plan = plan.expect("Timeout waiting for robot1 plan with custom resample_dt");
+    assert!(
+        plan.waypoints.len() >= 3,
+        "expected >= 3 waypoints, got {}",
+        plan.waypoints.len()
+    );
+    let dt = plan.waypoints[1].progress - plan.waypoints[0].progress;
+    assert!(
+        (dt - 0.5).abs() < 1e-4,
+        "expected Waypoint.progress step of 0.5s, got {dt}"
+    );
+
+    let observed_radius = Arc::new(Mutex::new(None));
+    let obs_clone = Arc::clone(&observed_radius);
+    let _ = path_server_guard.destinations_worker.run(move |server| {
+        if let Ok(map) = server.footprints.lock() {
+            *obs_clone.lock().unwrap() = map.get("robot1").copied();
+        }
+    });
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(2) {
+        executor.spin(SpinOptions::spin_once().timeout(std::time::Duration::from_millis(50)));
+        if observed_radius.lock().unwrap().is_some() {
+            break;
+        }
+    }
+    let radius = observed_radius
+        .lock()
+        .unwrap()
+        .expect("robot1 should have footprint radius recorded");
+    assert!(
+        (radius - 0.30).abs() < 1e-4,
+        "expected default_radius 0.30m in PlanServer.footprints, got {radius}"
+    );
+
+    Ok(())
+}

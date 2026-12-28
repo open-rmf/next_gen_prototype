@@ -25,6 +25,7 @@ use rmf_site_nav_adapter::{
         negotiation::{negotiate_graph, NegotiationAgent, NegotiationOptions},
         planner::halt::Cancellation,
     },
+    masking::segment_to_polyline_distance_sq,
     CommittedPath, ExtractedGuidedGraph, GuidedGraphFilter, OccupancyGridView,
 };
 use ros_env::rmf_prototype_msgs::msg::{Destination, Progress, Region, TargetNode};
@@ -49,6 +50,9 @@ pub struct NavGraphCcbsConfig {
     pub focal_weight: f64,
     /// Maximum number of high-level CBS iterations per negotiation group.
     pub max_iterations: usize,
+    /// Maximum distance (m) from the nearest nav-graph vertex within which a `HINT_POINT`
+    /// goal is clamped to its exact `[x, y]` coordinates when the final segment is clear.
+    pub max_snap_distance: f64,
 }
 
 impl Default for NavGraphCcbsConfig {
@@ -61,6 +65,7 @@ impl Default for NavGraphCcbsConfig {
             queue_length_limit: Some(20_000),
             focal_weight: 1.0,
             max_iterations: 1_000,
+            max_snap_distance: 1.0,
         }
     }
 }
@@ -187,6 +192,61 @@ fn yaw_from_quaternion(x: f64, y: f64, z: f64, w: f64) -> f64 {
     }
 }
 
+fn clamp_goal_pose(
+    poses: &mut Vec<Isometry2<f32>>,
+    target: [f32; 2],
+    max_snap_distance: f64,
+    robot_radius: f32,
+    grid_view: Option<&OccupancyGridView<'_>>,
+    committed: &[CommittedPath<'_>],
+) {
+    let Some(last_pose) = poses.last().copied() else {
+        return;
+    };
+    let from = [
+        last_pose.translation.vector[0],
+        last_pose.translation.vector[1],
+    ];
+    let dist = ((target[0] - from[0]) as f64).hypot((target[1] - from[1]) as f64);
+    if !max_snap_distance.is_finite()
+        || max_snap_distance < 0.0
+        || !dist.is_finite()
+        || dist > max_snap_distance
+        || dist <= 1e-6
+    {
+        return;
+    }
+
+    let hit_grid =
+        grid_view.is_some_and(|g| g.segment_hits_occupied_cell(from, target, robot_radius, &[]));
+    if hit_grid {
+        return;
+    }
+
+    let hit_committed = committed.iter().any(|c| {
+        let committed_r = if c.radius.is_finite() {
+            c.radius.max(0.0)
+        } else {
+            0.0
+        };
+        let combined_r = committed_r + robot_radius;
+        segment_to_polyline_distance_sq(from, target, c.points) <= combined_r * combined_r
+    });
+    if hit_committed {
+        return;
+    }
+
+    if dist <= 1e-3 {
+        if let Some(last_mut) = poses.last_mut() {
+            last_mut.translation.vector[0] = target[0];
+            last_mut.translation.vector[1] = target[1];
+        }
+    } else {
+        let yaw = (target[1] - from[1]).atan2(target[0] - from[0]);
+        poses.push(Isometry2::new(Vector2::new(target[0], target[1]), yaw));
+    }
+}
+
 /// Resamples a continuous `Trajectory<WaypointSE2>` at fixed `dt_secs` intervals up to
 /// `total_duration_secs`, holding at the trajectory's finish pose once complete.
 pub fn resample_trajectory(
@@ -282,6 +342,7 @@ impl MapfPlanner for NavGraphCcbsPlanner {
             data: &map.grid.data,
         });
 
+        let fallback_radius = self.default_footprint_radius();
         let committed: Vec<CommittedPath<'_>> = map
             .committed_paths
             .iter()
@@ -290,14 +351,11 @@ impl MapfPlanner for NavGraphCcbsPlanner {
                 radius: footprints
                     .get(committed_id)
                     .map(|shape| footprint_radius(shape.as_ref()) as f32)
-                    .unwrap_or(self.config.default_radius as f32),
+                    .unwrap_or(fallback_radius),
             })
             .collect();
 
-        let max_robot_radius = radii
-            .iter()
-            .copied()
-            .fold(self.config.default_radius, f64::max) as f32;
+        let max_robot_radius = radii.iter().copied().fold(0.0_f64, f64::max) as f32;
 
         let masked = self.extracted.masked_graph(
             grid_view.as_ref(),
@@ -339,31 +397,44 @@ impl MapfPlanner for NavGraphCcbsPlanner {
         let (sol_node, _arena, _name_map) = negotiate_graph(&agents, &options)
             .map_err(|err| format!("nav-graph CCBS negotiation failed: {err}"))?;
 
-        let makespan_s = (0..robot_ids.len())
-            .filter_map(|i| sol_node.proposals.get(&i))
-            .map(|p| p.meta.trajectory.finish_motion_time().as_secs_f64())
-            .fold(0.0_f64, f64::max);
-
         let mut trajectories = Vec::with_capacity(robot_ids.len());
         for (idx, id) in robot_ids.iter().enumerate() {
             let proposal = sol_node
                 .proposals
                 .get(&idx)
                 .ok_or_else(|| format!("Missing CCBS proposal for agent {id}"))?;
-            let mut poses = resample_trajectory(
-                &proposal.meta.trajectory,
-                self.config.resample_dt,
-                makespan_s,
-            )?;
-            if let Some([gx, gy]) = clamp_targets[idx] {
-                if let Some(last_pose) = poses.last_mut() {
-                    last_pose.translation.vector[0] = gx;
-                    last_pose.translation.vector[1] = gy;
-                }
+            let finish_s = proposal.meta.trajectory.finish_motion_time().as_secs_f64();
+            let mut poses =
+                resample_trajectory(&proposal.meta.trajectory, self.config.resample_dt, finish_s)?;
+            if let Some(target) = clamp_targets[idx] {
+                clamp_goal_pose(
+                    &mut poses,
+                    target,
+                    self.config.max_snap_distance,
+                    radii[idx] as f32,
+                    grid_view.as_ref(),
+                    &committed,
+                );
             }
             trajectories.push(poses);
         }
 
         Ok(trajectories)
+    }
+
+    fn timestep(&self) -> f32 {
+        if self.config.resample_dt.is_finite() && self.config.resample_dt > 0.0 {
+            self.config.resample_dt as f32
+        } else {
+            1.0
+        }
+    }
+
+    fn default_footprint_radius(&self) -> f32 {
+        if self.config.default_radius.is_finite() {
+            self.config.default_radius.max(1e-3) as f32
+        } else {
+            0.49
+        }
     }
 }

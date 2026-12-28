@@ -148,13 +148,14 @@ fn two_robots_swap_on_guided_graph_with_target_node_and_hint_point() {
         .expect("two robots should negotiate conflict-free swap on guided graph");
 
     assert_eq!(trajectories.len(), 2);
-    assert_eq!(trajectories[0].len(), trajectories[1].len());
     assert!(trajectories[0].len() >= 2);
+    assert!(trajectories[1].len() >= 2);
 
-    // Check separation at every resampled tick
-    for tick in 0..trajectories[0].len() {
-        let p0 = trajectories[0][tick].translation;
-        let p1 = trajectories[1][tick].translation;
+    // Check separation at every resampled tick (holding finished robots at their final pose)
+    let max_ticks = trajectories[0].len().max(trajectories[1].len());
+    for tick in 0..max_ticks {
+        let p0 = trajectories[0][tick.min(trajectories[0].len() - 1)].translation;
+        let p1 = trajectories[1][tick.min(trajectories[1].len() - 1)].translation;
         let dist = (p0.x - p1.x).hypot(p0.y - p1.y);
         assert!(
             dist > 0.9,
@@ -348,4 +349,174 @@ fn office_navgraph_demo_4_robot_swap() {
             goal[1]
         );
     }
+}
+
+#[test]
+fn short_robot_is_not_padded_to_longer_robot_makespan() {
+    let planner = make_planner();
+
+    // r1 moves 1 edge: (0,0) -> (4,0); r2 moves 3 edges: (0,4) -> (8,4) -> (8,0)
+    let mut starts = HashMap::new();
+    starts.insert("r1".to_string(), make_progress(0.0, 0.0));
+    starts.insert("r2".to_string(), make_progress(0.0, 4.0));
+
+    let mut goals = HashMap::new();
+    goals.insert("r1".to_string(), make_point_dest(4.0, 0.0));
+    goals.insert("r2".to_string(), make_named_dest("east"));
+
+    let trajectories = planner
+        .plan(
+            &starts,
+            &goals,
+            &HashMap::new(),
+            &["r1".to_string(), "r2".to_string()],
+            &Map::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("planning should succeed");
+
+    assert!(
+        trajectories[0].len() < trajectories[1].len(),
+        "short trajectory ({}) should not be pre-padded to longer robot makespan ({})",
+        trajectories[0].len(),
+        trajectories[1].len()
+    );
+}
+
+#[test]
+fn hint_point_clamp_skips_when_exceeding_max_snap_distance_or_blocked() {
+    let site = make_3x2_guided_site();
+    let extracted = extract_guided_graph(&site, &GuidedGraphFilter::default()).unwrap();
+    let config = NavGraphCcbsConfig {
+        max_snap_distance: 0.5,
+        ..Default::default()
+    };
+    let planner = NavGraphCcbsPlanner::from_extracted(extracted, config);
+
+    let mut starts = HashMap::new();
+    starts.insert("r1".to_string(), make_progress(0.0, 0.0));
+
+    // 1. Beyond max_snap_distance (1.0m away from (8, 0)) -> stops at vertex (8, 0)
+    let mut goals_far = HashMap::new();
+    goals_far.insert("r1".to_string(), make_point_dest(9.0, 0.0));
+    let far_traj = planner
+        .plan(
+            &starts,
+            &goals_far,
+            &HashMap::new(),
+            &["r1".to_string()],
+            &Map::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("far HINT_POINT should still plan to nearest vertex");
+    let far_end = far_traj[0].last().unwrap().translation;
+    assert!(
+        (far_end.x - 8.0).abs() < 0.05 && far_end.y.abs() < 0.05,
+        "expected un-clamped vertex (8, 0), got ({}, {})",
+        far_end.x,
+        far_end.y
+    );
+
+    // 2. Within max_snap_distance (0.4m from (8, 0)) but blocked by /map obstacle -> stops at (8, 0)
+    let mut grid = OccupancyGrid::default();
+    grid.info.resolution = 0.5;
+    grid.info.width = 24;
+    grid.info.height = 14;
+    grid.info.origin.position.x = -1.0;
+    grid.info.origin.position.y = -1.0;
+    grid.data = vec![0; 24 * 14];
+    // Cell covering x in [8.5, 9.0), y in [0.0, 0.5) -> cx=19, cy=2 (blocks (8.4, 0.0) with 0.49m radius)
+    grid.data[2 * 24 + 19] = 100;
+    let map = Map {
+        grid,
+        committed_paths: Vec::new(),
+    };
+    let mut goals_blocked = HashMap::new();
+    goals_blocked.insert("r1".to_string(), make_point_dest(8.4, 0.0));
+    let blocked_traj = planner
+        .plan(
+            &starts,
+            &goals_blocked,
+            &HashMap::new(),
+            &["r1".to_string()],
+            &map,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("blocked HINT_POINT should fall back to nearest vertex");
+    let blocked_end = blocked_traj[0].last().unwrap().translation;
+    assert!(
+        (blocked_end.x - 8.0).abs() < 0.05 && blocked_end.y.abs() < 0.05,
+        "expected un-clamped vertex (8, 0) when obstacle blocks clamp, got ({}, {})",
+        blocked_end.x,
+        blocked_end.y
+    );
+
+    // 3. Within max_snap_distance (0.4m from (8, 0)) but blocked by committed robot -> stops at (8, 0)
+    // Placed at (9.1, 0.0): clear of vertex (8, 0) (1.1m > 0.98m) but blocks clamp to (8.4, 0.0) (0.7m <= 0.98m)
+    let mut committed_map = Map::default();
+    committed_map
+        .committed_paths
+        .push(("other_bot".to_string(), vec![[9.1, 0.0]]));
+    let committed_traj = planner
+        .plan(
+            &starts,
+            &goals_blocked,
+            &HashMap::new(),
+            &["r1".to_string()],
+            &committed_map,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("committed-blocked HINT_POINT should fall back to nearest vertex");
+    let committed_end = committed_traj[0].last().unwrap().translation;
+    assert!(
+        (committed_end.x - 8.0).abs() < 0.05 && committed_end.y.abs() < 0.05,
+        "expected un-clamped vertex (8, 0) when committed robot blocks clamp, got ({}, {})",
+        committed_end.x,
+        committed_end.y
+    );
+}
+
+#[test]
+fn planner_reports_configured_timestep_and_default_footprint_radius() {
+    let site = make_3x2_guided_site();
+    let extracted = extract_guided_graph(&site, &GuidedGraphFilter::default()).unwrap();
+    let config = NavGraphCcbsConfig {
+        default_radius: 0.30,
+        resample_dt: 0.5,
+        ..Default::default()
+    };
+    let planner = NavGraphCcbsPlanner::from_extracted(extracted.clone(), config);
+    assert!((planner.timestep() - 0.5).abs() < 1e-6);
+    assert!((planner.default_footprint_radius() - 0.30).abs() < 1e-6);
+
+    for bad_dt in [0.0, -1.0, f64::NAN] {
+        let p = NavGraphCcbsPlanner::from_extracted(
+            extracted.clone(),
+            NavGraphCcbsConfig {
+                resample_dt: bad_dt,
+                ..Default::default()
+            },
+        );
+        assert!((p.timestep() - 1.0).abs() < 1e-6);
+    }
+
+    for small_r in [0.0, -1.0] {
+        let p = NavGraphCcbsPlanner::from_extracted(
+            extracted.clone(),
+            NavGraphCcbsConfig {
+                default_radius: small_r,
+                ..Default::default()
+            },
+        );
+        assert!((p.default_footprint_radius() - 1e-3).abs() < 1e-6);
+    }
+
+    let nan_r = NavGraphCcbsPlanner::from_extracted(
+        extracted,
+        NavGraphCcbsConfig {
+            default_radius: f64::NAN,
+            ..Default::default()
+        },
+    );
+    assert!((nan_r.default_footprint_radius() - 0.49).abs() < 1e-6);
 }
