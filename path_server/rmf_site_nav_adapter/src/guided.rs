@@ -39,7 +39,9 @@ pub struct GuidedLaneEdge {
 
 impl SpeedLimiter for GuidedLaneEdge {
     fn speed_limit(&self) -> Option<f64> {
-        self.speed_limit.map(|s| s as f64)
+        self.speed_limit
+            .map(|s| s as f64)
+            .filter(|s| s.is_finite() && *s > 0.0)
     }
 }
 

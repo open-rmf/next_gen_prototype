@@ -276,3 +276,24 @@ fn load_site_json_with_extra_process_fields_succeeds() {
     assert_eq!(extracted.graph.vertices.len(), 2);
     assert!(extracted.find_location("station_1").is_some());
 }
+
+#[test]
+fn guided_lane_edge_filters_invalid_speed_limits() {
+    use rmf_site_nav_adapter::mapf::motion::SpeedLimiter;
+    use rmf_site_nav_adapter::rmf_site_format::OrientationConstraint;
+    use rmf_site_nav_adapter::GuidedLaneEdge;
+
+    let make_edge = |speed_limit| GuidedLaneEdge {
+        lane_id: 1,
+        speed_limit,
+        orientation_constraint: OrientationConstraint::None,
+        is_reverse: false,
+    };
+
+    assert_eq!(make_edge(None).speed_limit(), None);
+    assert_eq!(make_edge(Some(0.0)).speed_limit(), None);
+    assert_eq!(make_edge(Some(-1.5)).speed_limit(), None);
+    assert_eq!(make_edge(Some(f32::NAN)).speed_limit(), None);
+    assert_eq!(make_edge(Some(f32::INFINITY)).speed_limit(), None);
+    assert_eq!(make_edge(Some(1.25)).speed_limit(), Some(1.25));
+}
