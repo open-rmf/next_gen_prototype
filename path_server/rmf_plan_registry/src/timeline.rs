@@ -72,8 +72,7 @@ fn resolve_waypoint<P: Borrow<Plan>>(
             for blocker in &wp.departure_blockers {
                 if let Some(blocker_plan) = plans.get(&blocker.name) {
                     let blocker_plan: &Plan = blocker_plan.borrow();
-                    if blocker_plan.plan_id == blocker.plan_id
-                        && !blocker_plan.waypoints.is_empty()
+                    if blocker_plan.plan_id == blocker.plan_id && !blocker_plan.waypoints.is_empty()
                     {
                         let dep_wp_idx = required_waypoint_index(
                             &blocker_plan.waypoints,

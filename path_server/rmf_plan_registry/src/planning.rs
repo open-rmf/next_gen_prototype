@@ -14,7 +14,7 @@
 
 use crate::timeline::{reconstruct_poses, reconstruct_waypoint_times};
 use mapf_post::{
-    na::{Isometry2, Vector2},
+    na::Isometry2,
     shape::{Ball, Shape},
     MapfResult, SemanticPlan, SemanticWaypoint, Trajectory,
 };
@@ -728,6 +728,7 @@ impl PlanRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mapf_post::na::Vector2;
 
     fn make_destination(uuid_byte: u8) -> Destination {
         let mut dest = Destination::default();

@@ -31,8 +31,7 @@ pub(crate) fn required_waypoint_index<T>(
             .position(|w| progress_of(w) + 1e-4 >= required_progress)
             .unwrap_or(waypoints.len() - 1)
     } else {
-        (required_progress.round().max(0.0) as usize)
-            .min(waypoints.len() - 1)
+        (required_progress.round().max(0.0) as usize).min(waypoints.len() - 1)
     }
 }
 
@@ -97,11 +96,7 @@ mod tests {
         ];
 
         assert_eq!(
-            required_waypoint_index(
-                &waypoints,
-                1.00005,
-                |w| w.progress,
-            ),
+            required_waypoint_index(&waypoints, 1.00005, |w| w.progress,),
             1
         );
     }
