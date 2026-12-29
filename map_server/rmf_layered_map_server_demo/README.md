@@ -47,6 +47,18 @@ By default, `ignore_groups` is `[doors]`. Pass `ignore_groups:='[walls]'` or `ig
 
 `scan_region_publisher` skips obstacle points within `ignore_tolerance` (default 0.10 m) of a selected segment. This can also hide a real obstacle in a doorway. The raw scan is unchanged and each clear sector still ends at the measured range.
 
+### Office door demo
+
+```bash
+ros2 launch rmf_layered_map_server_demo office_doors.launch.py
+```
+
+A TurtleBot3 approaches `main_door` on L1 of the Office site, waits for both panels to open, then drives through. The demo sends two navigation goals through RMF and opens the door between them. Gazebo runs headless and needs EGL for the lidar.
+
+Both maps in RViz use the same scan. While the door is closed, look for the red cells across the doorway in the unfiltered map. A few hits can still show up on the filtered map if the robot’s pose estimate is off. The box next to the door should show up in both maps. RMF uses the filtered map and Nav2 still sees the raw scan.
+
+Use `compare:=false` to skip the unfiltered map or `rviz:=false` to run without RViz. The launch exits when the robot reaches the second goal.
+
 ## Two-Robot Obstacle Replanning Demo
 
 This demo connects the layered map server to the path server, plan executor, and Nav2 traffic bridge. It exercises the `CODE_PATH_BLOCKED` replanning flow from [PR #39](https://github.com/open-rmf/next_gen_prototype/pull/39).

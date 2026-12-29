@@ -50,6 +50,8 @@ setup(
             'layered_map_demo_publisher = rmf_layered_map_server_demo.demo_publisher:main',
             'nav2_goal_publisher = '
             'rmf_layered_map_server_demo.nav2_goal_publisher:main',
+            'office_doors = rmf_layered_map_server_demo.office_doors:main',
+            'office_view = rmf_layered_map_server_demo.office_view:main',
             'replan_obstacle_demo = '
             'rmf_layered_map_server_demo.replan_obstacle_demo:main',
             'region_update_visualizer = '
