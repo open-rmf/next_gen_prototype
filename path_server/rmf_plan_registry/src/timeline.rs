@@ -13,11 +13,16 @@
 // limitations under the License.
 
 use crate::waypoint_index::required_waypoint_index;
-use mapf_post::na::{Isometry2, Vector2};
+use mapf_post::{
+    na::{Isometry2, Vector2},
+    shape::{Ball, Shape},
+    MapfResult, Trajectory,
+};
 use ros_env::rmf_prototype_msgs::msg::Plan;
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
 };
 
 pub(crate) type WaypointTimes = HashMap<(String, usize), (usize, usize)>;
@@ -93,26 +98,135 @@ fn resolve_waypoint<P: Borrow<Plan>>(
     (arrival, departure)
 }
 
-/// Expand each waypoint into its stationary hold steps. The caller receives the
-/// local waypoint index, arrival step and hold length to build its own mapping.
-pub(crate) fn reconstruct_poses(
-    robot: &str,
-    plan: &Plan,
-    memo: &WaypointTimes,
-    mut on_waypoint: impl FnMut(usize, usize, usize),
-) -> Vec<Isometry2<f32>> {
-    let mut poses = Vec::new();
+/// A trajectory and its waypoint mappings before or after stationary padding.
+#[derive(Default)]
+pub(crate) struct ReconstructedPlan {
+    pub(crate) poses: Vec<Isometry2<f32>>,
+    /// Global arrival step for each local waypoint.
+    pub(crate) arrival_steps: Vec<usize>,
+    /// Local waypoint occupied at each global trajectory step.
+    pub(crate) step_to_local_wp: Vec<usize>,
+    /// Last active step, excluding any end-of-plan padding.
+    pub(crate) active_end_step: usize,
+}
+
+impl ReconstructedPlan {
+    /// Create the newly planned trajectory, including its stationary prefix.
+    pub(crate) fn from_trajectory(trajectory: &[Isometry2<f32>], offset: usize) -> Self {
+        let mut poses = match trajectory.first() {
+            Some(&start_pose) => vec![start_pose; offset],
+            None => Vec::new(),
+        };
+        poses.extend_from_slice(trajectory);
+        let mut step_to_local_wp = vec![0; offset];
+        step_to_local_wp.extend(0..trajectory.len());
+        Self {
+            active_end_step: poses.len().saturating_sub(1),
+            poses,
+            arrival_steps: (offset..offset + trajectory.len()).collect(),
+            step_to_local_wp,
+        }
+    }
+
+    /// A robot without an active plan occupies its stationary pose.
+    pub(crate) fn stationary(pose: Isometry2<f32>, len: usize) -> Self {
+        Self {
+            poses: vec![pose; len],
+            ..Default::default()
+        }
+    }
+
+    /// Extend the final pose and waypoint mapping without moving the active end.
+    pub(crate) fn pad_to(&mut self, len: usize) {
+        if let Some(&last_pose) = self.poses.last() {
+            self.poses.resize(self.poses.len().max(len), last_pose);
+        }
+        if let Some(&last_wp) = self.step_to_local_wp.last() {
+            self.step_to_local_wp
+                .resize(self.step_to_local_wp.len().max(len), last_wp);
+        }
+    }
+}
+
+/// Expand each waypoint into its stationary hold steps and record both mappings.
+fn reconstruct_plan(robot: &str, plan: &Plan, memo: &WaypointTimes) -> ReconstructedPlan {
+    let mut reconstructed = ReconstructedPlan::default();
     for (wp_idx, wp) in plan.waypoints.iter().enumerate() {
         let (arr, dep) = memo
             .get(&(robot.to_string(), wp_idx))
             .copied()
-            .unwrap_or((poses.len(), poses.len()));
+            .unwrap_or((reconstructed.poses.len(), reconstructed.poses.len()));
         let hold_steps = dep.saturating_sub(arr) + 1;
-        on_waypoint(wp_idx, arr, hold_steps);
+        reconstructed.arrival_steps.push(arr);
+        reconstructed
+            .step_to_local_wp
+            .extend(std::iter::repeat_n(wp_idx, hold_steps));
         let pose = Isometry2::new(Vector2::new(wp.position[0], wp.position[1]), 0.0);
-        poses.extend(std::iter::repeat_n(pose, hold_steps));
+        reconstructed
+            .poses
+            .extend(std::iter::repeat_n(pose, hold_steps));
     }
-    poses
+    reconstructed.active_end_step = reconstructed.poses.len().saturating_sub(1);
+    reconstructed
+}
+
+/// Reconstruct all nonempty plans in deterministic robot order.
+pub(crate) fn reconstruct_plans<P: Borrow<Plan>>(
+    plans: &BTreeMap<String, P>,
+) -> BTreeMap<String, ReconstructedPlan> {
+    let memo = reconstruct_waypoint_times(plans);
+    plans
+        .iter()
+        .filter_map(|(robot, plan)| {
+            let plan: &Plan = plan.borrow();
+            if plan.waypoints.is_empty() {
+                None
+            } else {
+                Some((robot.clone(), reconstruct_plan(robot, plan, &memo)))
+            }
+        })
+        .collect()
+}
+
+/// Pad all reconstructed plans to the longest trajectory (or the minimum length).
+pub(crate) fn pad_to_longest(
+    plans: &mut BTreeMap<String, ReconstructedPlan>,
+    minimum_len: usize,
+) -> usize {
+    let len = plans
+        .values()
+        .map(|plan| plan.poses.len())
+        .max()
+        .unwrap_or(0)
+        .max(minimum_len);
+    for plan in plans.values_mut() {
+        plan.pad_to(len);
+    }
+    len
+}
+
+// Preserve the execution registry's larger fallback when no footprint is known.
+const DEFAULT_ROBOT_RADIUS: f32 = 0.5;
+
+/// Pair ordered trajectories with their footprints, using one shared fallback.
+pub(crate) fn build_mapf_result<R: AsRef<str>>(
+    plans: impl IntoIterator<Item = (R, Vec<Isometry2<f32>>)>,
+    timestep: f32,
+    mut footprint: impl FnMut(&str) -> Option<Arc<dyn Shape>>,
+) -> MapfResult {
+    let (trajectories, footprints) = plans
+        .into_iter()
+        .map(|(robot, poses)| {
+            let shape = footprint(robot.as_ref())
+                .unwrap_or_else(|| Arc::new(Ball::new(DEFAULT_ROBOT_RADIUS)));
+            (Trajectory { poses }, shape)
+        })
+        .unzip();
+    MapfResult {
+        trajectories,
+        footprints,
+        discretization_timestep: timestep,
+    }
 }
 
 #[cfg(test)]
@@ -162,12 +276,11 @@ mod tests {
         assert_eq!(times.get(&("b".to_string(), 0)), Some(&(0, 2)));
         assert_eq!(times.get(&("b".to_string(), 1)), Some(&(3, 3)));
 
-        let mut holds = Vec::new();
-        let poses = reconstruct_poses("b", &owned["b"], &times, |wp, arr, hold| {
-            holds.push((wp, arr, hold));
-        });
-        assert_eq!(holds, vec![(0, 0, 3), (1, 3, 1)]);
-        let coords: Vec<_> = poses
+        let reconstructed = reconstruct_plan("b", &owned["b"], &times);
+        assert_eq!(reconstructed.arrival_steps, vec![0, 3]);
+        assert_eq!(reconstructed.step_to_local_wp, vec![0, 0, 0, 1]);
+        let coords: Vec<_> = reconstructed
+            .poses
             .iter()
             .map(|p| [p.translation.x, p.translation.y])
             .collect();
@@ -235,9 +348,84 @@ mod tests {
         let plans = BTreeMap::from([("empty".to_string(), plan(1, &[]))]);
         let times = reconstruct_waypoint_times(&plans);
         assert!(times.is_empty());
-        let poses = reconstruct_poses("empty", &plans["empty"], &times, |_, _, _| {
-            panic!("an empty plan has no waypoints");
+        let reconstructed = reconstruct_plan("empty", &plans["empty"], &times);
+        assert!(reconstructed.poses.is_empty());
+        assert!(reconstructed.arrival_steps.is_empty());
+        assert!(reconstructed.step_to_local_wp.is_empty());
+        assert!(reconstruct_plans(&plans).is_empty());
+    }
+
+    #[test]
+    fn padding_preserves_waypoint_arrivals_and_active_end() {
+        let plans = BTreeMap::from([
+            ("short".to_string(), plan(1, &[[0.0, 0.0], [1.0, 0.0]])),
+            (
+                "long".to_string(),
+                plan(2, &[[2.0, 0.0], [3.0, 0.0], [4.0, 0.0]]),
+            ),
+            ("empty".to_string(), plan(3, &[])),
+        ]);
+        let mut reconstructed = reconstruct_plans(&plans);
+        assert_eq!(reconstructed.len(), 2);
+        assert_eq!(pad_to_longest(&mut reconstructed, 0), 3);
+        let short = reconstructed.get_mut("short").unwrap();
+        assert_eq!(short.poses.len(), 3);
+        assert_eq!(short.poses[2], short.poses[1]);
+        assert_eq!(short.step_to_local_wp, vec![0, 1, 1]);
+        assert_eq!(short.arrival_steps, vec![0, 1]);
+        assert_eq!(short.active_end_step, 1);
+
+        short.pad_to(5);
+        short.pad_to(2);
+        assert_eq!(short.poses.len(), 5);
+        assert_eq!(short.step_to_local_wp, vec![0, 1, 1, 1, 1]);
+        assert_eq!(short.arrival_steps, vec![0, 1]);
+        assert_eq!(short.active_end_step, 1);
+    }
+
+    #[test]
+    fn empty_active_set_keeps_execution_minimum_length() {
+        let mut plans = BTreeMap::new();
+        assert_eq!(pad_to_longest(&mut plans, 0), 0);
+        assert_eq!(pad_to_longest(&mut plans, 1), 1);
+        let pos = Isometry2::new(Vector2::new(1.0, 0.0), 0.0);
+        let stationary = ReconstructedPlan::stationary(pos, 1);
+        assert_eq!(stationary.poses, vec![pos]);
+        assert!(stationary.arrival_steps.is_empty());
+        assert!(stationary.step_to_local_wp.is_empty());
+    }
+
+    #[test]
+    fn newly_planned_trajectory_keeps_prefix_and_active_end() {
+        let start = Isometry2::new(Vector2::new(2.0, 0.0), 0.0);
+        let end = Isometry2::new(Vector2::new(3.0, 0.0), 0.0);
+        let mut reconstructed = ReconstructedPlan::from_trajectory(&[start, end], 2);
+        assert_eq!(reconstructed.poses, vec![start, start, start, end]);
+        assert_eq!(reconstructed.arrival_steps, vec![2, 3]);
+        assert_eq!(reconstructed.step_to_local_wp, vec![0, 0, 0, 1]);
+        reconstructed.pad_to(6);
+        assert_eq!(
+            reconstructed.poses,
+            vec![start, start, start, end, end, end]
+        );
+        assert_eq!(reconstructed.active_end_step, 3);
+        assert_eq!(reconstructed.step_to_local_wp, vec![0, 0, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn result_builder_preserves_order_and_supplied_footprints() {
+        let first = Isometry2::new(Vector2::new(1.0, 0.0), 0.0);
+        let second = Isometry2::new(Vector2::new(2.0, 0.0), 0.0);
+        let supplied: Arc<dyn Shape> = Arc::new(Ball::new(0.2));
+        let result = build_mapf_result([("b", vec![first]), ("a", vec![second])], 0.25, |robot| {
+            (robot == "a").then(|| supplied.clone())
         });
-        assert!(poses.is_empty());
+
+        assert_eq!(result.trajectories[0].poses, vec![first]);
+        assert_eq!(result.trajectories[1].poses, vec![second]);
+        assert_eq!(result.footprints.len(), 2);
+        assert!(!Arc::ptr_eq(&result.footprints[0], &supplied));
+        assert!(Arc::ptr_eq(&result.footprints[1], &supplied));
+        assert_eq!(result.discretization_timestep, 0.25);
     }
 }

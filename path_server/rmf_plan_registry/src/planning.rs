@@ -12,12 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::timeline::{reconstruct_poses, reconstruct_waypoint_times};
-use mapf_post::{
-    na::Isometry2,
-    shape::{Ball, Shape},
-    MapfResult, SemanticPlan, SemanticWaypoint, Trajectory,
-};
+use crate::plan_store::PlanStore;
+use crate::timeline::{build_mapf_result, pad_to_longest, reconstruct_plans, ReconstructedPlan};
+use mapf_post::{na::Isometry2, shape::Shape, MapfResult, SemanticPlan, SemanticWaypoint};
 use ros_env::{
     builtin_interfaces,
     rmf_prototype_msgs::msg::{
@@ -256,13 +253,7 @@ impl DockRegistry {
 struct CollatedAgent {
     robot_id: String,
     plan_id: PlanId,
-    /// For each global step `t`, the local waypoint index `wp_idx` of `plan`
-    /// that the robot occupies at step `t`.
-    step_to_local_wp: Vec<usize>,
-    /// Global step index at which the robot's active trajectory finishes
-    /// (any steps after this are stationary end-of-plan padding).
-    active_end_step: usize,
-    poses: Vec<Isometry2<f32>>,
+    reconstructed: ReconstructedPlan,
 }
 
 fn push_or_max_blocker(blockers: &mut Vec<TrafficDependency>, dep: TrafficDependency) {
@@ -284,7 +275,7 @@ fn push_or_max_blocker(blockers: &mut Vec<TrafficDependency>, dep: TrafficDepend
 #[derive(Clone, Debug, Default)]
 pub struct PlanRegistry {
     /// Active plans keyed by robot ID.
-    active_plans: BTreeMap<String, Plan>,
+    active_plans: PlanStore,
     /// Optional dock registry loaded from a `.site.json` file.
     pub dock_registry: DockRegistry,
 }
@@ -296,7 +287,7 @@ impl PlanRegistry {
 
     pub fn with_dock_registry(dock_registry: DockRegistry) -> Self {
         Self {
-            active_plans: BTreeMap::new(),
+            active_plans: PlanStore::default(),
             dock_registry,
         }
     }
@@ -458,43 +449,22 @@ impl PlanRegistry {
         // 1. Reconstruct retained active plans using DFS over their departure_blockers.
         let retained_plans: BTreeMap<String, &Plan> = self
             .active_plans
+            .as_map()
             .iter()
-            .filter(|(r_id, plan)| {
-                !plan.waypoints.is_empty() && !robot_ids.iter().any(|id| id == *r_id)
-            })
+            .filter(|(r_id, _)| !robot_ids.iter().any(|id| id == *r_id))
             .map(|(r_id, plan)| (r_id.clone(), plan))
             .collect();
 
-        let memo = reconstruct_waypoint_times(&retained_plans);
+        let mut reconstructed_plans = reconstruct_plans(&retained_plans);
+        let retained_len = pad_to_longest(&mut reconstructed_plans, 0);
 
-        for (robot_id, plan) in &retained_plans {
-            let mut step_to_local_wp = Vec::new();
-            let poses = reconstruct_poses(robot_id, plan, &memo, |wp_idx, _, hold_steps| {
-                step_to_local_wp.extend(std::iter::repeat_n(wp_idx, hold_steps));
-            });
-            let active_end_step = poses.len().saturating_sub(1);
+        for (robot_id, reconstructed) in reconstructed_plans {
+            let plan_id = retained_plans[&robot_id].plan_id.clone();
             collated_agents.push(CollatedAgent {
-                robot_id: robot_id.clone(),
-                plan_id: plan.plan_id.clone(),
-                step_to_local_wp,
-                active_end_step,
-                poses,
+                robot_id,
+                plan_id,
+                reconstructed,
             });
-        }
-
-        let retained_len = collated_agents
-            .iter()
-            .map(|a| a.poses.len())
-            .max()
-            .unwrap_or(0);
-
-        for agent in &mut collated_agents {
-            if let Some(&last_pose) = agent.poses.last() {
-                agent.poses.resize(retained_len, last_pose);
-            }
-            if let Some(&last_wp) = agent.step_to_local_wp.last() {
-                agent.step_to_local_wp.resize(retained_len, last_wp);
-            }
         }
 
         // 2. Append the newly planned cohort starting at `new_session_offset = retained_len`.
@@ -502,16 +472,7 @@ impl PlanRegistry {
         let new_session_len = basic_plan.iter().map(|t| t.len()).max().unwrap_or(0);
 
         for agent in &mut collated_agents {
-            if let Some(&last_pose) = agent.poses.last() {
-                agent
-                    .poses
-                    .resize(agent.poses.len() + new_session_len, last_pose);
-            }
-            if let Some(&last_wp) = agent.step_to_local_wp.last() {
-                agent
-                    .step_to_local_wp
-                    .resize(agent.step_to_local_wp.len() + new_session_len, last_wp);
-            }
+            agent.reconstructed.pad_to(retained_len + new_session_len);
         }
 
         let mut new_cohort_indices: Vec<(usize, usize)> = Vec::with_capacity(robot_ids.len());
@@ -523,56 +484,26 @@ impl PlanRegistry {
                 continue;
             };
             let plan_id = self.next_plan_id(robot_id, dest);
-            let mut poses = match traj.first() {
-                Some(&start_pose) => vec![start_pose; new_session_offset],
-                None => Vec::new(),
-            };
-            let mut step_to_local_wp = vec![0usize; new_session_offset];
-            for (local_idx, &pose) in traj.iter().enumerate() {
-                poses.push(pose);
-                step_to_local_wp.push(local_idx);
-            }
-            let active_end_step = poses.len().saturating_sub(1);
-            if let Some(&last_pose) = poses.last() {
-                poses.resize(new_session_offset + new_session_len, last_pose);
-            }
-            if let Some(&last_wp) = step_to_local_wp.last() {
-                step_to_local_wp.resize(new_session_offset + new_session_len, last_wp);
-            }
+            let mut reconstructed = ReconstructedPlan::from_trajectory(traj, new_session_offset);
+            reconstructed.pad_to(new_session_offset + new_session_len);
 
             let collated_idx = collated_agents.len();
             collated_agents.push(CollatedAgent {
                 robot_id: robot_id.clone(),
                 plan_id,
-                step_to_local_wp,
-                active_end_step,
-                poses,
+                reconstructed,
             });
             new_cohort_indices.push((cohort_idx, collated_idx));
         }
 
         // 3. Build the combined MapfResult and compute traffic dependencies across all plans.
-        let trajectories: Vec<Trajectory> = collated_agents
-            .iter()
-            .map(|a| Trajectory {
-                poses: a.poses.clone(),
-            })
-            .collect();
-        let collated_footprints: Vec<Arc<dyn Shape>> = collated_agents
-            .iter()
-            .map(|a| {
-                footprints
-                    .get(&a.robot_id)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(Ball::new(0.49)) as Arc<dyn Shape>)
-            })
-            .collect();
-
-        let mapf_result = MapfResult {
-            trajectories,
-            footprints: collated_footprints,
-            discretization_timestep: timestep,
-        };
+        let mapf_result = build_mapf_result(
+            collated_agents
+                .iter()
+                .map(|a| (a.robot_id.as_str(), a.reconstructed.poses.clone())),
+            timestep,
+            |robot| footprints.get(robot).cloned(),
+        );
 
         let traffic_dependencies = mapf_post::mapf_post(&mapf_result);
 
@@ -648,8 +579,9 @@ impl PlanRegistry {
                         let Some(dep_agent) = collated_agents.get(dep_wp.agent) else {
                             continue;
                         };
-                        if dep_wp.trajectory_index < dep_agent.active_end_step {
+                        if dep_wp.trajectory_index < dep_agent.reconstructed.active_end_step {
                             let local_next_wp = dep_agent
+                                .reconstructed
                                 .step_to_local_wp
                                 .get(dep_wp.trajectory_index + 1)
                                 .copied()
@@ -728,7 +660,7 @@ impl PlanRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mapf_post::na::Vector2;
+    use mapf_post::{na::Vector2, shape::Ball};
 
     fn make_destination(uuid_byte: u8) -> Destination {
         let mut dest = Destination::default();

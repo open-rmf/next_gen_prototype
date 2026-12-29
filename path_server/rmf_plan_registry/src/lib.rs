@@ -17,5 +17,6 @@
 pub mod execution;
 pub mod planning;
 
+mod plan_store;
 mod timeline;
 mod waypoint_index;

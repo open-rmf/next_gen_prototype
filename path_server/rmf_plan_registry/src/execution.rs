@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::timeline::{reconstruct_poses, reconstruct_waypoint_times};
+use crate::plan_store::PlanStore;
+use crate::timeline::{build_mapf_result, pad_to_longest, reconstruct_plans, ReconstructedPlan};
 use mapf_post::{
     na::{Isometry2, Vector2},
     shape::{Ball, Shape},
-    MapfResult, Trajectory,
+    MapfResult,
 };
 use ros_env::rmf_prototype_msgs::msg::{Plan, PlanId};
 use std::{
@@ -55,7 +56,7 @@ impl ExecutionSnapshot {
 #[derive(Default, Clone)]
 pub struct PlanRegistry {
     /// Active plans keyed by robot ID (`BTreeMap` ensures deterministic agent ordering).
-    active_plans: BTreeMap<String, Plan>,
+    active_plans: PlanStore,
     /// Robots with no active plan and their stationary position (if known).
     inactive_robots: BTreeMap<String, Option<Isometry2<f32>>>,
     /// Latest known real-world position for each robot.
@@ -74,7 +75,7 @@ impl PlanRegistry {
     pub fn add_robot(&mut self, robot: String, radius: f32) {
         let prev_radius = self.robot_radii.insert(robot.clone(), radius);
         let mut changed = prev_radius != Some(radius);
-        if !self.active_plans.contains_key(&robot) {
+        if self.get_plan(&robot).is_none() {
             let known_pos = self.latest_positions.get(&robot).copied();
             self.inactive_robots.entry(robot).or_insert_with(|| {
                 changed = true;
@@ -125,8 +126,13 @@ impl PlanRegistry {
         self.revision += 1;
     }
 
+    /// Returns the currently active plan for a robot, if any.
+    pub fn get_plan(&self, robot: &str) -> Option<&Plan> {
+        self.active_plans.get(robot)
+    }
+
     pub fn update_progress(&mut self, robot: &str, progress: usize, plan_id: PlanId) {
-        let Some(plan) = self.active_plans.get(robot) else {
+        let Some(plan) = self.get_plan(robot) else {
             return;
         };
         if plan.plan_id != plan_id {
@@ -145,31 +151,13 @@ impl PlanRegistry {
     }
 
     pub fn get_mapf_snapshot(&self) -> ExecutionSnapshot {
-        let memo = reconstruct_waypoint_times(&self.active_plans);
+        let mut trajectories_by_robot = reconstruct_plans(self.active_plans.as_map());
+        let total_len = pad_to_longest(&mut trajectories_by_robot, 1);
+        let mut waypoint_arrival_times = HashMap::new();
 
-        let mut trajectories_by_robot: BTreeMap<String, Vec<Isometry2<f32>>> = BTreeMap::new();
-        let mut waypoint_arrival_times: HashMap<(String, usize), usize> = HashMap::new();
-
-        for (robot, plan) in &self.active_plans {
-            if plan.waypoints.is_empty() {
-                continue;
-            }
-            let poses = reconstruct_poses(robot, plan, &memo, |wp_idx, arr, _| {
+        for (robot, plan) in &trajectories_by_robot {
+            for (wp_idx, arr) in plan.arrival_steps.iter().copied().enumerate() {
                 waypoint_arrival_times.insert((robot.clone(), wp_idx), arr);
-            });
-            trajectories_by_robot.insert(robot.clone(), poses);
-        }
-
-        let max_active_len = trajectories_by_robot
-            .values()
-            .map(|poses| poses.len())
-            .max()
-            .unwrap_or(0);
-        let total_len = max_active_len.max(1);
-
-        for poses in trajectories_by_robot.values_mut() {
-            if let Some(&last_pose) = poses.last() {
-                poses.resize(total_len, last_pose);
             }
         }
 
@@ -178,28 +166,27 @@ impl PlanRegistry {
                 if let Some(pos) =
                     (*maybe_pos).or_else(|| self.latest_positions.get(robot).copied())
                 {
-                    trajectories_by_robot.insert(robot.clone(), vec![pos; total_len]);
+                    trajectories_by_robot
+                        .insert(robot.clone(), ReconstructedPlan::stationary(pos, total_len));
                 }
             }
         }
 
-        let mut trajectories = Vec::with_capacity(trajectories_by_robot.len());
-        let mut footprints = Vec::with_capacity(trajectories_by_robot.len());
-        let mut included_robots = Vec::with_capacity(trajectories_by_robot.len());
-
-        for (robot, poses) in trajectories_by_robot {
-            let radius = self.robot_radii.get(&robot).copied().unwrap_or(0.5);
-            included_robots.push(robot);
-            trajectories.push(Trajectory { poses });
-            footprints.push(Arc::new(Ball::new(radius)) as Arc<dyn Shape>);
-        }
+        let included_robots = trajectories_by_robot.keys().cloned().collect();
+        let mapf_result = build_mapf_result(
+            trajectories_by_robot
+                .into_iter()
+                .map(|(robot, plan)| (robot, plan.poses)),
+            1.0,
+            |robot| {
+                self.robot_radii
+                    .get(robot)
+                    .map(|&radius| Arc::new(Ball::new(radius)) as Arc<dyn Shape>)
+            },
+        );
 
         ExecutionSnapshot {
-            mapf_result: MapfResult {
-                trajectories,
-                footprints,
-                discretization_timestep: 1.0,
-            },
+            mapf_result,
             included_robots,
             waypoint_arrival_times,
         }
@@ -209,6 +196,7 @@ impl PlanRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mapf_post::Trajectory;
     use ros_env::rmf_prototype_msgs::msg::{TrafficDependency, Waypoint};
 
     fn make_plan(uuid_byte: u8, plan_version: u64, coords: &[[f32; 2]]) -> Plan {
@@ -325,6 +313,24 @@ mod tests {
             xy_coords(&snapshot.mapf_result.trajectories[1]),
             vec![[5.0, 0.0], [5.0, 1.0]]
         );
+    }
+
+    #[test]
+    fn active_plan_lookup_tracks_replacement_and_completion() {
+        let mut registry = PlanRegistry::default();
+        assert!(registry.get_plan("robot").is_none());
+
+        let first = make_plan(1, 1, &[[0.0, 0.0]]);
+        let first_id = first.plan_id.clone();
+        registry.add_robot_plan("robot".into(), first);
+        let second = make_plan(1, 2, &[[1.0, 0.0]]);
+        let second_id = second.plan_id.clone();
+        registry.add_robot_plan("robot".into(), second);
+
+        registry.update_progress("robot", 1, first_id);
+        assert_eq!(registry.get_plan("robot").unwrap().plan_id, second_id);
+        registry.update_progress("robot", 1, second_id);
+        assert!(registry.get_plan("robot").is_none());
     }
 
     #[test]
