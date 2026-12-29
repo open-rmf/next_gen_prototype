@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from math import atan2, cos, pi, sin
+from math import cos, pi, sin
 import subprocess
 import time
 
@@ -29,6 +29,7 @@ from rmf_prototype_msgs.msg import Plan
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .replan_scenarios import get_scenario, ROBOT_COLORS
+from .scan_conversion import _yaw_from_quaternion
 
 
 ROBOT_MARKER_Z = 0.40
@@ -157,11 +158,7 @@ def box_sdf(name, x, y, size_x, size_y, size_z, color, *, yaw=0.0):
 
 def yaw_from_odometry(odometry):
     """Return the planar yaw from odometry."""
-    orientation = odometry.pose.pose.orientation
-    return atan2(
-        2.0 * (orientation.w * orientation.z + orientation.x * orientation.y),
-        1.0 - 2.0 * (orientation.y * orientation.y + orientation.z * orientation.z),
-    )
+    return _yaw_from_quaternion(odometry.pose.pose.orientation)
 
 
 def spawn_bar(world_name, scenario):

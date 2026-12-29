@@ -28,39 +28,52 @@ from .replan_obstacle_demo import (
 )
 
 
-def _block(x, y, z, w, d, h, yaw, color):
-    red, green, blue = (v / 255 for v in bytes.fromhex(color))
-    marker = _base_marker(0, 'Scene', Marker.CUBE, (red, green, blue, 1.0))
-    marker.pose.position.x, marker.pose.position.y, marker.pose.position.z = x, y, z
+_DOOR_COLOR = (0.14, 0.55, 0.64, 1.0)
+_WINDOW_COLOR = (0.66, 0.84, 0.92, 1.0)
+_HANDLE_COLOR = (1.0, 0.83, 0.51, 1.0)
+_PARCEL_COLOR = (0.86, 0.62, 0.35, 1.0)
+_WALL_COLOR = (0.77, 0.84, 0.87, 1.0)
+_PLAN_COLOR = (0.0, 0.8, 0.1, 1.0)
+
+
+def _block(x, y, z, width, depth, height, yaw, color):
+    marker = _base_marker(0, 'Scene', Marker.CUBE, color)
+    marker.pose.position = _point(x, y, z)
     marker.pose.orientation.z, marker.pose.orientation.w = sin(yaw / 2), cos(yaw / 2)
-    marker.scale.x, marker.scale.y, marker.scale.z = w, d, h
+    marker.scale.x, marker.scale.y, marker.scale.z = width, depth, height
     return marker
+
+
+def _door_markers(x, y, yaw, width, depth):
+    yield _block(x, y, 0.72, width, depth, 1.44, yaw, _DOOR_COLOR)
+    for side in (-1, 1):
+        dx, dy = side * cos(yaw), side * sin(yaw)
+        yield _block(
+            x + dx * width / 4, y + dy * width / 4, 1.02,
+            width / 2 - 0.2, depth + 0.04, 0.55, yaw, _WINDOW_COLOR,
+        )
+        yield _block(
+            x + dx * 0.06, y + dy * 0.06, 0.68,
+            0.04, depth + 0.04, 0.33, yaw, _HANDLE_COLOR,
+        )
 
 
 def _show_scene(node, geometry):
     qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     scene = node.create_publisher(MarkerArray, '/office/scene', qos)
     markers = []
-    for name, x, y, yaw, w, d, h in geometry:
+    for name, x, y, yaw, width, depth, height in geometry:
         if name == 'main_door':
-            markers.append(_block(x, y, 0.72, w, d, 1.44, yaw, '238ba2'))
-            for side in (-1, 1):
-                for offset, z, width, height, color in (
-                    (w / 4, 1.02, w / 2 - 0.2, 0.55, 'a8d7ea'),
-                    (0.06, 0.68, 0.04, 0.33, 'ffd483'),
-                ):
-                    markers.append(_block(
-                        x + side * offset * cos(yaw),
-                        y + side * offset * sin(yaw),
-                        z, width, d + 0.04, height, yaw, color,
-                    ))
-        elif name == 'parcel':
-            markers.append(_block(x, y, h / 2, w, d, h, yaw, 'db9f59'))
-            markers.append(_block(x, y, h / 2, 0.07, d + 0.01, h + 0.01, yaw, 'ffe0ad'))
+            markers.extend(_door_markers(x, y, yaw, width, depth))
+            continue
+        if name == 'parcel':
+            color = _PARCEL_COLOR
         else:
+            # Cut away the surrounding walls to keep the robot visible.
             height = 1.14 if -3 < y < -1.9 else 0.08
-            markers.append(_block(x, y, height / 2, w, d, height, yaw, 'c5d5de'))
-            markers.append(_block(x, y, height, w, d + 0.01, 0.02, yaw, '50697b'))
+            color = _WALL_COLOR
+        markers.append(_block(x, y, height / 2, width, depth, height, yaw, color))
+
     for i, marker in enumerate(markers):
         marker.id = i
     scene.publish(MarkerArray(markers=markers))
@@ -70,10 +83,10 @@ def _show_scene(node, geometry):
         if not route:
             scene.publish(MarkerArray(markers=markers))
             return
-        path = _base_marker(0, 'Plan', Marker.LINE_STRIP, (0.0, 0.85, 0.0, 1.0))
+        path = _base_marker(0, 'Plan', Marker.LINE_STRIP, _PLAN_COLOR)
         path.scale.x = 0.04
         path.points = [_point(x, y, 0.015) for x, y in route]
-        goal = star_marker(1, 0.0, 0.0, color=(0.0, 0.72, 0.2, 1.0), namespace='Plan')
+        goal = star_marker(1, 0.0, 0.0, color=_PLAN_COLOR, namespace='Plan')
         goal.pose.position = path.points[-1]
         goal.scale.x = goal.scale.y = 0.27
         scene.publish(MarkerArray(markers=markers + [path, goal]))

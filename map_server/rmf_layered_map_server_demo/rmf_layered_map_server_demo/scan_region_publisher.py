@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import json
-from math import atan2, cos, hypot, isfinite, sin
+from math import cos, hypot, isfinite, sin
 
 import rclpy
 from rclpy.node import Node
@@ -32,7 +32,7 @@ from rmf_prototype_msgs.msg import Region
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from .scan_conversion import scan_regions
+from .scan_conversion import _yaw_from_quaternion, scan_regions
 
 
 def filter_obstacle_points(obstacle_points, self_filter_radius):
@@ -96,26 +96,28 @@ def _load_segments(site_file, map_name, groups):
     return segments
 
 
+def _distance_to_segment(x, y, segment):
+    start_x, start_y, ux, uy, length = segment
+    dx, dy = x - start_x, y - start_y
+    # Clamp to the endpoints so the segment does not extend past the jambs.
+    along = min(length, max(0.0, dx * ux + dy * uy))
+    return hypot(dx - along * ux, dy - along * uy)
+
+
 def _filter_site_hits(points, transform, segments, tolerance):
     position = transform.translation
-    q = transform.rotation
-    yaw = atan2(
-        2.0 * (q.w * q.z + q.x * q.y),
-        1.0 - 2.0 * (q.y * q.y + q.z * q.z),
-    )
-    cosine, sine = cos(yaw), sin(yaw)
+    yaw = _yaw_from_quaternion(transform.rotation)
+    c, s = cos(yaw), sin(yaw)
 
     # Check distances in the map frame but publish points in the scan frame.
     kept = []
     for x, y in points:
-        map_x = position.x + cosine * x - sine * y
-        map_y = position.y + sine * x + cosine * y
-        for start_x, start_y, ux, uy, length in segments:
-            dx, dy = map_x - start_x, map_y - start_y
-            along = min(length, max(0.0, dx * ux + dy * uy))
-            if hypot(dx - along * ux, dy - along * uy) <= tolerance:
-                break
-        else:
+        map_x = position.x + c * x - s * y
+        map_y = position.y + s * x + c * y
+        if not any(
+            _distance_to_segment(map_x, map_y, segment) <= tolerance
+            for segment in segments
+        ):
             kept.append((x, y))
     return kept
 
