@@ -23,7 +23,6 @@ use crate::{
     plan_registry::{ExecutionSnapshot, PlanRegistry},
 };
 use mapf_post::{
-    mapf_post,
     na::{Isometry2, Vector2},
     spatial_allocation::{CurrentPosition, Grid2D},
     SemanticPlan, SemanticWaypoint,
@@ -737,13 +736,8 @@ impl PlanExecutor {
                 cached
             }
             _ => {
-                let mut snapshot = self.plan_registry.get_mapf_snapshot();
-                for traj in &mut snapshot.mapf_result.trajectories {
-                    for pose in &mut traj.poses {
-                        pose.translation.vector -= origin_offset;
-                    }
-                }
-                let semantic_plan = mapf_post(&snapshot.mapf_result);
+                let (snapshot, semantic_plan) =
+                    self.plan_registry.build_semantic_snapshot(origin_offset);
                 #[cfg(test)]
                 {
                     self.semantic_plan_rebuilds += 1;
@@ -782,7 +776,7 @@ impl PlanExecutor {
                 .map(|sem| {
                     let global_idx = snapshot
                         .get_global_waypoint_index(r_name, sem.trajectory_index)
-                        .unwrap_or(0)
+                        .unwrap_or(max_traj_idx)
                         .min(max_traj_idx);
                     SemanticWaypoint {
                         agent: idx,
@@ -2110,5 +2104,185 @@ mod tests {
         done_prog.mode = Progress::MODE_IDLE;
         exec.handle_progress("r1", done_prog).unwrap();
         assert_eq!(exec.semantic_plan_rebuilds, 6);
+    }
+
+    fn costmap_value_at(
+        costmap: &ros_env::nav2_msgs::msg::Costmap,
+        world_x: f32,
+        world_y: f32,
+    ) -> u8 {
+        let gx = ((world_x - costmap.metadata.origin.position.x as f32)
+            / costmap.metadata.resolution)
+            .floor() as usize;
+        let gy = ((world_y - costmap.metadata.origin.position.y as f32)
+            / costmap.metadata.resolution)
+            .floor() as usize;
+        let idx = gy * costmap.metadata.size_x as usize + gx;
+        costmap.data[idx]
+    }
+
+    #[test]
+    fn test_cross_session_blocked_follower_does_not_steal_leader_safe_zone() {
+        let config = PlanExecutorConfig::default()
+            .with_subdivision(5)
+            .with_blur_radius(2.0);
+        let mut executor = PlanExecutor::with_config(config);
+        executor.handle_robot_added("robot1", 0.4);
+        executor.handle_robot_added("robot2", 0.4);
+
+        let mut map = ros_env::nav_msgs::msg::OccupancyGrid::default();
+        map.info.resolution = 1.0;
+        map.info.width = 10;
+        map.info.height = 10;
+        map.info.origin.position.x = -5.0;
+        map.info.origin.position.y = -5.0;
+        map.info.origin.orientation.w = 1.0;
+        map.data = vec![0; 100];
+        executor.handle_map(map);
+
+        let mut plan1 = plan_with_positions(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        plan1.plan_id.destination_session.uuid = [1; 16];
+        plan1.plan_id.plan_version = 1;
+        let plan1_id = plan1.plan_id.clone();
+
+        let mut plan2 = plan_with_positions(&[[1.0, -1.0], [1.0, 0.0], [1.0, 1.0]]);
+        plan2.plan_id.destination_session.uuid = [2; 16];
+        plan2.plan_id.plan_version = 1;
+        plan2.waypoints[0].departure_blockers = vec![TrafficDependency {
+            name: "robot1".to_string(),
+            plan_id: plan1_id.clone(),
+            required_progress: 2.0,
+        }];
+        let plan2_id = plan2.plan_id.clone();
+
+        executor.handle_plan("robot1", plan1);
+        executor.handle_plan("robot2", plan2);
+
+        // robot1 is at wp 1 (1, 0) while robot2 is blocked at wp 0 (1, -1)
+        let out2 = executor
+            .handle_progress(
+                "robot2",
+                progress_with_progress(1.0, -1.0, &plan2_id, 0, 0.0),
+            )
+            .unwrap();
+        let out1 = executor
+            .handle_progress(
+                "robot1",
+                progress_with_progress(1.0, 0.0, &plan1_id, 1, 1.0),
+            )
+            .unwrap();
+
+        let sz1 = out1.safe_zone.expect("robot1 should receive a SafeZone");
+        let sz2 = out2.safe_zone.expect("robot2 should receive a SafeZone");
+
+        // robot1's current position (1, 0) must remain free (0), not stolen by blocked robot2
+        assert_eq!(
+            costmap_value_at(&sz1.costmap, 1.0, 0.0),
+            0,
+            "robot1 current pose (1, 0) must be free in its own SafeZone"
+        );
+        assert_eq!(
+            costmap_value_at(&sz2.costmap, 1.0, 0.0),
+            254,
+            "blocked robot2 must not claim contested (1, 0)"
+        );
+        assert_eq!(
+            costmap_value_at(&sz2.costmap, 1.0, -1.0),
+            0,
+            "blocked robot2 must still own its hold cell (1, -1)"
+        );
+    }
+
+    #[test]
+    fn test_replan_skew_and_staggered_startup_do_not_steal_peer_safe_zone() {
+        let mut executor = PlanExecutor::new();
+        executor.handle_robot_added("robot_1", 0.5);
+        executor.handle_robot_added("robot_2", 0.5);
+
+        // Part A: Staggered startup - robot_1 has a plan blocked on robot_2 before
+        // robot_2 has received its plan.
+        let mut r2_v1_id = PlanId {
+            plan_version: 1,
+            ..Default::default()
+        };
+        r2_v1_id.destination_session.uuid = [2; 16];
+
+        let mut plan_r1_v1 = plan_with_positions(&[[-2.0, 0.0], [1.0, 0.0], [5.0, 0.0]]);
+        plan_r1_v1.plan_id.destination_session.uuid = [1; 16];
+        plan_r1_v1.plan_id.plan_version = 1;
+        plan_r1_v1.waypoints[1].departure_blockers = vec![TrafficDependency {
+            name: "robot_2".to_string(),
+            plan_id: r2_v1_id.clone(),
+            required_progress: 2.0,
+        }];
+        executor.handle_plan("robot_1", plan_r1_v1);
+        executor
+            .handle_progress("robot_2", progress_at(5.0, 0.0))
+            .unwrap();
+
+        let out1_staggered = executor
+            .handle_progress("robot_1", progress_at(-2.0, 0.0))
+            .unwrap();
+        assert_eq!(out1_staggered.plan_release.unwrap().waypoint_id, 1);
+        let sz1_staggered = out1_staggered.safe_zone.expect("robot_1 SafeZone");
+        assert_eq!(
+            costmap_value_at(&sz1_staggered.costmap, 5.0, 0.0),
+            254,
+            "held robot_1 must not claim past wp 1 during staggered startup"
+        );
+
+        // Part B: Replan arrival skew - robot_2 moves to plan_version = 2 while
+        // robot_1 still holds stale plan_version = 1 referencing r2_v1_id.
+        let mut plan_r2_v2 = plan_with_positions(&[[5.0, 0.0], [4.0, 0.0], [3.0, 0.0]]);
+        plan_r2_v2.plan_id.destination_session.uuid = [2; 16];
+        plan_r2_v2.plan_id.plan_version = 2;
+        executor.handle_plan("robot_2", plan_r2_v2);
+
+        let out2_skew = executor
+            .handle_progress("robot_2", progress_at(5.0, 0.0))
+            .unwrap();
+        let out1_skew = executor
+            .handle_progress("robot_1", progress_at(-2.0, 0.0))
+            .unwrap();
+        assert_eq!(out1_skew.plan_release.unwrap().waypoint_id, 1);
+
+        let sz2_skew = out2_skew.safe_zone.expect("robot_2 SafeZone");
+        let sz1_skew = out1_skew.safe_zone.expect("robot_1 SafeZone");
+        assert_eq!(
+            costmap_value_at(&sz2_skew.costmap, 4.0, 0.0),
+            0,
+            "robot_2 active route (4, 0) must remain free in its SafeZone"
+        );
+        assert_eq!(
+            costmap_value_at(&sz1_skew.costmap, 4.0, 0.0),
+            254,
+            "stale held robot_1 must not steal robot_2 route cell (4, 0)"
+        );
+
+        // If robot_1 reports progress past the truncated hold waypoint (wp 2 while
+        // snapshot trajectory is truncated to [wp 0, wp 1]), clamping to max_traj_idx
+        // keeps its SafeZone anchored at wp 1 (1, 0) instead of snapping back to wp 0 (-2, 0).
+        let mut r1_v1_id = PlanId {
+            plan_version: 1,
+            ..Default::default()
+        };
+        r1_v1_id.destination_session.uuid = [1; 16];
+        let out1_past_trunc = executor
+            .handle_progress(
+                "robot_1",
+                progress_with_progress(1.0, 0.0, &r1_v1_id, 2, 2.0),
+            )
+            .unwrap();
+        let sz1_past_trunc = out1_past_trunc.safe_zone.expect("robot_1 SafeZone");
+        assert_eq!(
+            costmap_value_at(&sz1_past_trunc.costmap, 1.0, 0.0),
+            0,
+            "truncated progress index must clamp to hold waypoint (1, 0)"
+        );
+        assert_eq!(
+            costmap_value_at(&sz1_past_trunc.costmap, -2.0, 0.0),
+            254,
+            "truncated progress index must not snap back to wp 0 (-2, 0)"
+        );
     }
 }
