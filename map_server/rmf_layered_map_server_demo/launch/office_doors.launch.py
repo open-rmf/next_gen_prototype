@@ -23,18 +23,21 @@ from xml.etree import ElementTree as ET
 
 import xacro
 import yaml
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_share_path
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     EmitEvent,
     ExecuteProcess,
+    GroupAction,
+    IncludeLaunchDescription,
     OpaqueFunction,
     RegisterEventHandler,
 )
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit, OnShutdown
 from launch.events import Shutdown
+from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from PIL import Image, ImageDraw
@@ -46,11 +49,8 @@ _NS = '/robot1/inner'
 _START = (10.9, -3.7, 0.0)
 
 
-def _share(name):
-    return Path(get_package_share_directory(name))
-
-
-def _world(tmp, demo, tb3, level):
+def _world(tmp, demo, tb3, site):
+    level = _load_level(site, 'L1')
     # Reuse the room's physics, ground, light and sensors.
     tree = ET.parse(demo / 'worlds/single_room.sdf')
     world = tree.find('world')
@@ -111,9 +111,7 @@ def _world(tmp, demo, tb3, level):
             2.0,
         )
     grid.save(tmp / 'office.png')
-    metadata = yaml.safe_load(
-        (_share('rmf_path_server_demo') / 'maps/office_grid.yaml').read_text()
-    )
+    metadata = yaml.safe_load(site.with_name('office_grid.yaml').read_text())
     metadata.update(image='office.png', resolution=0.05)
     (tmp / 'office.yaml').write_text(yaml.safe_dump(metadata))
     door = next(d for d in level['doors'].values() if d['name'] == 'main_door')
@@ -190,31 +188,6 @@ def _rviz(tmp, demo, nav):
     (tmp / 'Office3D.rviz').write_text(yaml.safe_dump(config, sort_keys=False))
 
 
-def _bridge(tmp, tb3):
-    topics = yaml.safe_load((tb3 / 'configs/turtlebot3_waffle_bridge.yaml').read_text())
-    for topic in topics:
-        if not topic['topic_name'].startswith('/'):
-            topic['topic_name'] = _NS + '/' + topic['topic_name']
-    for name in ('left', 'right'):
-        topics.extend(
-            [
-                dict(
-                    topic_name=f'/{name}/target',
-                    ros_type_name='std_msgs/msg/Float64',
-                    gz_type_name='gz.msgs.Double',
-                    direction='ROS_TO_GZ',
-                ),
-                dict(
-                    topic_name=f'/{name}/state',
-                    ros_type_name='sensor_msgs/msg/JointState',
-                    gz_type_name='gz.msgs.Model',
-                    direction='GZ_TO_ROS',
-                ),
-            ]
-        )
-    (tmp / 'bridge.yaml').write_text(yaml.safe_dump(topics))
-
-
 def _nav2_params(tmp, nav):
     params = yaml.safe_load((nav / 'params/nav2_multirobot_params_all.yaml').read_text())
     # Localize against the walls. The closed door and box are absent from the static map.
@@ -253,13 +226,11 @@ def _nav2_params(tmp, nav):
 def _launch(context):
     work = tempfile.TemporaryDirectory(prefix='office_doors_')
     tmp = Path(work.name)
-    demo = _share('rmf_layered_map_server_demo')
-    tb3 = _share('nav2_minimal_tb3_sim')
-    nav = _share('sp_demo_nav2_bringup')
-    maps = _share('rmf_path_server_demo') / 'maps'
-    site = maps / 'office.site.json'
-    _world(tmp, demo, tb3, _load_level(site, 'L1'))
-    _bridge(tmp, tb3)
+    demo = get_package_share_path('rmf_layered_map_server_demo')
+    tb3 = get_package_share_path('nav2_minimal_tb3_sim')
+    nav = get_package_share_path('sp_demo_nav2_bringup')
+    site = get_package_share_path('rmf_path_server_demo') / 'maps/office.site.json'
+    _world(tmp, demo, tb3, site)
     _nav2_params(tmp, nav)
     (tmp / 'agents.yaml').write_text('agents:\n  robot1:\n')
 
@@ -291,7 +262,22 @@ def _launch(context):
         Node(
             package='ros_gz_bridge',
             executable='parameter_bridge',
-            parameters=[{'config_file': str(tmp / 'bridge.yaml')}],
+            namespace=_NS,
+            parameters=[{
+                'config_file': str(tb3 / 'configs/turtlebot3_waffle_bridge.yaml'),
+                'expand_gz_topic_names': True,
+            }],
+        ),
+        Node(
+            package='ros_gz_bridge',
+            executable='parameter_bridge',
+            name='door_bridge',
+            arguments=[
+                '/left/target@std_msgs/msg/Float64]gz.msgs.Double',
+                '/right/target@std_msgs/msg/Float64]gz.msgs.Double',
+                '/left/state@sensor_msgs/msg/JointState[gz.msgs.Model',
+                '/right/state@sensor_msgs/msg/JointState[gz.msgs.Model',
+            ],
         ),
         Node(
             package='robot_state_publisher',
@@ -300,22 +286,20 @@ def _launch(context):
             parameters=[{'use_sim_time': True, 'robot_description': urdf}],
             remappings=tf,
         ),
-        ExecuteProcess(
-            cmd=[
-                'ros2',
-                'launch',
-                'sp_demo_nav2_bringup',
-                'bringup_launch.py',
-                'namespace:=' + _NS[1:],
-                'use_namespace:=True',
-                'use_sim_time:=True',
-                f'map:={tmp}/office.yaml',
-                f'params_file:={tmp}/params.yaml',
-                'autostart:=False',
-                'use_composition:=False',
-            ],
-            output='screen',
-        ),
+        GroupAction(actions=[
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(str(nav / 'launch/bringup_launch.py')),
+                launch_arguments={
+                    'namespace': _NS.lstrip('/'),
+                    'use_namespace': 'True',
+                    'use_sim_time': 'True',
+                    'map': str(tmp / 'office.yaml'),
+                    'params_file': str(tmp / 'params.yaml'),
+                    'autostart': 'False',
+                    'use_composition': 'False',
+                }.items(),
+            ),
+        ]),
         Node(
             package='rmf_layered_map_server',
             executable='rmf_layered_map_server',
@@ -384,30 +368,23 @@ def _launch(context):
         package='rmf_layered_map_server_demo', executable='office_doors', output='screen'
     )
 
-    def after_start(event, context):
+    def on_exit(event, context):
         if context.is_shutdown:
             return
         if event.returncode:
-            raise RuntimeError('Nav2 failed to start')
-        return [mission]
-
-    def after_mission(event, context):
-        if context.is_shutdown:
-            return
-        if event.returncode:
-            raise RuntimeError('Office door demo failed')
+            raise RuntimeError(f'{event.process_name} failed')
+        if event.action is startup:
+            return [mission]
         return [EmitEvent(event=Shutdown(reason='Office run finished'))]
 
-    actions.extend(
-        [
-            RegisterEventHandler(OnProcessExit(target_action=startup, on_exit=after_start)),
-            RegisterEventHandler(OnProcessExit(target_action=mission, on_exit=after_mission)),
-            RegisterEventHandler(
-                OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: work.cleanup())])
-            ),
-        ]
-    )
-    return actions
+    return [
+        RegisterEventHandler(OnProcessExit(target_action=startup, on_exit=on_exit)),
+        RegisterEventHandler(OnProcessExit(target_action=mission, on_exit=on_exit)),
+        RegisterEventHandler(
+            OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: work.cleanup())])
+        ),
+        *actions,
+    ]
 
 
 def generate_launch_description():
