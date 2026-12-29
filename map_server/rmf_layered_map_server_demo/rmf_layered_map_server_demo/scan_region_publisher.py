@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+from math import atan2, cos, hypot, isfinite, sin
+
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import (
@@ -43,6 +46,69 @@ def filter_obstacle_points(obstacle_points, self_filter_radius):
         for x, y in obstacle_points
         if x * x + y * y > radius_squared
     ]
+
+
+def _anchor_position(anchor, category):
+    if 'Translate2D' in anchor:
+        return anchor['Translate2D']
+    if 'Pose3D' in anchor:
+        return anchor['Pose3D']['trans'][:2]
+    positions = anchor['CategorizedTranslate2D']
+    return positions.get(category, positions['General'])
+
+
+def _load_segments(site_file, map_name, groups):
+    with open(site_file, encoding='utf-8') as stream:
+        site = json.load(stream)
+
+    levels = [
+        level for level in site['levels'].values()
+        if level['properties']['name'] == map_name
+    ]
+    if len(levels) != 1:
+        raise ValueError(f'Expected one level named {map_name!r} in {site_file}')
+
+    level = levels[0]
+    segments = []
+    categories = {'doors': 'Door', 'walls': 'Wall'}
+    for group in groups:
+        if group not in categories:
+            raise ValueError(f'Unsupported site group {group!r}')
+        category = categories[group]
+        for key, item in level.get(group, {}).items():
+            start, end = item['anchors']
+            x, y = _anchor_position(level['anchors'][str(start)], category)
+            end_x, end_y = _anchor_position(level['anchors'][str(end)], category)
+            dx, dy = end_x - x, end_y - y
+            length = hypot(dx, dy)
+            if not isfinite(length) or length == 0:
+                raise ValueError(f'Invalid segment in {group}[{key}]')
+            segments.append((x, y, dx / length, dy / length, length))
+    return segments
+
+
+def _filter_site_hits(points, transform, segments, tolerance):
+    position = transform.translation
+    q = transform.rotation
+    yaw = atan2(
+        2.0 * (q.w * q.z + q.x * q.y),
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+    )
+    cosine, sine = cos(yaw), sin(yaw)
+
+    # Check distances in the map frame but publish points in the scan frame.
+    kept = []
+    for x, y in points:
+        map_x = position.x + cosine * x - sine * y
+        map_y = position.y + sine * x + cosine * y
+        for start_x, start_y, ux, uy, length in segments:
+            dx, dy = map_x - start_x, map_y - start_y
+            along = min(length, max(0.0, dx * ux + dy * uy))
+            if hypot(dx - along * ux, dy - along * uy) <= tolerance:
+                break
+        else:
+            kept.append((x, y))
+    return kept
 
 
 def make_scan_patches(clear_polygons, obstacle_points, ttl_sec):
@@ -107,6 +173,21 @@ class ScanRegionPublisher(Node):
             raise ValueError('beam_stride must be at least one')
         if self.self_filter_radius < 0.0:
             raise ValueError('self_filter_radius must not be negative')
+
+        site_file = self.declare_parameter('site_file', '').value
+        groups = self.declare_parameter('ignore_groups', ['doors']).value
+        self.ignore_tolerance = self.declare_parameter(
+            'ignore_tolerance', 0.10
+        ).value
+        if not isfinite(self.ignore_tolerance) or self.ignore_tolerance < 0:
+            raise ValueError('ignore_tolerance must be finite and non-negative')
+        self.segments = []
+        if site_file:
+            self.segments = _load_segments(site_file, self.map_name, groups)
+            self.get_logger().info(
+                f'Filtering scan hits within {self.ignore_tolerance} m of '
+                f'{len(self.segments)} segments on {self.map_name}'
+            )
 
         self.source_id = f'{self.robot_name}/scan'
         self.last_publish_stamp_sec = None
@@ -192,6 +273,11 @@ class ScanRegionPublisher(Node):
             obstacle_points,
             self.self_filter_radius,
         )
+        if self.segments:
+            obstacle_points = _filter_site_hits(
+                obstacle_points, transform.transform,
+                self.segments, self.ignore_tolerance,
+            )
         update = self.make_update(transform, clear_polygons, obstacle_points)
         self.region_update_publisher.publish(update)
         self.last_publish_stamp_sec = stamp_sec

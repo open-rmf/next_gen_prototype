@@ -31,6 +31,22 @@ By default, the demo opens three robot-local RViz windows and one combined-map v
 * `beam_stride:=1` and `publish_period_sec:=0.5` control scan sampling.
 * `max_observation_range:=2.5` and `ttl_sec:=10.0` control range and retention.
 
+## Ignore lidar hits on doors and walls
+
+Pass `site_file` and `map_name` to `nav2_observations.launch.py` or `replan_obstacle.launch.py` to ignore lidar hits on doors. Use an RMF site JSON file in the same frame as the map and set `map_name` to the level name. Both demos leave the filter off by default.
+
+For a robot on level `L1` of the Office map, run the scan publisher from the repository root.
+
+```bash
+ros2 run rmf_layered_map_server_demo scan_region_publisher --ros-args \
+  -p robot_name:=robot1 -p scan_topic:=/robot1/scan -p map_name:=L1 \
+  -p site_file:="$PWD/path_server/rmf_path_server_demo/maps/office.site.json"
+```
+
+By default, `ignore_groups` is `[doors]`. Pass `ignore_groups:='[walls]'` or `ignore_groups:='[doors, walls]'` to either launch file to filter walls alone or both groups.
+
+`scan_region_publisher` skips obstacle points within `ignore_tolerance` (default 0.10 m) of a selected segment. This can also hide a real obstacle in a doorway. The raw scan is unchanged and each clear sector still ends at the measured range.
+
 ## Two-Robot Obstacle Replanning Demo
 
 This demo connects the layered map server to the path server, plan executor, and Nav2 traffic bridge. It exercises the `CODE_PATH_BLOCKED` replanning flow from [PR #39](https://github.com/open-rmf/next_gen_prototype/pull/39).

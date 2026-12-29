@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from math import sqrt
+
+from geometry_msgs.msg import Transform
 from rmf_layered_map_msgs.msg import MapRegionPatch
 from rmf_layered_map_server_demo.scan_region_publisher import (
+    _filter_site_hits,
     filter_obstacle_points,
     make_scan_patches,
 )
@@ -44,3 +48,17 @@ def test_filters_current_scan_points_inside_robot_body():
     )
 
     assert points == [(0.3, 0.0)]
+
+
+def test_rotated_scan_keeps_obstacle_past_door_jamb():
+    transform = Transform()
+    transform.translation.x = 2.0
+    transform.translation.y = 3.0
+    transform.rotation.z = transform.rotation.w = sqrt(0.5)
+
+    # The door from (2, 4) to (2, 6) spans (1, 0) to (3, 0) in the scan.
+    segments = [(2, 4, 0, 1, 2)]
+    points = [(2, 0.05), (2, 0.2), (3.5, 0)]
+    assert _filter_site_hits(points, transform, segments, 0.1) == [
+        (2, 0.2), (3.5, 0),
+    ]

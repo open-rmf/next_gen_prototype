@@ -61,6 +61,9 @@ def generate_replan_launch_description(scenario_name):
         )
 
     map_file = LaunchConfiguration('map')
+    site_file = LaunchConfiguration('site_file')
+    ignore_groups = LaunchConfiguration('ignore_groups')
+    map_name = LaunchConfiguration('map_name')
     world_file = LaunchConfiguration('world')
     world_name = LaunchConfiguration('world_name')
     params_file = LaunchConfiguration('params_file')
@@ -90,6 +93,21 @@ def generate_replan_launch_description(scenario_name):
     )
 
     declarations = [
+        DeclareLaunchArgument(
+            'site_file',
+            default_value='',
+            description='Optional RMF site JSON for filtering lidar hits.',
+        ),
+        DeclareLaunchArgument(
+            'ignore_groups',
+            default_value='[doors]',
+            description='Site groups to ignore in scans. Supports doors and walls.',
+        ),
+        DeclareLaunchArgument(
+            'map_name',
+            default_value=scenario_config.map_name,
+            description='Observation map name matching the site level.',
+        ),
         DeclareLaunchArgument(
             'map',
             default_value=default_map,
@@ -192,7 +210,9 @@ def generate_replan_launch_description(scenario_name):
             parameters=[{
                 'robot_name': robot.name,
                 'map_frame': 'map',
-                'map_name': scenario_config.map_name,
+                'map_name': ParameterValue(map_name, value_type=str),
+                'site_file': ParameterValue(site_file, value_type=str),
+                'ignore_groups': ignore_groups,
                 'scan_topic': f'/{robot.name}/inner/scan',
                 'beam_stride': 1,
                 'publish_period_sec': 0.5,

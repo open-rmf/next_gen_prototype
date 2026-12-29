@@ -57,6 +57,9 @@ def generate_launch_description():
     nav2_share = get_package_share_directory('sp_demo_nav2_bringup')
 
     map_file = LaunchConfiguration('map')
+    site_file = LaunchConfiguration('site_file')
+    ignore_groups = LaunchConfiguration('ignore_groups')
+    map_name = LaunchConfiguration('map_name')
     params_file = LaunchConfiguration('params_file')
     use_nav2_rviz = LaunchConfiguration('use_nav2_rviz')
     use_global_rviz = LaunchConfiguration('use_global_rviz')
@@ -68,6 +71,21 @@ def generate_launch_description():
     max_observation_range = LaunchConfiguration('max_observation_range')
 
     declarations = [
+        DeclareLaunchArgument(
+            'site_file',
+            default_value='',
+            description='Optional RMF site JSON for filtering lidar hits.',
+        ),
+        DeclareLaunchArgument(
+            'ignore_groups',
+            default_value='[doors]',
+            description='Site groups to ignore in scans. Supports doors and walls.',
+        ),
+        DeclareLaunchArgument(
+            'map_name',
+            default_value='warehouse',
+            description='Observation map name matching the site level.',
+        ),
         DeclareLaunchArgument(
             'map',
             default_value=os.path.join(nav2_share, 'maps', 'warehouse.yaml'),
@@ -175,7 +193,9 @@ def generate_launch_description():
                 parameters=[{
                     'robot_name': robot_name,
                     'map_frame': 'map',
-                    'map_name': 'warehouse',
+                    'map_name': ParameterValue(map_name, value_type=str),
+                    'site_file': ParameterValue(site_file, value_type=str),
+                    'ignore_groups': ignore_groups,
                     'scan_topic': f'/{robot_name}/inner/scan',
                     'beam_stride': ParameterValue(beam_stride, value_type=int),
                     'publish_period_sec': ParameterValue(
