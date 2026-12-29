@@ -13,6 +13,13 @@ This tutorial walks through loading an Open-RMF `.site.json` guided navigation g
 > [!WARNING]
 > **Single nav-graph limitation:** `NavGraphCcbsPlanner` does not support separate per-robot or per-fleet nav-graphs yet. All agents plan on one shared graph: leaving `graph_name` empty merges all guided lanes in the `.site.json` into a single combined graph (allowing every robot to use every lane), while setting `graph_name` restricts all robots to that single graph.
 
+
+## Why Use `NavGraphCcbsPlanner`?
+
+- You want your robots to follow fixed path layouts
+- You have less than 10 robots
+- You care about optimality of the paths
+
 ---
 
 ## Prerequisites
@@ -24,7 +31,7 @@ This tutorial walks through loading an Open-RMF `.site.json` guided navigation g
 
 ## Step 1: Prepare Your `.site.json` Nav-Graph
 
-You can author or export a `.site.json` file from `rmf_site_editor`. `rmf_site_nav_adapter` reads the following sections:
+You can author or export a `.site.json` file from [`rmf_site_editor`](https://github.com/open-rmf/rmf_site). `rmf_site_nav_adapter` reads the following sections:
 
 - `levels.<id>.anchors`: 2D coordinates (`Translate2D: [x, y]`) referenced by lanes and locations.
 - `navigation.guided.graphs`: Named nav-graph definitions (selectable via `graph_name`).
@@ -33,8 +40,9 @@ You can author or export a `.site.json` file from `rmf_site_editor`. `rmf_site_n
   - `reverse`: `Same`, `Different` (with its own `speed_limit` / `orientation_constraint`), or `Disable` (one-way lane).
 - `navigation.guided.locations`: Named waypoints attached to an anchor (usable directly in `Destination` `TargetNode` constraints, and recognized as docks if tagged with `Dock`).
 
-> **[Screenshot Placeholder: Open-RMF Site Editor]**
-> *Insert screenshot of a guided nav-graph (`office.site.json` or custom site) open in `rmf_site_editor`, showing anchors, lanes, and named locations.*
+**Note:** Lane-level `orientation_constraint` values are parsed onto `GuidedLaneEdge`, but are not yet enforced during CCBS planning or propagated to intermediate `Plan` waypoints. Goal-level `TargetOrientation` constraints on `Destination` messages (including docking) remain preserved and enforced on the final waypoint.
+
+![Open-RMF Site Editor](images/rmf_site_editor_office.png)
 
 ### Minimal `.site.json` Example
 
@@ -105,18 +113,15 @@ ros2 launch rmf_path_server_demo demo_office_navgraph.launch.py host:=0.0.0.0
 1. Open `http://localhost:8080/` in your browser.
 2. Click **Load 4-Robot Office Swap** to stage 4 robots on named office locations (`coe <-> lounge`, `supplies <-> hardware_2`).
 
-> **[Screenshot Placeholder: Staged 4-Robot Office Swap]**
-> *Insert screenshot of `office_navgraph.html` in Setup Mode after clicking "Load 4-Robot Office Swap", showing the 4 staged robots, named location pins, and the office floorplan.*
+![Staged 4-Robot Office Swap](images/office_navgraph_staged.png)
 
 3. Click **Send Scenario** to trigger CCBS planning and watch the robots navigate along the guided lanes with live traffic dependencies.
 
-> **[Screenshot Placeholder: Live Multi-Robot CCBS Execution]**
-> *Insert screenshot of the 4 robots mid-swap in Live Mode, highlighting planned nav-graph paths and active traffic dependency arrows.*
+![Live Multi-Robot CCBS Execution](images/office_navgraph_live.png)
 
 4. While running (or after arrival), select any robot and click near a named location on the canvas (clicks within `0.6` m snap to the nearest nav-graph node) to send a new goal and trigger a live replan.
 
-> **[Screenshot Placeholder: Dynamic Replan / Scenario Complete]**
-> *Insert screenshot after all 4 robots reach their swapped destinations or during a live replan to a clicked location.*
+![Scenario Complete](images/office_navgraph_complete.png)
 
 ---
 
