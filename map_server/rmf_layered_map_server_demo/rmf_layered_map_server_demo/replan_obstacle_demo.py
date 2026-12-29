@@ -133,13 +133,13 @@ def bar_marker(marker_id, scenario):
     return marker
 
 
-def box_sdf(name, x, y, size_x, size_y, size_z, color):
+def box_sdf(name, x, y, size_x, size_y, size_z, color, *, yaw=0.0):
     """Build SDF for a static box."""
     rgba = ' '.join(str(channel) for channel in color)
     return (
         "<sdf version='1.7'>"
         f"<model name='{name}'>"
-        f'<pose>{x} {y} {size_z / 2.0} 0 0 0</pose>'
+        f'<pose>{x} {y} {size_z / 2.0} 0 0 {yaw}</pose>'
         '<static>true</static>'
         "<link name='link'>"
         "<visual name='visual'>"

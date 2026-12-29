@@ -14,10 +14,8 @@
 
 """Drive a TurtleBot3 up to the closed Office door in Gazebo."""
 
-import json
 import os
 import tempfile
-from math import atan2, dist
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -42,6 +40,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from PIL import Image, ImageDraw
 
+from rmf_layered_map_server_demo.office_doors import _office_blocks
 from rmf_layered_map_server_demo.replan_obstacle_demo import box_sdf
 from rmf_layered_map_server_demo.scan_region_publisher import _edge, _load_level
 
@@ -60,40 +59,27 @@ def _world(tmp, demo, tb3, site):
         if model.get('name') != 'ground_plane':
             world.remove(model)
 
-    blocks = []
-
-    def block(name, x, y, yaw, length, depth, height):
-        blocks.append((name, x, y, yaw, length, depth, height))
-        sdf = box_sdf(name, x, y, length, depth, height, (0.7, 0.7, 0.7, 1.0))
-        model = ET.fromstring(sdf).find('model')
-        model.find('pose').text = f'{x} {y} {height / 2} 0 0 {yaw}'
-        world.append(model)
-
-    def segment(name, a, b, depth):
-        block(
-            name,
-            (a[0] + b[0]) / 2,
-            (a[1] + b[1]) / 2,
-            atan2(b[1] - a[1], b[0] - a[0]),
-            dist(a, b),
-            depth,
-            2.0,
-        )
+    for name, x, y, yaw, length, depth, height in _office_blocks(level):
+        sdf = box_sdf(name, x, y, length, depth, height, (0.7, 0.7, 0.7, 1.0), yaw=yaw)
+        world.append(ET.fromstring(sdf).find('model'))
 
     # Rasterize the same walls at Nav2 resolution to keep AMCL aligned.
-    grid = Image.new('L', (480, 260), 254)
-    draw = ImageDraw.Draw(grid)
-    for key, wall in level['walls'].items():
-        a, b = _edge(level, wall, 'Wall')
-        draw.line([((x - 1) / 0.05, -y / 0.05 - 1) for x, y in (a, b)], fill=0, width=2)
-        segment('wall_' + key, a, b, 0.09)
-    grid.save(tmp / 'office.png')
     metadata = yaml.safe_load(site.with_name('office_grid.yaml').read_text())
-    metadata.update(image='office.png', resolution=0.05)
+    resolution = 0.05
+    origin_x, origin_y, _ = metadata['origin']
+    with Image.open(site.with_name(metadata['image'])) as image:
+        size = tuple(round(n * metadata['resolution'] / resolution) for n in image.size)
+    grid = Image.new('L', size, 254)
+    draw = ImageDraw.Draw(grid)
+    for wall in level['walls'].values():
+        pixels = [
+            ((x - origin_x) / resolution, grid.height - 1 - (y - origin_y) / resolution)
+            for x, y in _edge(level, wall, 'Wall')
+        ]
+        draw.line(pixels, fill=0, width=2)
+    grid.save(tmp / 'office.png')
+    metadata.update(image='office.png', resolution=resolution)
     (tmp / 'office.yaml').write_text(yaml.safe_dump(metadata))
-    door = next(d for d in level['doors'].values() if d['name'] == 'main_door')
-    segment('main_door', *_edge(level, door, 'Door'), depth=0.05)
-    block('parcel', 14.18, -3.32, 0.0, 0.42, 0.42, 0.5)
 
     sdf = xacro.process_file(str(tb3 / 'urdf/gz_waffle.sdf.xacro'), mappings={'namespace': _NS})
     robot = ET.fromstring(sdf.toxml()).find('model')
@@ -103,7 +89,6 @@ def _world(tmp, demo, tb3, site):
         for sensor in link.findall('sensor'):
             if 'camera' in sensor.get('type') or 'depth' in sensor.get('type'):
                 link.remove(sensor)
-    (tmp / 'geometry.json').write_text(json.dumps(blocks))
     world.append(robot)
     tree.write(tmp / 'office.sdf')
 
@@ -271,18 +256,16 @@ def _launch(context):
             executable='scan_region_publisher',
             namespace=_NS,
             remappings=tf,
-            parameters=[
-                dict(
-                    robot_name='robot1',
-                    map_name='L1',
-                    scan_topic=_NS + '/scan',
-                    site_file=str(site),
-                    self_filter_radius=0.22,
-                    publish_period_sec=0.0,
-                    ttl_sec=0.55,
-                    max_observation_range=3.6,
-                )
-            ],
+            parameters=[{
+                'robot_name': 'robot1',
+                'map_name': 'L1',
+                'scan_topic': _NS + '/scan',
+                'site_file': str(site),
+                'self_filter_radius': 0.22,
+                'publish_period_sec': 0.0,
+                'ttl_sec': 0.55,
+                'max_observation_range': 3.6,
+            }],
         ),
         Node(
             package='rmf_simple_destination_server',
@@ -302,18 +285,12 @@ def _launch(context):
         ),
         startup,
     ]
-    if IfCondition(LaunchConfiguration('rviz')).evaluate(context):
+    views = []
+    show_rviz = IfCondition(LaunchConfiguration('rviz')).evaluate(context)
+    if show_rviz:
         _rviz(tmp, demo, nav)
-        actions.append(
-            Node(
-                package='rmf_layered_map_server_demo',
-                executable='office_view',
-                parameters=[{'geometry_file': str(tmp / 'geometry.json')}],
-                output='screen',
-            )
-        )
         for view in ('OfficeMap', 'Office3D'):
-            actions.append(
+            views.append(
                 Node(
                     package='rviz2',
                     executable='rviz2',
@@ -326,7 +303,10 @@ def _launch(context):
                 )
             )
     mission = Node(
-        package='rmf_layered_map_server_demo', executable='office_doors', output='screen'
+        package='rmf_layered_map_server_demo',
+        executable='office_doors',
+        parameters=[{'site_file': str(site) if show_rviz else ''}],
+        output='screen',
     )
 
     def on_exit(event, context):
@@ -335,7 +315,7 @@ def _launch(context):
         if event.returncode:
             raise RuntimeError(f'{event.process_name} failed')
         if event.action is startup:
-            return [mission]
+            return [*views, mission]
         return [EmitEvent(event=Shutdown(reason='Office run finished'))]
 
     return [
