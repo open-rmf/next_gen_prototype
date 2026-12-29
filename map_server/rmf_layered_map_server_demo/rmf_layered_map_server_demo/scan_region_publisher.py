@@ -54,10 +54,17 @@ def _anchor_position(anchor, category):
     if 'Pose3D' in anchor:
         return anchor['Pose3D']['trans'][:2]
     positions = anchor['CategorizedTranslate2D']
-    return positions.get(category, positions['General'])
+    return positions[category] if category in positions else positions['General']
 
 
-def _load_segments(site_file, map_name, groups):
+def _edge(level, item, category):
+    return [
+        _anchor_position(level['anchors'][str(key)], category)
+        for key in item['anchors']
+    ]
+
+
+def _load_level(site_file, map_name):
     with open(site_file, encoding='utf-8') as stream:
         site = json.load(stream)
 
@@ -68,7 +75,11 @@ def _load_segments(site_file, map_name, groups):
     if len(levels) != 1:
         raise ValueError(f'Expected one level named {map_name!r} in {site_file}')
 
-    level = levels[0]
+    return levels[0]
+
+
+def _load_segments(site_file, map_name, groups):
+    level = _load_level(site_file, map_name)
     segments = []
     categories = {'doors': 'Door', 'walls': 'Wall'}
     for group in groups:
@@ -76,9 +87,7 @@ def _load_segments(site_file, map_name, groups):
             raise ValueError(f'Unsupported site group {group!r}')
         category = categories[group]
         for key, item in level.get(group, {}).items():
-            start, end = item['anchors']
-            x, y = _anchor_position(level['anchors'][str(start)], category)
-            end_x, end_y = _anchor_position(level['anchors'][str(end)], category)
+            (x, y), (end_x, end_y) = _edge(level, item, category)
             dx, dy = end_x - x, end_y - y
             length = hypot(dx, dy)
             if not isfinite(length) or length == 0:

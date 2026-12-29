@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run the Office doorway comparison with one Gazebo robot and two map servers."""
+"""Run a TurtleBot3 through the Office doorway in Gazebo."""
 
 import json
 import os
@@ -24,6 +24,7 @@ from xml.etree import ElementTree as ET
 import xacro
 import yaml
 from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     EmitEvent,
@@ -38,11 +39,11 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from PIL import Image, ImageDraw
 
-from launch import LaunchDescription
-from rmf_layered_map_server_demo.scan_region_publisher import _anchor_position
+from rmf_layered_map_server_demo.scan_region_publisher import _edge, _load_level
 
-NS = '/robot1/inner'
-START = (10.9, -3.7, 0.0)
+
+_NS = '/robot1/inner'
+_START = (10.9, -3.7, 0.0)
 
 
 def _share(name):
@@ -58,9 +59,6 @@ def _world(tmp, demo, tb3, level):
         if model.get('name') != 'ground_plane':
             world.remove(model)
 
-    def edge(item, category):
-        return [_anchor_position(level['anchors'][str(i)], category) for i in item['anchors']]
-
     blocks = []
 
     def block(name, x, y, yaw, length, depth, height, hinge=False):
@@ -68,6 +66,23 @@ def _world(tmp, demo, tb3, level):
         geometry = f'<geometry><box><size>{length} {depth} {height}</size></box></geometry>'
         offset = length / 2 + 0.055 if hinge else 0
         pose = f'<pose>{offset} 0 {height / 2} 0 0 0</pose>'
+        joint = ''
+        if hinge:
+            joint = f"""
+                <joint name="hinge" type="revolute">
+                  <parent>world</parent><child>panel</child>
+                  <axis><xyz>0 0 1</xyz><limit><lower>-1.58</lower><upper>1.58</upper>
+                  <effort>1000000</effort><velocity>0.8</velocity></limit></axis>
+                </joint>
+                <plugin filename="gz-sim-joint-position-controller-system"
+                        name="gz::sim::systems::JointPositionController">
+                  <joint_name>hinge</joint_name><topic>/{name}/target</topic>
+                  <use_velocity_commands>true</use_velocity_commands>
+                </plugin>
+                <plugin filename="gz-sim-joint-state-publisher-system"
+                        name="gz::sim::systems::JointStatePublisher">
+                  <topic>/{name}/state</topic><joint_name>hinge</joint_name>
+                </plugin>"""
         model = ET.fromstring(f"""
             <model name="{name}">
               <static>{str(not hinge).lower()}</static>
@@ -76,38 +91,15 @@ def _world(tmp, demo, tb3, level):
                 <collision name="body">{pose}{geometry}</collision>
                 <visual name="body">{pose}{geometry}</visual>
               </link>
+              {joint}
             </model>""")
-        if hinge:
-            model.append(
-                ET.fromstring("""
-                <joint name="hinge" type="revolute">
-                  <parent>world</parent><child>panel</child>
-                  <axis><xyz>0 0 1</xyz><limit><lower>-1.58</lower><upper>1.58</upper>
-                  <effort>1000000</effort><velocity>0.8</velocity></limit></axis>
-                </joint>""")
-            )
-            model.append(
-                ET.fromstring(f"""
-                <plugin filename="gz-sim-joint-position-controller-system"
-                        name="gz::sim::systems::JointPositionController">
-                  <joint_name>hinge</joint_name><topic>/{name}/target</topic>
-                  <use_velocity_commands>true</use_velocity_commands>
-                </plugin>""")
-            )
-            model.append(
-                ET.fromstring(f"""
-                <plugin filename="gz-sim-joint-state-publisher-system"
-                        name="gz::sim::systems::JointStatePublisher">
-                  <topic>/{name}/state</topic><joint_name>hinge</joint_name>
-                </plugin>""")
-            )
         world.append(model)
 
     # Rasterize the same walls at Nav2 resolution to keep AMCL aligned.
     grid = Image.new('L', (480, 260), 254)
     draw = ImageDraw.Draw(grid)
     for key, wall in level['walls'].items():
-        a, b = edge(wall, 'Wall')
+        a, b = _edge(level, wall, 'Wall')
         draw.line([((x - 1) / 0.05, -y / 0.05 - 1) for x, y in (a, b)], fill=0, width=2)
         block(
             'wall_' + key,
@@ -125,15 +117,15 @@ def _world(tmp, demo, tb3, level):
     metadata.update(image='office.png', resolution=0.05)
     (tmp / 'office.yaml').write_text(yaml.safe_dump(metadata))
     door = next(d for d in level['doors'].values() if d['name'] == 'main_door')
-    a, b = edge(door, 'Door')
+    a, b = _edge(level, door, 'Door')
     for name, p, q in [('left', a, b), ('right', b, a)]:
         block(name, *p, atan2(q[1] - p[1], q[0] - p[0]), dist(a, b) / 2 - 0.065, 0.05, 2.0, True)
     block('parcel', 14.18, -3.32, 0.0, 0.42, 0.42, 0.5)
 
-    sdf = xacro.process_file(str(tb3 / 'urdf/gz_waffle.sdf.xacro'), mappings={'namespace': NS})
+    sdf = xacro.process_file(str(tb3 / 'urdf/gz_waffle.sdf.xacro'), mappings={'namespace': _NS})
     robot = ET.fromstring(sdf.toxml()).find('model')
     robot.set('name', 'robot1')
-    robot.find('pose').text = f'{START[0]} {START[1]} 0.01 0 0 {START[2]}'
+    robot.find('pose').text = f'{_START[0]} {_START[1]} 0.01 0 0 {_START[2]}'
     for link in robot.findall('link'):
         for sensor in link.findall('sensor'):
             if 'camera' in sensor.get('type') or 'depth' in sensor.get('type'):
@@ -143,17 +135,17 @@ def _world(tmp, demo, tb3, level):
     tree.write(tmp / 'office.sdf')
 
 
-def _rviz(tmp, demo, nav, compare):
+def _rviz(tmp, demo, nav):
     config = yaml.safe_load((demo / 'rviz/nav2_observations.rviz').read_text())
     nav_config = yaml.safe_load((nav / 'rviz/nav2_namespaced_view.rviz').read_text())
     vm = config['Visualization Manager']
+    vm['Global Options']['Background Color'] = '237; 242; 243'
     displays = {d['Name']: d for d in vm['Displays']}
-    robot, scan = [
-        next(
-            d for d in nav_config['Visualization Manager']['Displays'] if d['Class'].endswith(kind)
-        )
-        for kind in ('RobotModel', 'LaserScan')
-    ]
+    nav_displays = {
+        d['Class']: d for d in nav_config['Visualization Manager']['Displays']
+    }
+    robot = nav_displays['rviz_default_plugins/RobotModel']
+    scan = nav_displays['rviz_default_plugins/LaserScan']
     robot.update(Enabled=True, Value=True)
     robot['Description Topic']['Durability Policy'] = 'Transient Local'
     scan.update(
@@ -165,19 +157,26 @@ def _rviz(tmp, demo, nav, compare):
         }
     )
     scene = displays['Scenario Robots, Goals, and Obstacle']
-    scene.update(Name='Office', Namespaces={})
+    scene.update(Name='Gazebo scene', Namespaces={}, Enabled=True, Value=True)
     scene['Topic'].update(Value='/office/scene', **{'Durability Policy': 'Volatile'})
+    filtered = displays['Combined Global Map']
+    filtered['Name'] = 'Filtered map'
+    plan = dict(scene, Name='RMF plan', Namespaces={'Scene': False})
+    vm['Displays'] = [filtered, plan]
+    vm['Views']['Current'] = {
+        'Class': 'rviz_default_plugins/TopDownOrtho',
+        'Scale': 164.0,
+        'X': 12.9,
+        'Y': -2.86,
+        'Angle': 0.0,
+        'Target Frame': '<Fixed Frame>',
+    }
+    config['Panels'] = []
+    config['Window Geometry'] = dict(Width=918, Height=810, X=0, Y=0)
+    (tmp / 'OfficeMap.rviz').write_text(yaml.safe_dump(config, sort_keys=False))
+
+    scan.update(Name='Raw lidar', Enabled=True, Value=True)
     vm['Displays'] = [displays['Grid'], scene, robot, scan]
-    for title in ('Unfiltered', 'Filtered') if compare else ():
-        vm['Displays'].append(
-            {
-                'Class': 'rviz_default_plugins/Image',
-                'Name': title + ' map',
-                'Enabled': True,
-                'Value': True,
-                'Topic': {'Value': '/office/' + title.lower(), 'Depth': 1},
-            }
-        )
     vm['Views']['Current'] = {
         'Class': 'rviz_default_plugins/Orbit',
         'Distance': 5.6,
@@ -187,30 +186,15 @@ def _rviz(tmp, demo, nav, compare):
         'Target Frame': '<Fixed Frame>',
         'Near Clip Distance': 0.01,
     }
-    config['Panels'] = []
-    if compare:
-        # Keep both map panels visible alongside the robot.
-        config['Window Geometry'] = {
-            'Width': 1856,
-            'Height': 1030,
-            'X': 0,
-            'Y': 0,
-            'QMainWindow State': (
-                '000000ff00000000fd000000010000000000000226000003c1fc0200000002fb0000001c0055006e'
-                '00660069006c007400650072006500640020006d006100700100000042000001de0000001800ffff'
-                'fffb0000001800460069006c007400650072006500640020006d006100700100000226000001dd00'
-                '00001800ffffff00000554000003c100000004000000040000000800000008fc0000000100000002'
-                '000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000'
-            ),
-        }
-    (tmp / 'Office.rviz').write_text(yaml.safe_dump(config, sort_keys=False))
+    config['Window Geometry']['X'] = 920
+    (tmp / 'Office3D.rviz').write_text(yaml.safe_dump(config, sort_keys=False))
 
 
 def _bridge(tmp, tb3):
     topics = yaml.safe_load((tb3 / 'configs/turtlebot3_waffle_bridge.yaml').read_text())
     for topic in topics:
         if not topic['topic_name'].startswith('/'):
-            topic['topic_name'] = NS + '/' + topic['topic_name']
+            topic['topic_name'] = _NS + '/' + topic['topic_name']
     for name in ('left', 'right'):
         topics.extend(
             [
@@ -233,13 +217,18 @@ def _bridge(tmp, tb3):
 
 def _nav2_params(tmp, nav):
     params = yaml.safe_load((nav / 'params/nav2_multirobot_params_all.yaml').read_text())
+    # Localize against the walls. The closed door and box are absent from the static map.
     params['amcl']['ros__parameters'].update(
+        laser_model_type='likelihood_field_prob',
+        do_beamskip=True,
+        beam_skip_distance=0.2,
+        transform_tolerance=0.25,
         update_min_d=0.04,
         update_min_a=0.04,
-        alpha1=0.02,
-        alpha2=0.02,
-        alpha3=0.02,
-        alpha4=0.02,
+        alpha1=0.002,
+        alpha2=0.002,
+        alpha3=0.002,
+        alpha4=0.002,
         max_beams=120,
         sigma_hit=0.07,
         z_hit=0.9,
@@ -261,46 +250,7 @@ def _nav2_params(tmp, nav):
     (tmp / 'params.yaml').write_text(yaml.safe_dump(params))
 
 
-def _map_nodes(site, tf, filtered):
-    suffix = 'filtered' if filtered else 'baseline'
-    prefix = '' if filtered else '/baseline'
-    updates = prefix + '/map/region_updates'
-    return [
-        Node(
-            package='rmf_layered_map_server',
-            executable='rmf_layered_map_server',
-            name='layered_' + suffix,
-            remappings=[
-                ('/map/static', NS + '/map'),
-                ('/map/region_updates', updates),
-                ('/map/source_contributions', prefix + '/map/source_contributions'),
-                ('/map', prefix + '/map'),
-            ],
-        ),
-        Node(
-            package='rmf_layered_map_server_demo',
-            executable='scan_region_publisher',
-            namespace=NS,
-            name='scan_' + suffix,
-            remappings=tf + [('/map/region_updates', updates)],
-            parameters=[
-                dict(
-                    robot_name='robot1',
-                    map_name='L1',
-                    scan_topic=NS + '/scan',
-                    site_file=str(site) if filtered else '',
-                    self_filter_radius=0.22,
-                    publish_period_sec=0.0,
-                    ttl_sec=0.55,
-                    max_observation_range=3.6,
-                )
-            ],
-        ),
-    ]
-
-
 def _launch(context):
-    compare = IfCondition(LaunchConfiguration('compare')).evaluate(context)
     work = tempfile.TemporaryDirectory(prefix='office_doors_')
     tmp = Path(work.name)
     demo = _share('rmf_layered_map_server_demo')
@@ -308,13 +258,7 @@ def _launch(context):
     nav = _share('sp_demo_nav2_bringup')
     maps = _share('rmf_path_server_demo') / 'maps'
     site = maps / 'office.site.json'
-    level = next(
-        level
-        for level in json.loads(site.read_text())['levels'].values()
-        if level['properties']['name'] == 'L1'
-    )
-    _world(tmp, demo, tb3, level)
-
+    _world(tmp, demo, tb3, _load_level(site, 'L1'))
     _bridge(tmp, tb3)
     _nav2_params(tmp, nav)
     (tmp / 'agents.yaml').write_text('agents:\n  robot1:\n')
@@ -325,13 +269,12 @@ def _launch(context):
             urdf = urdf.replace(
                 f'tb3_sim/models/{mesh}.dae', f'tb3_sim/models/turtlebot3_model/meshes/{mesh}.dae'
             )
-    (tmp / 'robot.urdf').write_text(urdf)
     tf = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
     startup = Node(
         package='demo_world',
         executable='staged_nav2_init',
-        namespace=NS,
-        arguments=list(map(str, START)),
+        namespace=_NS,
+        arguments=list(map(str, _START)),
         remappings=tf,
         parameters=[{'use_sim_time': True}],
         output='screen',
@@ -353,9 +296,8 @@ def _launch(context):
         Node(
             package='robot_state_publisher',
             executable='robot_state_publisher',
-            arguments=[str(tmp / 'robot.urdf')],
-            namespace=NS,
-            parameters=[{'use_sim_time': True}],
+            namespace=_NS,
+            parameters=[{'use_sim_time': True, 'robot_description': urdf}],
             remappings=tf,
         ),
         ExecuteProcess(
@@ -364,7 +306,7 @@ def _launch(context):
                 'launch',
                 'sp_demo_nav2_bringup',
                 'bringup_launch.py',
-                'namespace:=' + NS[1:],
+                'namespace:=' + _NS[1:],
                 'use_namespace:=True',
                 'use_sim_time:=True',
                 f'map:={tmp}/office.yaml',
@@ -374,47 +316,70 @@ def _launch(context):
             ],
             output='screen',
         ),
-        startup,
-    ]
-    actions.extend(_map_nodes(site, tf, filtered=True))
-    if compare:
-        actions.extend(_map_nodes(site, tf, filtered=False))
-    for pkg in ('rmf_simple_destination_server', 'rmf_path_server', 'rmf_plan_executor'):
-        args = (
-            ['--ros-args', '-p', 'planning_grid_resolution:=0.5']
-            if pkg == 'rmf_path_server'
-            else []
-        )
-        actions.append(Node(package=pkg, executable=pkg, arguments=args))
-    actions.append(
+        Node(
+            package='rmf_layered_map_server',
+            executable='rmf_layered_map_server',
+            remappings=[('/map/static', _NS + '/map')],
+        ),
+        Node(
+            package='rmf_layered_map_server_demo',
+            executable='scan_region_publisher',
+            namespace=_NS,
+            remappings=tf,
+            parameters=[
+                dict(
+                    robot_name='robot1',
+                    map_name='L1',
+                    scan_topic=_NS + '/scan',
+                    site_file=str(site),
+                    self_filter_radius=0.22,
+                    publish_period_sec=0.0,
+                    ttl_sec=0.55,
+                    max_observation_range=3.6,
+                )
+            ],
+        ),
+        Node(
+            package='rmf_simple_destination_server',
+            executable='rmf_simple_destination_server',
+        ),
+        Node(
+            package='rmf_path_server',
+            executable='rmf_path_server',
+            arguments=['--ros-args', '-p', 'planning_grid_resolution:=0.5'],
+        ),
+        Node(package='rmf_plan_executor', executable='rmf_plan_executor'),
         Node(
             package='rmf_nav2_traffic',
             executable='nav2_traffic',
             arguments=['-c', str(tmp / 'agents.yaml')],
             parameters=[{'use_sim_time': True}],
-        )
-    )
+        ),
+        startup,
+    ]
     if IfCondition(LaunchConfiguration('rviz')).evaluate(context):
-        _rviz(tmp, demo, nav, compare)
-        actions.extend(
-            [
-                Node(
-                    package='rmf_layered_map_server_demo',
-                    executable='office_view',
-                    parameters=[{'geometry_file': str(tmp / 'geometry.json'), 'compare': compare}],
-                    output='screen',
-                ),
+        _rviz(tmp, demo, nav)
+        actions.append(
+            Node(
+                package='rmf_layered_map_server_demo',
+                executable='office_view',
+                parameters=[{'geometry_file': str(tmp / 'geometry.json')}],
+                output='screen',
+            )
+        )
+        for view in ('OfficeMap', 'Office3D'):
+            actions.append(
                 Node(
                     package='rviz2',
                     executable='rviz2',
-                    namespace=NS,
+                    name=view,
+                    namespace=_NS,
                     remappings=tf,
-                    arguments=['-d', str(tmp / 'Office.rviz')],
+                    arguments=['-d', str(tmp / f'{view}.rviz')],
                     parameters=[{'use_sim_time': True}],
                     output='screen',
-                ),
-            ]
-        )
+                )
+            )
     mission = Node(
         package='rmf_layered_map_server_demo', executable='office_doors', output='screen'
     )
@@ -446,16 +411,11 @@ def _launch(context):
 
 
 def generate_launch_description():
-    """Launch the Office door demo with optional RViz and unfiltered map."""
+    """Launch the Office door demo with optional RViz."""
     return LaunchDescription(
         [
             DeclareLaunchArgument(
-                'rviz', default_value='true', description='Show the robot in RViz'
-            ),
-            DeclareLaunchArgument(
-                'compare',
-                default_value='true',
-                description='Also run an unfiltered map server for comparison',
+                'rviz', default_value='true', description='Show the map and 3D scene in RViz'
             ),
             OpaqueFunction(function=_launch),
         ]

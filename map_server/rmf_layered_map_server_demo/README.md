@@ -1,6 +1,6 @@
 # Layered Map Server Demos
 
-This package contains three demonstrations of the layered map server.
+This package demonstrates how the layered map server combines a static map with robot observations.
 
 ## TTL Smoke Test
 
@@ -31,33 +31,27 @@ By default, the demo opens three robot-local RViz windows and one combined-map v
 * `beam_stride:=1` and `publish_period_sec:=0.5` control scan sampling.
 * `max_observation_range:=2.5` and `ttl_sec:=10.0` control range and retention.
 
-## Ignore lidar hits on doors and walls
+## Office Door Demo
 
-Pass `site_file` and `map_name` to `nav2_observations.launch.py` or `replan_obstacle.launch.py` to ignore lidar hits on doors. Use an RMF site JSON file in the same frame as the map and set `map_name` to the level name. Both demos leave the filter off by default.
-
-For a robot on level `L1` of the Office map, run the scan publisher from the repository root.
-
-```bash
-ros2 run rmf_layered_map_server_demo scan_region_publisher --ros-args \
-  -p robot_name:=robot1 -p scan_topic:=/robot1/scan -p map_name:=L1 \
-  -p site_file:="$PWD/path_server/rmf_path_server_demo/maps/office.site.json"
-```
-
-By default, `ignore_groups` is `[doors]`. Pass `ignore_groups:='[walls]'` or `ignore_groups:='[doors, walls]'` to either launch file to filter walls alone or both groups.
-
-`scan_region_publisher` skips obstacle points within `ignore_tolerance` (default 0.10 m) of a selected segment. This can also hide a real obstacle in a doorway. The raw scan is unchanged and each clear sector still ends at the measured range.
-
-### Office door demo
+A TurtleBot3 approaches `main_door` on L1 of the Office site, waits for both panels to open, then drives through. Gazebo runs headless and needs EGL for the lidar.
 
 ```bash
 ros2 launch rmf_layered_map_server_demo office_doors.launch.py
 ```
 
-A TurtleBot3 approaches `main_door` on L1 of the Office site, waits for both panels to open, then drives through. The demo sends two navigation goals through RMF and opens the door between them. Gazebo runs headless and needs EGL for the lidar.
+The left RViz window shows the shared map and the RMF plan in green. The right window shows the robot and the raw lidar scan in orange. While the door is closed, the scan should hit the door but the doorway should stay clear on the map. The box beside the door should appear in both views.
 
-Both maps in RViz use the same scan. While the door is closed, look for the red cells across the doorway in the unfiltered map. A few hits can still show up on the filtered map if the robot’s pose estimate is off. The box next to the door should show up in both maps. RMF uses the filtered map and Nav2 still sees the raw scan.
+As the panels swing away from the closed door segment, they can appear on the shared map. Nav2 uses the raw scan throughout the demo.
 
-Use `compare:=false` to skip the unfiltered map or `rviz:=false` to run without RViz. The launch exits when the robot reaches the second goal.
+Use `rviz:=False` to run without RViz. The launch exits when the robot reaches the second goal.
+
+### Filtering lidar hits on doors and walls
+
+The Office demo passes `site_file` and `map_name` to `scan_region_publisher`. To enable filtering in `nav2_observations.launch.py` or `replan_obstacle.launch.py`, pass an RMF site JSON file in the same frame as the map and set `map_name` to the level name.
+
+By default, `ignore_groups` is `[doors]`. Use `ignore_groups:='[walls]'` or `ignore_groups:='[doors, walls]'` to filter walls alone or both groups.
+
+The scan publisher skips obstacle points within `ignore_tolerance` (default 0.10 m) of a selected segment. This can also hide a real obstacle in a doorway. Each clear sector still ends at the measured range.
 
 ## Two-Robot Obstacle Replanning Demo
 

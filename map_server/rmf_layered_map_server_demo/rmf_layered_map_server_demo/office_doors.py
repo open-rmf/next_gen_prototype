@@ -12,19 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Send two outer RMF goals and request the Gazebo door between them."""
+"""Open the Gazebo door between two RMF navigation goals."""
 
 import time
 
 import rclpy
 from action_msgs.msg import GoalStatus
 from nav2_msgs.action import NavigateToPose
-from nav_msgs.msg import Odometry
 from rclpy.action import ActionClient
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Float64, String
+from std_msgs.msg import Float64
 
-from rmf_layered_map_server_demo.replan_obstacle_demo import make_navigation_goal
+from .replan_obstacle_demo import make_navigation_goal
 
 
 def main():
@@ -32,7 +31,6 @@ def main():
     rclpy.init()
     node = rclpy.create_node('office_mission')
     client = ActionClient(node, NavigateToPose, '/robot1/navigate_to_pose')
-    state = node.create_publisher(String, '/office/status', 5)
     angles = {}
     targets = {}
     for side in ('left', 'right'):
@@ -43,17 +41,6 @@ def main():
             lambda m, side=side: angles.update({side: m.position[0]}),
             5,
         )
-    position = []
-
-    def observe(msg):
-        p = msg.pose.pose.position
-        position[:] = [round(p.x, 3), round(p.y, 3)]
-
-    node.create_subscription(Odometry, '/robot1/odom', observe, 10)
-
-    def report(label):
-        node.get_logger().info(label)
-        state.publish(String(data=label))
 
     def spin(seconds):
         end = time.monotonic() + seconds
@@ -68,18 +55,17 @@ def main():
         result = future.result().get_result_async()
         rclpy.spin_until_future_complete(node, result, timeout_sec=45.0)
         if not result.done() or result.result().status != GoalStatus.STATUS_SUCCEEDED:
-            raise RuntimeError(f'Navigation failed at {position}')
-        node.get_logger().info(f'NavigateToPose succeeded at {position}')
+            raise RuntimeError(f'Navigation to (13.13, {y}) failed')
 
     try:
         if not client.wait_for_server(timeout_sec=20.0):
             raise RuntimeError('RMF navigation server unavailable')
         spin(2)
-        report('Approaching main_door')
+        node.get_logger().info('Approaching main_door')
         drive(-3.73)
-        report('Waiting at the closed door')
+        node.get_logger().info('Waiting at the closed door')
         spin(3)
-        report('Opening main_door')
+        node.get_logger().info('Opening main_door')
         for _ in range(100):
             targets['left'].publish(Float64(data=1.57))
             targets['right'].publish(Float64(data=-1.57))
@@ -89,9 +75,9 @@ def main():
         else:
             raise RuntimeError(f'Door did not open. Hinge feedback {angles}')
         spin(0.8)
-        report('Driving through main_door')
+        node.get_logger().info('Driving through main_door')
         drive(-1.1)
-        report('Goal reached')
+        node.get_logger().info('Goal reached')
         spin(3)
     finally:
         node.destroy_node()
