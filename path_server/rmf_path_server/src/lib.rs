@@ -82,9 +82,10 @@ impl<P: MapfPlanner> PlanningSnapshot<P> {
                     .collect(),
                 Err(_) => HashMap::new(),
             };
+            let default_radius = self.planner.default_footprint_radius();
             for id in &self.robot_ids {
                 map.entry(id.clone())
-                    .or_insert_with(|| Arc::new(mapf_post::shape::Ball::new(0.49)));
+                    .or_insert_with(|| Arc::new(mapf_post::shape::Ball::new(default_radius)));
             }
             map
         };
@@ -111,12 +112,13 @@ impl<P: MapfPlanner> PlanningSnapshot<P> {
             return None;
         }
 
+        let timestep = self.planner.timestep();
         let (plans, mapf_result, traffic_dependencies) = self.plan_registry.build_session_plans(
             &basic_plan,
             &self.goals,
             &self.robot_ids,
             &footprints_map,
-            1.0,
+            timestep,
         );
 
         if self.cancellation.load(std::sync::atomic::Ordering::Relaxed) {
@@ -160,7 +162,6 @@ impl<P: MapfPlanner> PlanServer<P> {
         planner: P,
         footprints: Arc<std::sync::Mutex<HashMap<String, f32>>>,
     ) -> Self {
-        let (plan_sender, plan_receiver) = std::sync::mpsc::channel();
         let site_file = node
             .declare_parameter::<Arc<str>>("site_file")
             .default(Arc::from(""))
@@ -168,6 +169,16 @@ impl<P: MapfPlanner> PlanServer<P> {
             .ok()
             .map(|p| p.get().to_string())
             .unwrap_or_default();
+        Self::with_site_file(node, planner, footprints, site_file)
+    }
+
+    pub fn with_site_file(
+        node: Node,
+        planner: P,
+        footprints: Arc<std::sync::Mutex<HashMap<String, f32>>>,
+        site_file: String,
+    ) -> Self {
+        let (plan_sender, plan_receiver) = std::sync::mpsc::channel();
         let dock_registry = if !site_file.trim().is_empty() {
             match DockRegistry::from_site_file(site_file.trim()) {
                 Ok(registry) => {
@@ -361,8 +372,20 @@ impl<P: MapfPlanner> PlanServer<P> {
         robot_ids.sort();
 
         let mut map = (*self.map).clone();
+        committed_robots.sort();
         for committed_id in &committed_robots {
-            map.mark(&self.occupied_path_of(committed_id));
+            let occupied_path = self.occupied_path_of(committed_id);
+            if !occupied_path.is_empty() {
+                let radius = self
+                    .footprints
+                    .lock()
+                    .ok()
+                    .and_then(|footprints| footprints.get(committed_id).copied())
+                    .unwrap_or(0.0);
+                map.mark_with_radius(&occupied_path, radius);
+                map.committed_paths
+                    .push((committed_id.clone(), occupied_path));
+            }
         }
 
         self.planning_session_id += 1;
@@ -619,18 +642,33 @@ pub fn start_path_server<P: MapfPlanner + 'static>(
     node: rclrs::Node,
     planner: P,
 ) -> Result<PathServerRunning<P>, Box<dyn std::error::Error>> {
+    start_path_server_with_site_file(node, planner, None)
+}
+
+pub fn start_path_server_with_site_file<P: MapfPlanner + 'static>(
+    node: rclrs::Node,
+    planner: P,
+    site_file: Option<String>,
+) -> Result<PathServerRunning<P>, Box<dyn std::error::Error>> {
     let footprints = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let footprints_clone = Arc::clone(&footprints);
+    let default_radius = planner.default_footprint_radius();
 
     // Create the Destinations worker
-    let destinations_worker =
-        node.create_worker(PlanServer::new(node.clone(), planner, footprints));
+    let plan_server = match site_file {
+        Some(path) => PlanServer::with_site_file(node.clone(), planner, footprints, path),
+        None => PlanServer::new(node.clone(), planner, footprints),
+    };
+    let destinations_worker = node.create_worker(plan_server);
 
     let map_subscription = destinations_worker.create_subscription::<OccupancyGrid, _>(
         "/map".transient_local().reliable(),
         move |server: &mut PlanServer<P>, msg: OccupancyGrid| {
             rclrs::log!(server.node.logger(), "Received map message");
-            server.map = Arc::new(Map { grid: msg });
+            server.map = Arc::new(Map {
+                grid: msg,
+                committed_paths: Vec::new(),
+            });
         },
     )?;
 
@@ -656,7 +694,7 @@ pub fn start_path_server<P: MapfPlanner + 'static>(
                   msg: rmf_prototype_msgs::msg::ParticipantList| {
                 if let Ok(mut map) = footprints_clone2.lock() {
                     for p in msg.participants {
-                        map.insert(p.name, 0.49);
+                        map.entry(p.name).or_insert(default_radius);
                     }
                 }
             },
