@@ -34,13 +34,11 @@
   <exec_depend>rmf_simple_destination_server</exec_depend>
   <exec_depend>rmf_prototype_msgs</exec_depend>
   <exec_depend>robot_state_publisher</exec_depend>
-  <exec_depend>ros_gz_bridge</exec_depend>
   <exec_depend>rviz2</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>sp_demo_nav2_bringup</exec_depend>
   <exec_depend>tf2_ros_py</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
-  <exec_depend>xacro</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_pep257</test_depend>

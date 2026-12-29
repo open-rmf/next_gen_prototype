@@ -19,22 +19,20 @@ import tempfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-import xacro
 import yaml
 from ament_index_python.packages import get_package_share_path
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
-    EmitEvent,
     ExecuteProcess,
     GroupAction,
     IncludeLaunchDescription,
     OpaqueFunction,
     RegisterEventHandler,
+    Shutdown,
 )
 from launch.conditions import IfCondition
-from launch.event_handlers import OnProcessExit, OnShutdown
-from launch.events import Shutdown
+from launch.event_handlers import OnShutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -44,12 +42,12 @@ from rmf_layered_map_server_demo.office_doors import _office_blocks
 from rmf_layered_map_server_demo.replan_obstacle_demo import box_sdf
 from rmf_layered_map_server_demo.scan_region_publisher import _edge, _load_level
 
-
-_NS = '/robot1/inner'
+_NS = 'robot1/inner'
+_TF = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
 _START = (10.9, -3.7, 0.0)
 
 
-def _world(tmp, demo, tb3, site):
+def _world(tmp, demo, site):
     level = _load_level(site, 'L1')
     # Reuse the room's physics, ground, light and sensors.
     tree = ET.parse(demo / 'worlds/single_room.sdf')
@@ -62,6 +60,7 @@ def _world(tmp, demo, tb3, site):
     for name, x, y, yaw, length, depth, height in _office_blocks(level):
         sdf = box_sdf(name, x, y, length, depth, height, (0.7, 0.7, 0.7, 1.0), yaw=yaw)
         world.append(ET.fromstring(sdf).find('model'))
+    tree.write(tmp / 'office.sdf')
 
     # Rasterize the same walls at Nav2 resolution to keep AMCL aligned.
     metadata = yaml.safe_load(site.with_name('office_grid.yaml').read_text())
@@ -81,17 +80,6 @@ def _world(tmp, demo, tb3, site):
     metadata.update(image='office.png', resolution=resolution)
     (tmp / 'office.yaml').write_text(yaml.safe_dump(metadata))
 
-    sdf = xacro.process_file(str(tb3 / 'urdf/gz_waffle.sdf.xacro'), mappings={'namespace': _NS})
-    robot = ET.fromstring(sdf.toxml()).find('model')
-    robot.set('name', 'robot1')
-    robot.find('pose').text = f'{_START[0]} {_START[1]} 0.01 0 0 {_START[2]}'
-    for link in robot.findall('link'):
-        for sensor in link.findall('sensor'):
-            if 'camera' in sensor.get('type') or 'depth' in sensor.get('type'):
-                link.remove(sensor)
-    world.append(robot)
-    tree.write(tmp / 'office.sdf')
-
 
 def _rviz(tmp, demo, nav):
     config = yaml.safe_load((demo / 'rviz/nav2_observations.rviz').read_text())
@@ -106,34 +94,25 @@ def _rviz(tmp, demo, nav):
     scan = nav_displays['rviz_default_plugins/LaserScan']
     robot.update(Enabled=True, Value=True)
     robot['Description Topic']['Durability Policy'] = 'Transient Local'
-    scan.update(
-        {
-            'Color Transformer': 'FlatColor',
-            'Color': '255; 102; 0',
-            'Style': 'Spheres',
-            'Size (m)': 0.04,
-        }
-    )
+    scan.update({
+        'Name': 'Raw lidar',
+        'Color Transformer': 'FlatColor',
+        'Color': '255; 102; 0',
+        'Style': 'Spheres',
+        'Size (m)': 0.04,
+    })
     scene = displays['Scenario Robots, Goals, and Obstacle']
-    scene.update(Name='Gazebo scene', Namespaces={}, Enabled=True, Value=True)
+    scene.update(Name='Gazebo scene', Namespaces={})
     scene['Topic']['Value'] = '/office/scene'
     filtered = displays['Combined Global Map']
     filtered['Name'] = 'Filtered map'
     plan = dict(scene, Name='RMF plan', Namespaces={'Scene': False})
     vm['Displays'] = [filtered, plan]
-    vm['Views']['Current'] = {
-        'Class': 'rviz_default_plugins/TopDownOrtho',
-        'Scale': 164.0,
-        'X': 12.9,
-        'Y': -2.86,
-        'Angle': 0.0,
-        'Target Frame': '<Fixed Frame>',
-    }
+    vm['Views']['Current'].update(Scale=164.0, X=12.9, Y=-2.86)
     config['Panels'] = []
     config['Window Geometry'] = dict(Width=918, Height=810, X=0, Y=0)
     (tmp / 'OfficeMap.rviz').write_text(yaml.safe_dump(config, sort_keys=False))
 
-    scan.update(Name='Raw lidar', Enabled=True, Value=True)
     vm['Displays'] = [displays['Grid'], scene, robot, scan]
     vm['Views']['Current'] = {
         'Class': 'rviz_default_plugins/Orbit',
@@ -146,6 +125,20 @@ def _rviz(tmp, demo, nav):
     }
     config['Window Geometry']['X'] = 920
     (tmp / 'Office3D.rviz').write_text(yaml.safe_dump(config, sort_keys=False))
+
+    return [
+        Node(
+            package='rviz2',
+            executable='rviz2',
+            name=view,
+            namespace=_NS,
+            remappings=_TF,
+            arguments=['-d', str(tmp / f'{view}.rviz')],
+            parameters=[{'use_sim_time': True}],
+            output='screen',
+        )
+        for view in ('OfficeMap', 'Office3D')
+    ]
 
 
 def _nav2_params(tmp, nav):
@@ -167,16 +160,14 @@ def _nav2_params(tmp, nav):
         z_hit=0.9,
         z_rand=0.1,
     )
-    params['local_costmap']['local_costmap']['ros__parameters']['inflation_layer'][
-        'inflation_radius'
-    ] = 0.42
+    local = params['local_costmap']['local_costmap']['ros__parameters']
+    local['inflation_layer']['inflation_radius'] = 0.42
+    # Nav2 must meet the traffic bridge's pose tolerances before reporting success.
     controller = params['controller_server']['ros__parameters']
     controller['general_goal_checker'].update(
         stateful=False, xy_goal_tolerance=0.1, yaw_goal_tolerance=0.17
     )
-    controller['FollowPath'].update(
-        xy_goal_tolerance=0.1, max_vel_x=0.32, max_speed_xy=0.32, trans_stopped_velocity=0.05
-    )
+    controller['FollowPath'].update(xy_goal_tolerance=0.1, trans_stopped_velocity=0.05)
     (tmp / 'params.yaml').write_text(yaml.safe_dump(params))
 
 
@@ -187,58 +178,76 @@ def _launch(context):
     tb3 = get_package_share_path('nav2_minimal_tb3_sim')
     nav = get_package_share_path('sp_demo_nav2_bringup')
     site = get_package_share_path('rmf_path_server_demo') / 'maps/office.site.json'
-    _world(tmp, demo, tb3, site)
+    _world(tmp, demo, site)
     _nav2_params(tmp, nav)
     (tmp / 'agents.yaml').write_text('agents:\n  robot1:\n')
 
     urdf = (tb3 / 'urdf/turtlebot3_waffle.urdf').read_text()
-    if (tb3 / 'models/turtlebot3_model/meshes/waffle_base.dae').exists():
-        for mesh in ('waffle_base', 'lds', 'r200', 'tire'):
-            urdf = urdf.replace(
-                f'tb3_sim/models/{mesh}.dae', f'tb3_sim/models/turtlebot3_model/meshes/{mesh}.dae'
-            )
-    tf = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
+    # Some TurtleBot3 releases install the meshes in a subdirectory.
+    if 'models/waffle_base.dae' in urdf and (tb3 / 'models/turtlebot3_model/meshes').is_dir():
+        urdf = urdf.replace('tb3_sim/models/', 'tb3_sim/models/turtlebot3_model/meshes/')
+
+    show_rviz = IfCondition(LaunchConfiguration('rviz')).evaluate(context)
+    views = _rviz(tmp, demo, nav) if show_rviz else []
+
+    def on_exit(event, context):
+        if context.is_shutdown:
+            return
+        if event.returncode:
+            raise RuntimeError(f'{event.process_name} failed')
+        if event.action is startup:
+            return [*views, mission]
+        return [Shutdown(reason='Office run finished')]
+
+    mission = Node(
+        package='rmf_layered_map_server_demo',
+        executable='office_doors',
+        parameters=[{'site_file': str(site) if show_rviz else ''}],
+        output='screen',
+        on_exit=on_exit,
+    )
+
     startup = Node(
         package='demo_world',
         executable='staged_nav2_init',
         namespace=_NS,
         arguments=list(map(str, _START)),
-        remappings=tf,
+        remappings=_TF,
         parameters=[{'use_sim_time': True}],
         output='screen',
+        on_exit=on_exit,
     )
     resources = os.pathsep.join(
         [str(tb3.parent), str(tb3 / 'models'), os.environ.get('GZ_SIM_RESOURCE_PATH', '')]
     )
-    actions = [
+    return [
+        RegisterEventHandler(OnShutdown(on_shutdown=lambda event, context: work.cleanup())),
         ExecuteProcess(
             cmd=['gz', 'sim', '-s', '-r', '--headless-rendering', str(tmp / 'office.sdf')],
             additional_env={'GZ_SIM_RESOURCE_PATH': resources},
             output='screen',
         ),
         Node(
-            package='ros_gz_bridge',
-            executable='parameter_bridge',
-            namespace=_NS,
-            parameters=[{
-                'config_file': str(tb3 / 'configs/turtlebot3_waffle_bridge.yaml'),
-                'expand_gz_topic_names': True,
-            }],
-        ),
-        Node(
             package='robot_state_publisher',
             executable='robot_state_publisher',
             namespace=_NS,
             parameters=[{'use_sim_time': True, 'robot_description': urdf}],
-            remappings=tf,
+            remappings=_TF,
         ),
         GroupAction(actions=[
             IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(nav / 'launch/bringup_launch.py')),
+                PythonLaunchDescriptionSource(str(nav / 'launch/tb3_simulation_launch.py')),
                 launch_arguments={
-                    'namespace': _NS.lstrip('/'),
+                    'namespace': _NS,
                     'use_namespace': 'True',
                     'use_sim_time': 'True',
+                    'use_simulator': 'False',
+                    'use_robot_state_pub': 'False',
+                    'use_rviz': 'False',
+                    'robot_name': 'robot1',
+                    'x_pose': str(_START[0]),
+                    'y_pose': str(_START[1]),
+                    'yaw': str(_START[2]),
                     'map': str(tmp / 'office.yaml'),
                     'params_file': str(tmp / 'params.yaml'),
                     'autostart': 'False',
@@ -249,17 +258,16 @@ def _launch(context):
         Node(
             package='rmf_layered_map_server',
             executable='rmf_layered_map_server',
-            remappings=[('/map/static', _NS + '/map')],
+            remappings=[('/map/static', f'/{_NS}/map')],
         ),
         Node(
             package='rmf_layered_map_server_demo',
             executable='scan_region_publisher',
             namespace=_NS,
-            remappings=tf,
+            remappings=_TF,
             parameters=[{
                 'robot_name': 'robot1',
                 'map_name': 'L1',
-                'scan_topic': _NS + '/scan',
                 'site_file': str(site),
                 'self_filter_radius': 0.22,
                 'publish_period_sec': 0.0,
@@ -274,7 +282,7 @@ def _launch(context):
         Node(
             package='rmf_path_server',
             executable='rmf_path_server',
-            arguments=['--ros-args', '-p', 'planning_grid_resolution:=0.5'],
+            parameters=[{'planning_grid_resolution': 0.5}],
         ),
         Node(package='rmf_plan_executor', executable='rmf_plan_executor'),
         Node(
@@ -285,56 +293,13 @@ def _launch(context):
         ),
         startup,
     ]
-    views = []
-    show_rviz = IfCondition(LaunchConfiguration('rviz')).evaluate(context)
-    if show_rviz:
-        _rviz(tmp, demo, nav)
-        for view in ('OfficeMap', 'Office3D'):
-            views.append(
-                Node(
-                    package='rviz2',
-                    executable='rviz2',
-                    name=view,
-                    namespace=_NS,
-                    remappings=tf,
-                    arguments=['-d', str(tmp / f'{view}.rviz')],
-                    parameters=[{'use_sim_time': True}],
-                    output='screen',
-                )
-            )
-    mission = Node(
-        package='rmf_layered_map_server_demo',
-        executable='office_doors',
-        parameters=[{'site_file': str(site) if show_rviz else ''}],
-        output='screen',
-    )
-
-    def on_exit(event, context):
-        if context.is_shutdown:
-            return
-        if event.returncode:
-            raise RuntimeError(f'{event.process_name} failed')
-        if event.action is startup:
-            return [*views, mission]
-        return [EmitEvent(event=Shutdown(reason='Office run finished'))]
-
-    return [
-        RegisterEventHandler(OnProcessExit(target_action=startup, on_exit=on_exit)),
-        RegisterEventHandler(OnProcessExit(target_action=mission, on_exit=on_exit)),
-        RegisterEventHandler(
-            OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: work.cleanup())])
-        ),
-        *actions,
-    ]
 
 
 def generate_launch_description():
     """Launch the Office door demo with optional RViz."""
-    return LaunchDescription(
-        [
-            DeclareLaunchArgument(
-                'rviz', default_value='true', description='Show the map and 3D scene in RViz'
-            ),
-            OpaqueFunction(function=_launch),
-        ]
-    )
+    return LaunchDescription([
+        DeclareLaunchArgument(
+            'rviz', default_value='true', description='Show the map and 3D scene in RViz'
+        ),
+        OpaqueFunction(function=_launch),
+    ])

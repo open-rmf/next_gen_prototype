@@ -39,7 +39,7 @@ A TurtleBot3 stops in front of the closed `main_door` on L1 of the Office site. 
 ros2 launch rmf_layered_map_server_demo office_doors.launch.py
 ```
 
-The left RViz window shows the shared map and the RMF plan in green. The right window shows the robot and the raw lidar scan in orange. Nav2 still sees the closed door in the scan, but the doorway should stay clear on the shared map. The box beside the door should appear in both views.
+In the left RViz window, black cells show occupied space on the shared map and the green line shows the RMF plan. The right window shows the robot and the raw lidar scan in orange. Nav2 still sees the closed door in the scan, but the doorway should stay clear on the shared map. The box beside the door should appear in both views.
 
 The demo exits five seconds after the robot stops. Use `rviz:=False` to run without RViz.
 
