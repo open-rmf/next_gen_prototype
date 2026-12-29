@@ -33,17 +33,15 @@ By default, the demo opens three robot-local RViz windows and one combined-map v
 
 ## Office Door Demo
 
-A TurtleBot3 approaches `main_door` on L1 of the Office site, waits for both panels to open, then drives through. Gazebo runs headless and needs EGL for the lidar.
+A TurtleBot3 stops in front of the closed `main_door` on L1 of the Office site. Gazebo runs headless and needs EGL for the lidar.
 
 ```bash
 ros2 launch rmf_layered_map_server_demo office_doors.launch.py
 ```
 
-The left RViz window shows the shared map and the RMF plan in green. The right window shows the robot and the raw lidar scan in orange. While the door is closed, the scan should hit the door but the doorway should stay clear on the map. The box beside the door should appear in both views.
+The left RViz window shows the shared map and the RMF plan in green. The right window shows the robot and the raw lidar scan in orange. Nav2 still sees the closed door in the scan, but the doorway should stay clear on the shared map. The box beside the door should appear in both views.
 
-As the panels swing away from the closed door segment, they can appear on the shared map. Nav2 uses the raw scan throughout the demo.
-
-Use `rviz:=False` to run without RViz. The launch exits when the robot reaches the second goal.
+The demo exits five seconds after the robot stops. Use `rviz:=False` to run without RViz.
 
 ### Filtering lidar hits on doors and walls
 

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run a TurtleBot3 through the Office doorway in Gazebo."""
+"""Drive a TurtleBot3 up to the closed Office door in Gazebo."""
 
 import json
 import os
@@ -42,6 +42,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from PIL import Image, ImageDraw
 
+from rmf_layered_map_server_demo.replan_obstacle_demo import box_sdf
 from rmf_layered_map_server_demo.scan_region_publisher import _edge, _load_level
 
 
@@ -61,39 +62,23 @@ def _world(tmp, demo, tb3, site):
 
     blocks = []
 
-    def block(name, x, y, yaw, length, depth, height, hinge=False):
+    def block(name, x, y, yaw, length, depth, height):
         blocks.append((name, x, y, yaw, length, depth, height))
-        geometry = f'<geometry><box><size>{length} {depth} {height}</size></box></geometry>'
-        offset = length / 2 + 0.055 if hinge else 0
-        pose = f'<pose>{offset} 0 {height / 2} 0 0 0</pose>'
-        joint = ''
-        if hinge:
-            joint = f"""
-                <joint name="hinge" type="revolute">
-                  <parent>world</parent><child>panel</child>
-                  <axis><xyz>0 0 1</xyz><limit><lower>-1.58</lower><upper>1.58</upper>
-                  <effort>1000000</effort><velocity>0.8</velocity></limit></axis>
-                </joint>
-                <plugin filename="gz-sim-joint-position-controller-system"
-                        name="gz::sim::systems::JointPositionController">
-                  <joint_name>hinge</joint_name><topic>/{name}/target</topic>
-                  <use_velocity_commands>true</use_velocity_commands>
-                </plugin>
-                <plugin filename="gz-sim-joint-state-publisher-system"
-                        name="gz::sim::systems::JointStatePublisher">
-                  <topic>/{name}/state</topic><joint_name>hinge</joint_name>
-                </plugin>"""
-        model = ET.fromstring(f"""
-            <model name="{name}">
-              <static>{str(not hinge).lower()}</static>
-              <pose>{x} {y} 0 0 0 {yaw}</pose>
-              <link name="panel">
-                <collision name="body">{pose}{geometry}</collision>
-                <visual name="body">{pose}{geometry}</visual>
-              </link>
-              {joint}
-            </model>""")
+        sdf = box_sdf(name, x, y, length, depth, height, (0.7, 0.7, 0.7, 1.0))
+        model = ET.fromstring(sdf).find('model')
+        model.find('pose').text = f'{x} {y} {height / 2} 0 0 {yaw}'
         world.append(model)
+
+    def segment(name, a, b, depth):
+        block(
+            name,
+            (a[0] + b[0]) / 2,
+            (a[1] + b[1]) / 2,
+            atan2(b[1] - a[1], b[0] - a[0]),
+            dist(a, b),
+            depth,
+            2.0,
+        )
 
     # Rasterize the same walls at Nav2 resolution to keep AMCL aligned.
     grid = Image.new('L', (480, 260), 254)
@@ -101,23 +86,13 @@ def _world(tmp, demo, tb3, site):
     for key, wall in level['walls'].items():
         a, b = _edge(level, wall, 'Wall')
         draw.line([((x - 1) / 0.05, -y / 0.05 - 1) for x, y in (a, b)], fill=0, width=2)
-        block(
-            'wall_' + key,
-            (a[0] + b[0]) / 2,
-            (a[1] + b[1]) / 2,
-            atan2(b[1] - a[1], b[0] - a[0]),
-            dist(a, b),
-            0.09,
-            2.0,
-        )
+        segment('wall_' + key, a, b, 0.09)
     grid.save(tmp / 'office.png')
     metadata = yaml.safe_load(site.with_name('office_grid.yaml').read_text())
     metadata.update(image='office.png', resolution=0.05)
     (tmp / 'office.yaml').write_text(yaml.safe_dump(metadata))
     door = next(d for d in level['doors'].values() if d['name'] == 'main_door')
-    a, b = _edge(level, door, 'Door')
-    for name, p, q in [('left', a, b), ('right', b, a)]:
-        block(name, *p, atan2(q[1] - p[1], q[0] - p[0]), dist(a, b) / 2 - 0.065, 0.05, 2.0, True)
+    segment('main_door', *_edge(level, door, 'Door'), depth=0.05)
     block('parcel', 14.18, -3.32, 0.0, 0.42, 0.42, 0.5)
 
     sdf = xacro.process_file(str(tb3 / 'urdf/gz_waffle.sdf.xacro'), mappings={'namespace': _NS})
@@ -156,7 +131,7 @@ def _rviz(tmp, demo, nav):
     )
     scene = displays['Scenario Robots, Goals, and Obstacle']
     scene.update(Name='Gazebo scene', Namespaces={}, Enabled=True, Value=True)
-    scene['Topic'].update(Value='/office/scene', **{'Durability Policy': 'Volatile'})
+    scene['Topic']['Value'] = '/office/scene'
     filtered = displays['Combined Global Map']
     filtered['Name'] = 'Filtered map'
     plan = dict(scene, Name='RMF plan', Namespaces={'Scene': False})
@@ -210,9 +185,6 @@ def _nav2_params(tmp, nav):
     params['local_costmap']['local_costmap']['ros__parameters']['inflation_layer'][
         'inflation_radius'
     ] = 0.42
-    # An open door can change finite lidar ranges to +inf.
-    for key, layer in [('local_costmap', 'voxel_layer'), ('global_costmap', 'obstacle_layer')]:
-        params[key][key]['ros__parameters'][layer]['scan']['inf_is_valid'] = True
     controller = params['controller_server']['ros__parameters']
     controller['general_goal_checker'].update(
         stateful=False, xy_goal_tolerance=0.1, yaw_goal_tolerance=0.17
@@ -267,17 +239,6 @@ def _launch(context):
                 'config_file': str(tb3 / 'configs/turtlebot3_waffle_bridge.yaml'),
                 'expand_gz_topic_names': True,
             }],
-        ),
-        Node(
-            package='ros_gz_bridge',
-            executable='parameter_bridge',
-            name='door_bridge',
-            arguments=[
-                '/left/target@std_msgs/msg/Float64]gz.msgs.Double',
-                '/right/target@std_msgs/msg/Float64]gz.msgs.Double',
-                '/left/state@sensor_msgs/msg/JointState[gz.msgs.Model',
-                '/right/state@sensor_msgs/msg/JointState[gz.msgs.Model',
-            ],
         ),
         Node(
             package='robot_state_publisher',

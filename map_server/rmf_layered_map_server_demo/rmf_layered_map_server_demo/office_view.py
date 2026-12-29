@@ -21,7 +21,6 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rmf_prototype_msgs.msg import Plan
-from sensor_msgs.msg import JointState
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .replan_obstacle_demo import (
@@ -51,47 +50,29 @@ class _OfficeView(Node):
         with open(world, encoding='utf-8') as stream:
             self.geometry = json.load(stream)
 
-        self.route = []
-        self.angles = {}
-        self.scene = self.create_publisher(MarkerArray, '/office/scene', 1)
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.scene = self.create_publisher(MarkerArray, '/office/scene', qos)
         self.create_subscription(Plan, '/robot1/plan', self._plan, qos)
-        for side in ('left', 'right'):
-            self.create_subscription(
-                JointState,
-                f'/{side}/state',
-                lambda m, side=side: self.angles.update({side: m.position[0]}),
-                1,
-            )
-        self.create_timer(0.1, self._draw)
+        self._draw([])
 
     def _plan(self, msg):
-        self.route = plan_signature(msg)
+        self._draw(plan_signature(msg))
 
-    def _draw(self):
+    def _draw(self, route):
         markers = []
         for name, x, y, yaw, w, d, h in self.geometry:
-            if name in ('left', 'right'):
-                yaw += self.angles.get(name, 0.0)
-
-                def panel(along, across, z, width, depth, height, color):
-                    markers.append(
-                        _block(
-                            x + along * cos(yaw) - across * sin(yaw),
-                            y + along * sin(yaw) + across * cos(yaw),
-                            z,
-                            width,
-                            depth,
-                            height,
-                            yaw,
-                            color,
-                        )
-                    )
-
-                sign = 1 if name == 'left' else -1
-                panel(w / 2 + 0.055, 0.0, 0.72, w, d, 1.44, '238ba2')
-                panel(w / 2 + 0.055, -sign * 0.03, 1.02, w - 0.16, 0.02, 0.55, 'a8d7ea')
-                panel(w - 0.04, -sign * 0.06, 0.68, 0.04, 0.07, 0.33, 'ffd483')
+            if name == 'main_door':
+                markers.append(_block(x, y, 0.72, w, d, 1.44, yaw, '238ba2'))
+                for side in (-1, 1):
+                    for offset, z, width, height, color in (
+                        (w / 4, 1.02, w / 2 - 0.2, 0.55, 'a8d7ea'),
+                        (0.06, 0.68, 0.04, 0.33, 'ffd483'),
+                    ):
+                        markers.append(_block(
+                            x + side * offset * cos(yaw),
+                            y + side * offset * sin(yaw),
+                            z, width, d + 0.04, height, yaw, color,
+                        ))
             elif name == 'parcel':
                 markers.append(_block(x, y, h / 2, w, d, h, yaw, 'db9f59'))
                 markers.append(_block(x, y, h / 2, 0.07, d + 0.01, h + 0.01, yaw, 'ffe0ad'))
@@ -99,12 +80,12 @@ class _OfficeView(Node):
                 height = 1.14 if -3 < y < -1.9 else 0.08
                 markers.append(_block(x, y, height / 2, w, d, height, yaw, 'c5d5de'))
                 markers.append(_block(x, y, height, w, d + 0.01, 0.02, yaw, '50697b'))
-        if self.route:
+        if route:
             path = _base_marker(0, 'Plan', Marker.LINE_STRIP, (0.0, 0.85, 0.0, 1.0))
             path.scale.x = 0.04
-            path.points = [_point(x, y, 0.015) for x, y in self.route]
+            path.points = [_point(x, y, 0.015) for x, y in route]
             markers.append(path)
-            x, y = self.route[-1]
+            x, y = route[-1]
             goal = star_marker(0, 0.0, 0.0, color=(0.0, 0.72, 0.2, 1.0), namespace='Plan')
             goal.pose.position.x, goal.pose.position.y = float(x), float(y)
             goal.scale.x = goal.scale.y = 0.27
