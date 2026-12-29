@@ -155,6 +155,7 @@ import time
 RUST_PKGS = [
     "rmf_plan_registry",
     "rmf_path_server",
+    "rmf_navgraph_path_server",
     "rmf_plan_executor",
     "rmf_nav2_traffic",
 ]
@@ -240,6 +241,11 @@ try:
             sys.exit(1)
 
     def run_rust():
+        adapter_rc = subprocess.run(
+            ["cargo", "test", "--manifest-path", "path_server/rmf_site_nav_adapter/Cargo.toml"]
+        ).returncode
+        if adapter_rc != 0:
+            return adapter_rc
         return subprocess.run(
             ["colcon", "test", "--executor", "sequential", "--return-code-on-test-failure",
              "--packages-select", *RUST_PKGS, "--event-handlers", "console_direct+"]
