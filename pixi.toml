@@ -162,6 +162,7 @@ INTEGRATION_PKGS = [
     "rmf_path_server_test",
     "rmf_reservation_tests",
     "rmf_path_server_demo",
+    "rmf_layered_map_server_demo",
     "demo_world",
 ]
 
