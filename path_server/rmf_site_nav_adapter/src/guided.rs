@@ -94,15 +94,41 @@ impl ExtractedGuidedGraph {
     }
 
     /// Finds the nearest vertex in the graph to `point`, returning `(vertex_index, distance)`.
+    ///
+    /// When the graph has at least one edge, only vertices with at least one incident
+    /// (incoming or outgoing) edge are considered so isolated location anchors are not chosen.
     pub fn nearest_vertex(&self, point: [f64; 2]) -> Option<(usize, f64)> {
+        let connected = self.connected_vertex_mask();
+        let any_connected = connected.iter().any(|&c| c);
+
         let mut best: Option<(usize, f64)> = None;
         for (idx, v) in self.graph.vertices.iter().enumerate() {
+            if any_connected && !connected[idx] {
+                continue;
+            }
             let d = (v.x - point[0]).hypot(v.y - point[1]);
             if best.is_none_or(|(_, best_d)| d < best_d) {
                 best = Some((idx, d));
             }
         }
         best
+    }
+
+    fn connected_vertex_mask(&self) -> Vec<bool> {
+        let n = self.graph.vertices.len();
+        let mut connected = vec![false; n];
+        for (u, outgoing) in self.graph.edges.iter().take(n).enumerate() {
+            if outgoing.is_empty() {
+                continue;
+            }
+            connected[u] = true;
+            for &(v, _) in outgoing {
+                if let Some(slot) = connected.get_mut(v) {
+                    *slot = true;
+                }
+            }
+        }
+        connected
     }
 
     /// Returns a copy of the graph with edges removed whenever they intersect occupied cells (`> 50`)
@@ -309,14 +335,23 @@ pub fn extract_guided_graph(
         let Some(pos) = anchor_on_level(site, anchor_id, level_id) else {
             continue;
         };
-        let vertex_index = get_or_insert_vertex(
-            &mut vertices,
-            &mut edges,
-            &mut anchor_to_vertex,
-            &mut vertex_to_anchor,
-            anchor_id,
-            pos,
-        );
+        // Locations default to AssociatedGraphs::All in rmf_site_editor, so when filtering
+        // by graph_id, skip locations whose anchor has no lanes in the selected graph.
+        let vertex_index = if graph_id.is_some() {
+            let Some(&idx) = anchor_to_vertex.get(&anchor_id) else {
+                continue;
+            };
+            idx
+        } else {
+            get_or_insert_vertex(
+                &mut vertices,
+                &mut edges,
+                &mut anchor_to_vertex,
+                &mut vertex_to_anchor,
+                anchor_id,
+                pos,
+            )
+        };
         locations.push(GuidedLocation {
             location_id,
             name: loc.name.0.clone(),

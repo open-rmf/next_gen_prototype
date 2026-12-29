@@ -297,3 +297,146 @@ fn guided_lane_edge_filters_invalid_speed_limits() {
     assert_eq!(make_edge(Some(f32::INFINITY)).speed_limit(), None);
     assert_eq!(make_edge(Some(1.25)).speed_limit(), Some(1.25));
 }
+
+#[test]
+fn filtered_graph_skips_disconnected_locations_and_nearest_vertex_prefers_connected() {
+    let mut site = Site::blank_L1("multi_fleet_site".to_string());
+    let level = site.levels.get_mut(&1).unwrap();
+    // Fleet A lane: 10 -> 11 (one-way)
+    level.anchors.insert(10, Anchor::Translate2D([0.0, 0.0]));
+    level.anchors.insert(11, Anchor::Translate2D([4.0, 0.0]));
+    // Fleet B lane: 20 <-> 21
+    level.anchors.insert(20, Anchor::Translate2D([10.0, 0.0]));
+    level.anchors.insert(21, Anchor::Translate2D([14.0, 0.0]));
+    // Isolated location anchor with no lanes
+    level.anchors.insert(30, Anchor::Translate2D([3.9, 0.0]));
+
+    site.navigation.guided.graphs.insert(
+        100,
+        NavGraph {
+            name: NameInSite("fleet_a".to_string()),
+            ..Default::default()
+        },
+    );
+    site.navigation.guided.graphs.insert(
+        200,
+        NavGraph {
+            name: NameInSite("fleet_b".to_string()),
+            ..Default::default()
+        },
+    );
+
+    site.navigation.guided.lanes.insert(
+        1,
+        Lane {
+            anchors: Edge::new(10, 11),
+            forward: Motion::default(),
+            reverse: ReverseLane::Disable,
+            mutex: Default::default(),
+            graphs: AssociatedGraphs::Only(BTreeSet::from([100])),
+            marker: Default::default(),
+        },
+    );
+    site.navigation.guided.lanes.insert(
+        2,
+        Lane {
+            anchors: Edge::new(20, 21),
+            forward: Motion::default(),
+            reverse: ReverseLane::Same,
+            mutex: Default::default(),
+            graphs: AssociatedGraphs::Only(BTreeSet::from([200])),
+            marker: Default::default(),
+        },
+    );
+
+    // Both locations carry AssociatedGraphs::All, as exported by rmf_site_editor by default.
+    site.navigation.guided.locations.insert(
+        300,
+        Location {
+            anchor: Point(11),
+            tags: Default::default(),
+            name: NameInSite("fleet_a_sink".to_string()),
+            mutex: Default::default(),
+            graphs: AssociatedGraphs::All,
+        },
+    );
+    site.navigation.guided.locations.insert(
+        301,
+        Location {
+            anchor: Point(20),
+            tags: Default::default(),
+            name: NameInSite("fleet_b_station".to_string()),
+            mutex: Default::default(),
+            graphs: AssociatedGraphs::All,
+        },
+    );
+    site.navigation.guided.locations.insert(
+        302,
+        Location {
+            anchor: Point(30),
+            tags: Default::default(),
+            name: NameInSite("orphan_loc".to_string()),
+            mutex: Default::default(),
+            graphs: AssociatedGraphs::All,
+        },
+    );
+
+    // Filtered extraction for fleet_a skips fleet_b_station and orphan_loc (no incident edges in fleet_a).
+    let filtered = extract_guided_graph(
+        &site,
+        &GuidedGraphFilter {
+            graph_name: Some("fleet_a".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("filtered extraction should succeed");
+    assert_eq!(filtered.graph.vertices.len(), 2);
+    assert!(filtered.find_location("fleet_a_sink").is_some());
+    assert!(filtered.find_location("fleet_b_station").is_none());
+    assert!(filtered.find_location("orphan_loc").is_none());
+
+    // Nearest vertex near (0.1, 0) snaps to fleet_a's source (anchor 10); near (9.5, 0) snaps to sink (anchor 11).
+    let (nearest_src, _) = filtered
+        .nearest_vertex([0.1, 0.0])
+        .expect("should find nearest connected source vertex");
+    assert_eq!(nearest_src, filtered.anchor_to_vertex[&10]);
+    let (nearest_idx, _) = filtered
+        .nearest_vertex([9.5, 0.0])
+        .expect("should find nearest connected vertex");
+    assert_eq!(nearest_idx, filtered.anchor_to_vertex[&11]);
+
+    // Unfiltered extraction keeps orphan_loc, but nearest_vertex still skips the 0-degree vertex
+    // and picks the one-way lane sink (anchor 11 at (4.0, 0.0)) instead of orphan anchor 30 at (3.9, 0.0).
+    let unfiltered = extract_guided_graph(&site, &GuidedGraphFilter::default())
+        .expect("unfiltered extraction should succeed");
+    assert!(unfiltered.find_location("orphan_loc").is_some());
+    let (nearest_unfiltered, _) = unfiltered
+        .nearest_vertex([3.9, 0.0])
+        .expect("should find nearest connected vertex");
+    assert_eq!(nearest_unfiltered, unfiltered.anchor_to_vertex[&11]);
+
+    // On a 0-lane location-only graph, nearest_vertex falls back to considering all vertices.
+    let mut edgeless_site = Site::blank_L1("edgeless".to_string());
+    edgeless_site
+        .levels
+        .get_mut(&1)
+        .unwrap()
+        .anchors
+        .insert(40, Anchor::Translate2D([2.0, 3.0]));
+    edgeless_site.navigation.guided.locations.insert(
+        400,
+        Location {
+            anchor: Point(40),
+            tags: Default::default(),
+            name: NameInSite("solo".to_string()),
+            mutex: Default::default(),
+            graphs: AssociatedGraphs::All,
+        },
+    );
+    let edgeless = extract_guided_graph(&edgeless_site, &GuidedGraphFilter::default())
+        .expect("edgeless extraction should succeed");
+    let (solo_idx, _) = edgeless
+        .nearest_vertex([2.1, 3.0])
+        .expect("0-lane graph should still return nearest vertex");
+    assert_eq!(solo_idx, edgeless.anchor_to_vertex[&40]);
+}
