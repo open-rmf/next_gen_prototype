@@ -83,10 +83,8 @@ def _rviz(tmp, demo, nav):
     scene = displays['Scenario Robots, Goals, and Obstacle']
     scene.update(Name='Gazebo scene', Namespaces={})
     scene['Topic']['Value'] = '/office/scene'
-    filtered = displays['Combined Global Map']
-    filtered['Name'] = 'Filtered map'
     plan = dict(scene, Name='RMF plan', Namespaces={'Scene': False})
-    vm['Displays'] = [filtered, plan]
+    vm['Displays'] = [displays['Combined Global Map'], plan]
     vm['Views']['Current'].update(Scale=164.0, X=12.9, Y=-2.86)
     config['Panels'] = []
     config['Window Geometry'] = dict(Width=918, Height=810, X=0, Y=0)
@@ -129,17 +127,9 @@ def _nav2_params(tmp, nav):
         laser_model_type='likelihood_field_prob',
         do_beamskip=True,
         beam_skip_distance=0.2,
-        transform_tolerance=0.25,
         update_min_d=0.04,
         update_min_a=0.04,
-        alpha1=0.002,
-        alpha2=0.002,
-        alpha3=0.002,
-        alpha4=0.002,
-        max_beams=120,
         sigma_hit=0.07,
-        z_hit=0.9,
-        z_rand=0.1,
     )
     local = params['local_costmap']['local_costmap']['ros__parameters']
     local['inflation_layer']['inflation_radius'] = 0.42
