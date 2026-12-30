@@ -35,45 +35,72 @@ pub(crate) fn reconstruct_waypoint_times<P: Borrow<Plan>>(
     plans: &BTreeMap<String, P>,
 ) -> WaypointTimes {
     let mut memo = WaypointTimes::new();
-    let mut visiting = HashSet::new();
 
     for (robot, plan) in plans {
         let plan: &Plan = plan.borrow();
         for wp_idx in 0..plan.waypoints.len() {
-            resolve_waypoint(plans, robot, wp_idx, &mut memo, &mut visiting);
+            resolve_waypoint(plans, robot, wp_idx, &mut memo);
         }
     }
 
     memo
 }
 
+/// Resolves one waypoint and everything it depends on.
+///
+/// Uses an explicit stack because a dependency chain can span every waypoint of the fleet.
 fn resolve_waypoint<P: Borrow<Plan>>(
     plans: &BTreeMap<String, P>,
     robot: &str,
     wp_idx: usize,
     memo: &mut WaypointTimes,
-    visiting: &mut HashSet<(String, usize)>,
-) -> (usize, usize) {
+) {
     let key = (robot.to_string(), wp_idx);
-    if let Some(&times) = memo.get(&key) {
-        return times;
+    if memo.contains_key(&key) {
+        return;
     }
-    if !visiting.insert(key.clone()) {
-        // Cycle guard: break any malformed cyclic dependency gracefully.
-        return (0, 0);
+    let mut visiting = HashSet::from([key.clone()]);
+    let mut stack = vec![key];
+    while let Some(key) = stack.last() {
+        match waypoint_times(plans, key, memo, &visiting) {
+            Ok(times) => {
+                visiting.remove(key);
+                memo.insert(key.clone(), times);
+                stack.pop();
+            }
+            Err(dependency) => {
+                visiting.insert(dependency.clone());
+                stack.push(dependency);
+            }
+        }
     }
+}
 
-    let arrival = if wp_idx == 0 {
+/// Returns `(arrival, departure)`, or `Err` with the first dependency to resolve before it.
+fn waypoint_times<P: Borrow<Plan>>(
+    plans: &BTreeMap<String, P>,
+    (robot, wp_idx): &(String, usize),
+    memo: &WaypointTimes,
+    visiting: &HashSet<(String, usize)>,
+) -> Result<(usize, usize), (String, usize)> {
+    let lookup = |key| match memo.get(&key) {
+        Some(&times) => Ok(times),
+        // Cycle guard: break any malformed cyclic dependency gracefully.
+        None if visiting.contains(&key) => Ok((0, 0)),
+        None => Err(key),
+    };
+
+    let arrival = if *wp_idx == 0 {
         0
     } else {
-        let (_prev_arr, prev_dep) = resolve_waypoint(plans, robot, wp_idx - 1, memo, visiting);
+        let (_prev_arr, prev_dep) = lookup((robot.clone(), wp_idx - 1))?;
         prev_dep + 1
     };
 
     let mut departure = arrival;
     if let Some(plan) = plans.get(robot) {
         let plan: &Plan = plan.borrow();
-        if let Some(wp) = plan.waypoints.get(wp_idx) {
+        if let Some(wp) = plan.waypoints.get(*wp_idx) {
             for blocker in &wp.departure_blockers {
                 if let Some(blocker_plan) = plans.get(&blocker.name) {
                     let blocker_plan: &Plan = blocker_plan.borrow();
@@ -85,17 +112,14 @@ fn resolve_waypoint<P: Borrow<Plan>>(
                             |w| w.progress,
                         );
                         let (blocker_arrival, _blocker_departure) =
-                            resolve_waypoint(plans, &blocker.name, dep_wp_idx, memo, visiting);
+                            lookup((blocker.name.clone(), dep_wp_idx))?;
                         departure = departure.max(blocker_arrival);
                     }
                 }
             }
         }
     }
-
-    visiting.remove(&key);
-    memo.insert(key, (arrival, departure));
-    (arrival, departure)
+    Ok((arrival, departure))
 }
 
 /// A trajectory and its waypoint mappings before or after stationary padding.
@@ -341,6 +365,25 @@ mod tests {
         let times = reconstruct_waypoint_times(&plans);
         assert_eq!(times.get(&("a".to_string(), 0)), Some(&(0, 0)));
         assert_eq!(times.get(&("b".to_string(), 0)), Some(&(0, 0)));
+    }
+
+    #[test]
+    fn long_dependency_chain_does_not_overflow_the_stack() {
+        const LEN: usize = 100_000;
+        let blocker = plan(1, &vec![[0.0, 0.0]; LEN]);
+        let mut waiting = plan(2, &[[1.0, 0.0]]);
+        waiting.waypoints[0]
+            .departure_blockers
+            .push(TrafficDependency {
+                name: "z".into(),
+                plan_id: blocker.plan_id.clone(),
+                required_progress: (LEN - 1) as f32,
+            });
+
+        // "a" is resolved first, which walks the whole plan of "z" in one chain.
+        let plans = BTreeMap::from([("a".to_string(), waiting), ("z".to_string(), blocker)]);
+        let times = reconstruct_waypoint_times(&plans);
+        assert_eq!(times.get(&("a".to_string(), 0)), Some(&(0, LEN - 1)));
     }
 
     #[test]
