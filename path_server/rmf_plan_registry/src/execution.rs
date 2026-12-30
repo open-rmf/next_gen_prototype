@@ -12,28 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::plan_store::PlanStore;
+use crate::timeline::{build_mapf_result, pad_to_longest, reconstruct_plans, ReconstructedPlan};
 use mapf_post::{
     na::{Isometry2, Vector2},
     shape::{Ball, Shape},
-    MapfResult, Trajectory,
+    MapfResult,
 };
 use ros_env::rmf_prototype_msgs::msg::{Plan, PlanId};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 
-pub(crate) struct ExecutionSnapshot {
-    pub(crate) mapf_result: MapfResult,
+pub struct ExecutionSnapshot {
+    pub mapf_result: MapfResult,
     /// Ordered list of robot IDs corresponding to `mapf_result.trajectories`.
-    pub(crate) included_robots: Vec<String>,
+    pub included_robots: Vec<String>,
     /// Maps `(robot_id, local_waypoint_index)` to the global trajectory index
     /// in `mapf_result` reconstructed by DFS over `departure_blockers`.
     waypoint_arrival_times: HashMap<(String, usize), usize>,
 }
 
 impl ExecutionSnapshot {
-    pub(crate) fn get_global_waypoint_index(
+    pub fn get_global_waypoint_index(
         &self,
         robot: &str,
         local_waypoint_index: usize,
@@ -43,18 +45,18 @@ impl ExecutionSnapshot {
             .copied()
     }
 
-    pub(crate) fn get_agent_index(&self, robot: &str) -> Option<usize> {
+    pub fn get_agent_index(&self, robot: &str) -> Option<usize> {
         self.included_robots.iter().position(|r| r == robot)
     }
 }
 
 /// Tracks active robot plans and reconstructs a unified [`ExecutionSnapshot`]
 /// across plans by performing a depth-first search (DFS) over the
-/// [`TrafficDependency`] edges stored in each [`Plan`]'s `departure_blockers`.
+/// [`TrafficDependency`](ros_env::rmf_prototype_msgs::msg::TrafficDependency) edges stored in each [`Plan`]'s `departure_blockers`.
 #[derive(Default, Clone)]
-pub(crate) struct PlanRegistry {
+pub struct PlanRegistry {
     /// Active plans keyed by robot ID (`BTreeMap` ensures deterministic agent ordering).
-    active_plans: BTreeMap<String, Plan>,
+    active_plans: PlanStore,
     /// Robots with no active plan and their stationary position (if known).
     inactive_robots: BTreeMap<String, Option<Isometry2<f32>>>,
     /// Latest known real-world position for each robot.
@@ -66,14 +68,14 @@ pub(crate) struct PlanRegistry {
 }
 
 impl PlanRegistry {
-    pub(crate) fn revision(&self) -> u64 {
+    pub fn revision(&self) -> u64 {
         self.revision
     }
 
-    pub(crate) fn add_robot(&mut self, robot: String, radius: f32) {
+    pub fn add_robot(&mut self, robot: String, radius: f32) {
         let prev_radius = self.robot_radii.insert(robot.clone(), radius);
         let mut changed = prev_radius != Some(radius);
-        if !self.active_plans.contains_key(&robot) {
+        if self.get_plan(&robot).is_none() {
             let known_pos = self.latest_positions.get(&robot).copied();
             self.inactive_robots.entry(robot).or_insert_with(|| {
                 changed = true;
@@ -85,7 +87,7 @@ impl PlanRegistry {
         }
     }
 
-    pub(crate) fn remove_robot(&mut self, robot: &str) {
+    pub fn remove_robot(&mut self, robot: &str) {
         let removed = self.active_plans.remove(robot).is_some()
             | self.inactive_robots.remove(robot).is_some()
             | self.robot_radii.remove(robot).is_some();
@@ -95,7 +97,7 @@ impl PlanRegistry {
         }
     }
 
-    pub(crate) fn update_stationary_position(&mut self, robot: &str, position: Isometry2<f32>) {
+    pub fn update_stationary_position(&mut self, robot: &str, position: Isometry2<f32>) {
         // 1 cm^2 (1e-4 m^2) deadband filters normal localization jitter while still tracking drift.
         const STATIONARY_DEADBAND_SQ: f32 = 1e-4;
         if let Some(slot) = self.latest_positions.get_mut(robot) {
@@ -118,14 +120,19 @@ impl PlanRegistry {
         }
     }
 
-    pub(crate) fn add_robot_plan(&mut self, robot: String, plan: Plan) {
+    pub fn add_robot_plan(&mut self, robot: String, plan: Plan) {
         self.inactive_robots.remove(&robot);
         self.active_plans.insert(robot, plan);
         self.revision += 1;
     }
 
-    pub(crate) fn update_progress(&mut self, robot: &str, progress: usize, plan_id: PlanId) {
-        let Some(plan) = self.active_plans.get(robot) else {
+    /// Returns the currently active plan for a robot, if any.
+    pub fn get_plan(&self, robot: &str) -> Option<&Plan> {
+        self.active_plans.get(robot)
+    }
+
+    pub fn update_progress(&mut self, robot: &str, progress: usize, plan_id: PlanId) {
+        let Some(plan) = self.get_plan(robot) else {
             return;
         };
         if plan.plan_id != plan_id {
@@ -143,112 +150,14 @@ impl PlanRegistry {
         }
     }
 
-    fn required_waypoint_index(plan: &Plan, required_progress: f32) -> usize {
-        if plan.waypoints.is_empty() {
-            return 0;
-        }
-        if plan.waypoints.last().is_some_and(|w| w.progress > 0.0) {
-            plan.waypoints
-                .iter()
-                .position(|w| w.progress + 1e-4 >= required_progress)
-                .unwrap_or(plan.waypoints.len() - 1)
-        } else {
-            (required_progress.round().max(0.0) as usize).min(plan.waypoints.len() - 1)
-        }
-    }
+    pub fn get_mapf_snapshot(&self) -> ExecutionSnapshot {
+        let mut trajectories_by_robot = reconstruct_plans(self.active_plans.as_map());
+        let total_len = pad_to_longest(&mut trajectories_by_robot, 1);
+        let mut waypoint_arrival_times = HashMap::new();
 
-    /// Recursively resolves `(arrival_time, departure_time)` for `(robot, wp_idx)`
-    /// via DFS over sequential plan edges and cross-plan `departure_blockers`.
-    fn resolve_waypoint(
-        &self,
-        robot: &str,
-        wp_idx: usize,
-        memo: &mut HashMap<(String, usize), (usize, usize)>,
-        visiting: &mut HashSet<(String, usize)>,
-    ) -> (usize, usize) {
-        let key = (robot.to_string(), wp_idx);
-        if let Some(&times) = memo.get(&key) {
-            return times;
-        }
-        if !visiting.insert(key.clone()) {
-            // Cycle guard: break any malformed cyclic dependency gracefully.
-            return (0, 0);
-        }
-
-        let arrival = if wp_idx == 0 {
-            0
-        } else {
-            let (_prev_arr, prev_dep) = self.resolve_waypoint(robot, wp_idx - 1, memo, visiting);
-            prev_dep + 1
-        };
-
-        let mut departure = arrival;
-        if let Some(plan) = self.active_plans.get(robot) {
-            if let Some(wp) = plan.waypoints.get(wp_idx) {
-                for blocker in &wp.departure_blockers {
-                    if let Some(blocker_plan) = self.active_plans.get(&blocker.name) {
-                        if blocker_plan.plan_id == blocker.plan_id
-                            && !blocker_plan.waypoints.is_empty()
-                        {
-                            let dep_wp_idx = Self::required_waypoint_index(
-                                blocker_plan,
-                                blocker.required_progress,
-                            );
-                            let (blocker_arrival, _blocker_departure) =
-                                self.resolve_waypoint(&blocker.name, dep_wp_idx, memo, visiting);
-                            departure = departure.max(blocker_arrival);
-                        }
-                    }
-                }
-            }
-        }
-
-        visiting.remove(&key);
-        memo.insert(key, (arrival, departure));
-        (arrival, departure)
-    }
-
-    pub(crate) fn get_mapf_snapshot(&self) -> ExecutionSnapshot {
-        let mut memo: HashMap<(String, usize), (usize, usize)> = HashMap::new();
-        let mut visiting: HashSet<(String, usize)> = HashSet::new();
-
-        for (robot, plan) in &self.active_plans {
-            for wp_idx in 0..plan.waypoints.len() {
-                self.resolve_waypoint(robot, wp_idx, &mut memo, &mut visiting);
-            }
-        }
-
-        let mut trajectories_by_robot: BTreeMap<String, Vec<Isometry2<f32>>> = BTreeMap::new();
-        let mut waypoint_arrival_times: HashMap<(String, usize), usize> = HashMap::new();
-
-        for (robot, plan) in &self.active_plans {
-            if plan.waypoints.is_empty() {
-                continue;
-            }
-            let mut poses = Vec::new();
-            for (wp_idx, wp) in plan.waypoints.iter().enumerate() {
-                let (arr, dep) = memo
-                    .get(&(robot.clone(), wp_idx))
-                    .copied()
-                    .unwrap_or((poses.len(), poses.len()));
+        for (robot, plan) in &trajectories_by_robot {
+            for (wp_idx, arr) in plan.arrival_steps.iter().copied().enumerate() {
                 waypoint_arrival_times.insert((robot.clone(), wp_idx), arr);
-                let pose = Isometry2::new(Vector2::new(wp.position[0], wp.position[1]), 0.0);
-                let hold_steps = dep.saturating_sub(arr) + 1;
-                poses.extend(std::iter::repeat_n(pose, hold_steps));
-            }
-            trajectories_by_robot.insert(robot.clone(), poses);
-        }
-
-        let max_active_len = trajectories_by_robot
-            .values()
-            .map(|poses| poses.len())
-            .max()
-            .unwrap_or(0);
-        let total_len = max_active_len.max(1);
-
-        for poses in trajectories_by_robot.values_mut() {
-            if let Some(&last_pose) = poses.last() {
-                poses.resize(total_len, last_pose);
             }
         }
 
@@ -257,28 +166,27 @@ impl PlanRegistry {
                 if let Some(pos) =
                     (*maybe_pos).or_else(|| self.latest_positions.get(robot).copied())
                 {
-                    trajectories_by_robot.insert(robot.clone(), vec![pos; total_len]);
+                    trajectories_by_robot
+                        .insert(robot.clone(), ReconstructedPlan::stationary(pos, total_len));
                 }
             }
         }
 
-        let mut trajectories = Vec::with_capacity(trajectories_by_robot.len());
-        let mut footprints = Vec::with_capacity(trajectories_by_robot.len());
-        let mut included_robots = Vec::with_capacity(trajectories_by_robot.len());
-
-        for (robot, poses) in trajectories_by_robot {
-            let radius = self.robot_radii.get(&robot).copied().unwrap_or(0.5);
-            included_robots.push(robot);
-            trajectories.push(Trajectory { poses });
-            footprints.push(Arc::new(Ball::new(radius)) as Arc<dyn Shape>);
-        }
+        let included_robots = trajectories_by_robot.keys().cloned().collect();
+        let mapf_result = build_mapf_result(
+            trajectories_by_robot
+                .into_iter()
+                .map(|(robot, plan)| (robot, plan.poses)),
+            1.0,
+            |robot| {
+                self.robot_radii
+                    .get(robot)
+                    .map(|&radius| Arc::new(Ball::new(radius)) as Arc<dyn Shape>)
+            },
+        );
 
         ExecutionSnapshot {
-            mapf_result: MapfResult {
-                trajectories,
-                footprints,
-                discretization_timestep: 1.0,
-            },
+            mapf_result,
             included_robots,
             waypoint_arrival_times,
         }
@@ -288,6 +196,7 @@ impl PlanRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mapf_post::Trajectory;
     use ros_env::rmf_prototype_msgs::msg::{TrafficDependency, Waypoint};
 
     fn make_plan(uuid_byte: u8, plan_version: u64, coords: &[[f32; 2]]) -> Plan {
@@ -404,6 +313,24 @@ mod tests {
             xy_coords(&snapshot.mapf_result.trajectories[1]),
             vec![[5.0, 0.0], [5.0, 1.0]]
         );
+    }
+
+    #[test]
+    fn active_plan_lookup_tracks_replacement_and_completion() {
+        let mut registry = PlanRegistry::default();
+        assert!(registry.get_plan("robot").is_none());
+
+        let first = make_plan(1, 1, &[[0.0, 0.0]]);
+        let first_id = first.plan_id.clone();
+        registry.add_robot_plan("robot".into(), first);
+        let second = make_plan(1, 2, &[[1.0, 0.0]]);
+        let second_id = second.plan_id.clone();
+        registry.add_robot_plan("robot".into(), second);
+
+        registry.update_progress("robot", 1, first_id);
+        assert_eq!(registry.get_plan("robot").unwrap().plan_id, second_id);
+        registry.update_progress("robot", 1, second_id);
+        assert!(registry.get_plan("robot").is_none());
     }
 
     #[test]

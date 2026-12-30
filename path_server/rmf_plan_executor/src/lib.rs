@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod blockage_monitor;
-mod plan_registry;
+pub(crate) use rmf_plan_registry::execution as plan_registry;
 pub mod ros_node;
 
 pub use ros_node::PlanExecutorRosNode;

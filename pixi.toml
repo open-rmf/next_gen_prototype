@@ -153,6 +153,7 @@ import tempfile
 import time
 
 RUST_PKGS = [
+    "rmf_plan_registry",
     "rmf_path_server",
     "rmf_navgraph_path_server",
     "rmf_plan_executor",
