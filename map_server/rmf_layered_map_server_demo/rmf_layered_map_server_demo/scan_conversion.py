@@ -12,7 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from math import cos, isfinite, sin
+from math import atan2, cos, isfinite, sin
+
+
+def _yaw_from_quaternion(q):
+    return atan2(
+        2.0 * (q.w * q.z + q.x * q.y),
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+    )
 
 
 def scan_regions(

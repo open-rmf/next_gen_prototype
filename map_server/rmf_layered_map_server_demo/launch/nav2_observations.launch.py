@@ -30,6 +30,8 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
+from rmf_layered_map_server_demo.scan_launch import _site_arguments, _site_parameters
+
 
 ROBOTS = (
     ('robot0', -12.0, -21.0, 0.7854),
@@ -68,6 +70,7 @@ def generate_launch_description():
     max_observation_range = LaunchConfiguration('max_observation_range')
 
     declarations = [
+        *_site_arguments('warehouse'),
         DeclareLaunchArgument(
             'map',
             default_value=os.path.join(nav2_share, 'maps', 'warehouse.yaml'),
@@ -175,7 +178,7 @@ def generate_launch_description():
                 parameters=[{
                     'robot_name': robot_name,
                     'map_frame': 'map',
-                    'map_name': 'warehouse',
+                    **_site_parameters(),
                     'scan_topic': f'/{robot_name}/inner/scan',
                     'beam_stride': ParameterValue(beam_stride, value_type=int),
                     'publish_period_sec': ParameterValue(

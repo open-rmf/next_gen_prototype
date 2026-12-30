@@ -110,6 +110,8 @@ source install/setup.bash
 ros2 launch rmf_path_server_demo demo_office_navgraph.launch.py host:=0.0.0.0
 ```
 
+The Office NavGraph demo uses a 0.35 m robot radius for planning, execution and visualization. The default 0.49 m radius is too large for the `coe_door` and `hardware_door` openings on the 5 cm grid.
+
 1. Open `http://localhost:8080/` in your browser.
 2. Click **Load 4-Robot Office Swap** to stage 4 robots on named office locations (`coe <-> lounge`, `supplies <-> hardware_2`).
 

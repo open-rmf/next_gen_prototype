@@ -32,6 +32,7 @@ from launch_ros.parameter_descriptions import ParameterValue
 from nav2_common.launch import RewrittenYaml
 
 from .replan_scenarios import get_scenario
+from .scan_launch import _site_arguments, _site_parameters
 
 
 def _robots_argument(scenario):
@@ -90,6 +91,7 @@ def generate_replan_launch_description(scenario_name):
     )
 
     declarations = [
+        *_site_arguments(scenario_config.map_name),
         DeclareLaunchArgument(
             'map',
             default_value=default_map,
@@ -192,7 +194,7 @@ def generate_replan_launch_description(scenario_name):
             parameters=[{
                 'robot_name': robot.name,
                 'map_frame': 'map',
-                'map_name': scenario_config.map_name,
+                **_site_parameters(),
                 'scan_topic': f'/{robot.name}/inner/scan',
                 'beam_stride': 1,
                 'publish_period_sec': 0.5,

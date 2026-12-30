@@ -553,7 +553,7 @@ canvas.addEventListener('click', (e) => {
       status: 'Pending',
       waypoints: [],
       progress: 0.0,
-      radius: 0.49
+      radius: config.default_radius
     };
 
     robots.push(newRobot);
@@ -771,7 +771,7 @@ async function stagePresetRobots(specs, stagingMsg, readyMsg) {
     status: 'Idle',
     waypoints: [],
     progress: 0.0,
-    radius: s.radius || 0.45
+    radius: s.radius || config.default_radius
   }));
 
   robots.push(...created);
