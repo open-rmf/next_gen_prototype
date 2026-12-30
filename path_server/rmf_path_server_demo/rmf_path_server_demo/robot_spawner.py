@@ -116,7 +116,11 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
                     min_action_scale=min_action_scale,
                     max_action_scale=max_action_scale,
                 )
-                self.send_ok_response({'status': 'spawned', 'name': name, 'radius': 0.49})
+                self.send_ok_response({
+                    'status': 'spawned',
+                    'name': name,
+                    'radius': spawner_node.default_radius,
+                })
             else:
                 self.send_error_response('Missing name or spawner node inactive')
             return
@@ -137,7 +141,7 @@ class DemoRequestHandler(http.server.SimpleHTTPRequestHandler):
             lanes = spawner_node.site_lanes if spawner_node else []
             locations = spawner_node.site_locations if spawner_node else []
             self.send_ok_response({
-                'default_radius': 0.49,
+                'default_radius': spawner_node.default_radius if spawner_node else 0.49,
                 'use_destination_server': use_dest,
                 'site_file': site_file,
                 'docks': docks,
@@ -211,6 +215,7 @@ class RobotSpawnerNode(Node):
         self.host = str(self.get_parameter('host').value) or '127.0.0.1'
         self.declare_parameter('port', 8080)
         self.port = int(self.get_parameter('port').value)
+        self.default_radius = self.declare_parameter('default_radius', 0.49).value
         self.declare_parameter('site_file', '')
         self.site_file = str(self.get_parameter('site_file').value)
         self.declare_parameter('default_page', 'index.html')

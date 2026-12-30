@@ -46,6 +46,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut executor = context.create_basic_executor();
     let node = executor.create_node("plan_executor")?;
 
+    let default_radius = node
+        .declare_parameter::<f64>("default_radius")
+        .default(0.49)
+        .mandatory()?
+        .get() as f32;
+    if !default_radius.is_finite() || default_radius <= 0.0 {
+        return Err("default_radius must be finite and positive".into());
+    }
+
     let param_grid_width = node
         .declare_parameter("grid_width")
         .default(20i64)
@@ -222,7 +231,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for p in msg.participants {
                 if added.contains(&p.name) {
-                    executor.handle_robot_added(&p.name, 0.49);
+                    executor.handle_robot_added(&p.name, default_radius);
                 }
             }
         },
@@ -232,7 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _discovery_subscription = rmf_participant_discovery::create_discovery_subscription(
         &discovery_worker,
         "/destination/discovery",
-        |server: &mut ExecutorDiscoveryServer, robot_id: &str| {
+        move |server: &mut ExecutorDiscoveryServer, robot_id: &str| {
             if !server.active_robots.contains_key(robot_id) {
                 rclrs::log!(
                     server.node.logger(),
@@ -243,7 +252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let register_id = robot_id.to_string();
                 std::mem::drop(server.executor_worker.run(
                     move |executor: &mut PlanExecutorRosNode| {
-                        executor.handle_robot_added(&register_id, 0.49);
+                        executor.handle_robot_added(&register_id, default_radius);
                     },
                 ));
 

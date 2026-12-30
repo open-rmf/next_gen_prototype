@@ -36,11 +36,10 @@ from launch.event_handlers import OnShutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from PIL import Image, ImageDraw
 
 from rmf_layered_map_server_demo.office_doors import _office_blocks
 from rmf_layered_map_server_demo.replan_obstacle_demo import box_sdf
-from rmf_layered_map_server_demo.scan_region_publisher import _edge, _load_level
+from rmf_layered_map_server_demo.scan_region_publisher import _load_level
 
 _NS = 'robot1/inner'
 _TF = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
@@ -61,24 +60,6 @@ def _world(tmp, demo, site):
         sdf = box_sdf(name, x, y, length, depth, height, (0.7, 0.7, 0.7, 1.0), yaw=yaw)
         world.append(ET.fromstring(sdf).find('model'))
     tree.write(tmp / 'office.sdf')
-
-    # Rasterize the same walls at Nav2 resolution to keep AMCL aligned.
-    metadata = yaml.safe_load(site.with_name('office_grid.yaml').read_text())
-    resolution = 0.05
-    origin_x, origin_y, _ = metadata['origin']
-    with Image.open(site.with_name(metadata['image'])) as image:
-        size = tuple(round(n * metadata['resolution'] / resolution) for n in image.size)
-    grid = Image.new('L', size, 254)
-    draw = ImageDraw.Draw(grid)
-    for wall in level['walls'].values():
-        pixels = [
-            ((x - origin_x) / resolution, grid.height - 1 - (y - origin_y) / resolution)
-            for x, y in _edge(level, wall, 'Wall')
-        ]
-        draw.line(pixels, fill=0, width=2)
-    grid.save(tmp / 'office.png')
-    metadata.update(image='office.png', resolution=resolution)
-    (tmp / 'office.yaml').write_text(yaml.safe_dump(metadata))
 
 
 def _rviz(tmp, demo, nav):
@@ -248,7 +229,7 @@ def _launch(context):
                     'x_pose': str(_START[0]),
                     'y_pose': str(_START[1]),
                     'yaw': str(_START[2]),
-                    'map': str(tmp / 'office.yaml'),
+                    'map': str(site.with_name('office_grid.yaml')),
                     'params_file': str(tmp / 'params.yaml'),
                     'autostart': 'False',
                     'use_composition': 'False',

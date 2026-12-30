@@ -22,7 +22,6 @@
   <exec_depend>nav2_common</exec_depend>
   <exec_depend>nav2_minimal_tb3_sim</exec_depend>
   <exec_depend>nav2_msgs</exec_depend>
-  <exec_depend>python3-pil</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>rmf_layered_map_msgs</exec_depend>
   <exec_depend>rmf_layered_map_server</exec_depend>

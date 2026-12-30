@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+from pathlib import Path
+
+import numpy as np
 from PIL import Image, ImageDraw
+import yaml
 
 
 def generate_map():
@@ -51,6 +56,34 @@ def generate_corridor_map():
     print('Generated corridor_grid.png')
 
 
+def _generate_office_map():
+    maps = Path(__file__).parent
+    grid = yaml.safe_load((maps / 'office_grid.yaml').read_text())
+    level = json.loads((maps / 'office.site.json').read_text())['levels']['1']
+    x0, y0, _ = grid['origin']
+    resolution = grid['resolution']
+    x = x0 + np.arange(resolution / 2, 24, resolution)
+    y = y0 + np.arange(resolution / 2, 13, resolution)[:, None]
+    occupied = np.zeros((len(y), len(x)), dtype=bool)
+
+    # Test cell centers against the 9 cm walls used in Gazebo.
+    for wall in level['walls'].values():
+        start, end = [
+            np.array(level['anchors'][str(key)]['Translate2D'])
+            for key in wall['anchors']
+        ]
+        length = np.linalg.norm(end - start)
+        ux, uy = (end - start) / length
+        dx, dy = x - start[0], y - start[1]
+        along = dx * ux + dy * uy
+        across = dy * ux - dx * uy
+        occupied |= (along >= 0) & (along <= length) & (abs(across) <= 0.045)
+
+    image = Image.fromarray(np.where(occupied[::-1], 0, 254).astype(np.uint8))
+    image.save(maps / grid['image'])
+
+
 if __name__ == '__main__':
     generate_map()
     generate_corridor_map()
+    _generate_office_map()

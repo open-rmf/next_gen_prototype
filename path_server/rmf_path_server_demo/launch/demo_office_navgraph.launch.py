@@ -18,7 +18,7 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
-from launch.substitutions import EqualsSubstitution, LaunchConfiguration
+from launch.substitutions import EqualsSubstitution, IfElseSubstitution, LaunchConfiguration
 from launch_ros.actions import Node
 
 
@@ -37,6 +37,9 @@ def generate_launch_description():
     office_map = os.path.join(demo_share, 'maps', 'office_grid.yaml')
 
     planner = LaunchConfiguration('planner')
+    # The Office swap uses TinyRobots to fit through the narrow doors.
+    navgraph = EqualsSubstitution(planner, 'navgraph')
+    radius = IfElseSubstitution(navgraph, '0.35', '0.49')
     host = LaunchConfiguration('host')
     port = LaunchConfiguration('port')
 
@@ -73,8 +76,8 @@ def generate_launch_description():
             executable='rmf_navgraph_path_server',
             name='path_server',
             output='both',
-            parameters=[{'site_file': office_site}],
-            condition=IfCondition(EqualsSubstitution(planner, 'navgraph')),
+            parameters=[{'site_file': office_site, 'default_radius': radius}],
+            condition=IfCondition(navgraph),
         ),
         Node(
             package='rmf_path_server_demo',
@@ -83,6 +86,7 @@ def generate_launch_description():
             output='both',
             parameters=[{
                 'site_file': office_site,
+                'default_radius': radius,
                 'default_page': 'office_navgraph.html',
                 'host': host,
                 'port': port,
@@ -92,6 +96,7 @@ def generate_launch_description():
             package='rmf_plan_executor',
             executable='rmf_plan_executor',
             name='rmf_plan_executor',
+            parameters=[{'default_radius': radius}],
             output='both',
         ),
         Node(
