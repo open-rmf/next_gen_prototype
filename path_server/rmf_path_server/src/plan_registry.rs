@@ -842,14 +842,9 @@ impl PlanRegistry {
         }
 
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
-        let mut labels: Vec<String> = Vec::with_capacity(total_nodes);
-        for (r_idx, &(name, plan)) in entries.iter().enumerate() {
+        for (r_idx, &(_, plan)) in entries.iter().enumerate() {
             let base = offsets[r_idx];
-            for wp_idx in 0..plan.waypoints.len() {
-                labels.push(format!("{name}@wp{wp_idx}"));
-                if wp_idx == 0 {
-                    continue;
-                }
+            for wp_idx in 1..plan.waypoints.len() {
                 let node = base + wp_idx;
                 adj[node].push(base + wp_idx - 1);
                 for blocker in &plan.waypoints[wp_idx - 1].departure_blockers {
@@ -866,11 +861,23 @@ impl PlanRegistry {
             }
         }
 
-        find_directed_cycle(&adj, &labels)
+        find_directed_cycle(&adj).map_err(|cycle| {
+            let chain: Vec<String> = cycle
+                .into_iter()
+                .map(|n| {
+                    let r_idx = offsets.partition_point(|&o| o <= n) - 1;
+                    format!("{}@wp{}", entries[r_idx].0, n - offsets[r_idx])
+                })
+                .collect();
+            format!(
+                "Traffic dependency cycle detected after mapf_post: {}",
+                chain.join(" -> ")
+            )
+        })
     }
 }
 
-fn find_directed_cycle(adj: &[Vec<usize>], labels: &[String]) -> Result<(), String> {
+fn find_directed_cycle(adj: &[Vec<usize>]) -> Result<(), Vec<usize>> {
     let mut state = vec![0u8; adj.len()]; // 0=unvisited, 1=visiting, 2=done
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut path: Vec<usize> = Vec::new();
@@ -896,15 +903,9 @@ fn find_directed_cycle(adj: &[Vec<usize>], labels: &[String]) -> Result<(), Stri
 
             if state[v] == 1 {
                 let cycle_start = path.iter().position(|&n| n == v).unwrap_or(0);
-                let mut chain: Vec<&str> = path[cycle_start..]
-                    .iter()
-                    .map(|&n| labels[n].as_str())
-                    .collect();
-                chain.push(labels[v].as_str());
-                return Err(format!(
-                    "Traffic dependency cycle detected after mapf_post: {}",
-                    chain.join(" -> ")
-                ));
+                let mut cycle = path[cycle_start..].to_vec();
+                cycle.push(v);
+                return Err(cycle);
             }
             if state[v] == 0 {
                 state[v] = 1;
@@ -1401,5 +1402,67 @@ mod tests {
         let (plans, _, _) =
             registry.build_session_plans(&basic_plan, &goals, &robot_ids, &footprints, 1.0);
         assert!(registry.detect_dependency_cycle(&plans).is_ok());
+    }
+
+    #[test]
+    fn test_detect_dependency_cycle_catches_two_robot_cross_type_cycle() {
+        let registry = PlanRegistry::new();
+        let make_wp = |progress: f32, blockers: Vec<TrafficDependency>| Waypoint {
+            progress,
+            departure_blockers: blockers,
+            ..Waypoint::default()
+        };
+
+        // robot_a@wp1 -> robot_b@wp2 (Type-2) -> robot_b@wp1 (Type-1) -> robot_a@wp1 (Type-2).
+        // Deleting the intra-robot Type-1 edge breaks this cycle.
+        let plan_a = Plan {
+            waypoints: vec![
+                make_wp(
+                    0.0,
+                    vec![TrafficDependency {
+                        name: "robot_b".to_string(),
+                        plan_id: PlanId::default(),
+                        required_progress: 2.0,
+                    }],
+                ),
+                make_wp(1.0, Vec::new()),
+            ],
+            ..Plan::default()
+        };
+        let plan_b = Plan {
+            waypoints: vec![
+                make_wp(
+                    0.0,
+                    vec![TrafficDependency {
+                        name: "robot_a".to_string(),
+                        plan_id: PlanId::default(),
+                        required_progress: 1.0,
+                    }],
+                ),
+                make_wp(1.0, Vec::new()),
+                make_wp(2.0, Vec::new()),
+            ],
+            ..Plan::default()
+        };
+
+        let mut plans = HashMap::new();
+        plans.insert("robot_a".to_string(), plan_a);
+        plans.insert("robot_b".to_string(), plan_b);
+
+        let err = registry
+            .detect_dependency_cycle(&plans)
+            .expect_err("2-robot Type-1 + Type-2 cross-dependency cycle must be rejected");
+        assert!(
+            err.contains("Traffic dependency cycle"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("robot_b@wp2 -> robot_b@wp1"),
+            "expected Type-1 edge in cycle chain: {err}"
+        );
+        assert!(
+            err.contains("robot_a@wp1"),
+            "expected robot_a@wp1 in cycle chain: {err}"
+        );
     }
 }
