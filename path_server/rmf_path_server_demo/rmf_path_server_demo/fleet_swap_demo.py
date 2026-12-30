@@ -38,8 +38,7 @@ from rmf_prototype_msgs.msg import (
     TargetRegion,
 )
 
-GRID_SIZE = 30
-GRID_HALF = GRID_SIZE // 2
+GRID_HALF = 15  # smallest arena; grid_half_size() grows it for bigger fleets
 GRID_RESOLUTION = 1.0
 ROW_SPACING = 2
 BLOCK_OFFSET = 8
@@ -180,6 +179,22 @@ class SimulatedRobot:
         return msg
 
 
+def _block_shape(half: int) -> Tuple[int, int]:
+    """
+    Return (rows, cols) of one block, at most 10 deep.
+
+    Robots queue nose to tail along a row, so each extra column slows every step down.
+    """
+    rows = min(half, max(10, math.ceil(half / 10)))
+    return rows, (half + rows - 1) // rows
+
+
+def grid_half_size(num_robots: int) -> int:
+    """Half the arena side in metres, grown so that both blocks fit with a margin."""
+    rows, cols = _block_shape(num_robots // 2)
+    return max(GRID_HALF, BLOCK_OFFSET + cols + 2, rows + 2)
+
+
 def generate_swap_layout(
     num_robots: int,
 ) -> List[Tuple[str, Tuple[float, float, float], Tuple[float, float]]]:
@@ -188,8 +203,7 @@ def generate_swap_layout(
         raise ValueError(f'num_robots must be an even integer >= 2, got {num_robots}')
 
     half = num_robots // 2
-    rows = min(10, half)
-    cols = (half + rows - 1) // rows
+    rows, cols = _block_shape(half)
     y_start = -((rows - 1) * ROW_SPACING) // 2
 
     layout: List[Tuple[str, Tuple[float, float, float], Tuple[float, float]]] = []
@@ -212,7 +226,7 @@ def generate_swap_layout(
 def build_site_json(num_robots: int = 100) -> dict:
     """Build a matching rmf_site_editor .site.json for the empty swap arena."""
     layout = generate_swap_layout(num_robots)
-    half = float(GRID_HALF)
+    half = float(grid_half_size(num_robots))
     instances_inclusion = {}
     model_instances = {}
     for i, (name, (x, y, yaw), _) in enumerate(layout):
@@ -390,23 +404,25 @@ class FleetSwapDemoNode(Node):
         self.last_tick_time = self.get_clock().now().nanoseconds * 1e-9
         self.last_status_log_time = self.last_tick_time
         self.timer = self.create_timer(1.0 / self.update_rate, self._tick)
+        side = 2 * grid_half_size(self.num_robots)
         self.get_logger().info(
             f'Initialized {self.num_robots}-robot empty-space swap demo '
-            f'({GRID_SIZE}x{GRID_SIZE}m, speed={self.speed} m/s, loop={self.loop})'
+            f'({side}x{side}m, speed={self.speed} m/s, loop={self.loop})'
         )
 
     def _publish_empty_map(self):
+        half = grid_half_size(self.num_robots)
         grid = OccupancyGrid()
         grid.header.stamp = self.get_clock().now().to_msg()
         grid.header.frame_id = 'map'
         grid.info.resolution = float(GRID_RESOLUTION)
-        grid.info.width = GRID_SIZE
-        grid.info.height = GRID_SIZE
-        grid.info.origin.position = Point(
-            x=-float(GRID_HALF), y=-float(GRID_HALF), z=0.0
-        )
+        grid.info.width = 2 * half
+        grid.info.height = 2 * half
+        # Offset by half a cell: starts and goals are whole metres and must be cell centres,
+        # or snapping the last waypoint to the goal makes neighbours block each other.
+        grid.info.origin.position = Point(x=-half - 0.5, y=-half - 0.5, z=0.0)
         grid.info.origin.orientation.w = 1.0
-        grid.data = [0] * (GRID_SIZE * GRID_SIZE)
+        grid.data = [0] * (4 * half * half)
         self.map_pub.publish(grid)
 
     def _publish_discovery(self):
@@ -509,7 +525,7 @@ class FleetSwapDemoNode(Node):
                 f'Status: finished={finished}/{len(self.robots)} '
                 f'moving={moving} blocked={blocked} no_plan={no_plan}'
             )
-            if moving == 0 and blocked > 0:
+            if moving == 0 and blocked > 0 and no_plan == 0:
                 samples = [r for r in self.robots.values() if r.is_blocked()][:5]
                 for s in samples:
                     wp = s.waypoints[s.waypoint_idx]
