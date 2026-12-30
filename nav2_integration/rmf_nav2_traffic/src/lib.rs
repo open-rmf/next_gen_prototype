@@ -59,8 +59,9 @@ pub struct ConfiguredAgents {
 /// 1. `publish_discovery_service`
 /// 2. `update_amcl_pose_service`
 /// 3. `process_nav_requests_and_cancellations_service`
-/// 4. `process_plans_and_safe_zones_service`
-/// 5. `reconcile_navigation_completion_service`
+/// 4. `process_inner_nav_events_service`
+/// 5. `process_plans_and_safe_zones_service`
+/// 6. `reconcile_navigation_completion_service`
 #[derive(Resource, Clone)]
 pub struct Nav2TrafficTickWorkflow {
     pub tick: Service<(), ()>,
@@ -72,6 +73,8 @@ impl Nav2TrafficTickWorkflow {
         let update_amcl_pose = app.spawn_service(agent::update_amcl_pose_service);
         let process_nav_requests =
             app.spawn_service(navigation_server::process_nav_requests_and_cancellations_service);
+        let process_inner_events =
+            app.spawn_service(inner_navigation_client::process_inner_nav_events_service);
         let process_safe_zones = app.spawn_service(safe_zone::process_plans_and_safe_zones_service);
         let reconcile_completion =
             app.spawn_service(navigation_server::reconcile_navigation_completion_service);
@@ -82,6 +85,7 @@ impl Nav2TrafficTickWorkflow {
                 .then(publish_discovery)
                 .then(update_amcl_pose)
                 .then(process_nav_requests)
+                .then(process_inner_events)
                 .then(process_safe_zones)
                 .then(reconcile_completion)
                 .connect(scope.terminate);

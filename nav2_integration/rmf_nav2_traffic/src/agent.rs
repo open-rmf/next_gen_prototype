@@ -1,5 +1,4 @@
 use crate::{
-    inner_navigation_client::InnerNavigationClient,
     navigation_server::AgentPose,
     safe_zone::{build_progress_status, LatestProgress, ProgressPublisher, ProgressTracker},
     state::AgentNavState,
@@ -144,7 +143,6 @@ pub(crate) fn update_amcl_pose_service(
         Option<&mut LatestProgress>,
         Option<&mut ProgressTracker>,
         Option<&AgentNavState>,
-        Option<&InnerNavigationClient>,
     )>,
 ) {
     for (
@@ -157,7 +155,6 @@ pub(crate) fn update_amcl_pose_service(
         mut latest_progress,
         mut progress_tracker,
         nav_state,
-        inner_nav_client,
     ) in agents.iter_mut()
     {
         let mut has_new_pose = false;
@@ -200,8 +197,8 @@ pub(crate) fn update_amcl_pose_service(
                 header: amcl_pose.0.header.clone(),
                 pose: amcl_pose.0.pose.pose.clone(),
             };
-            let is_navigating = nav_state.is_some_and(|s| s.has_active_request())
-                || inner_nav_client.is_some_and(|c| c.has_active_goal());
+            let is_navigating =
+                nav_state.is_some_and(|s| s.has_active_request() || s.has_active_inner_goal());
             let mode = progress_tracker
                 .as_ref()
                 .map(|t| t.execution_mode(is_navigating))

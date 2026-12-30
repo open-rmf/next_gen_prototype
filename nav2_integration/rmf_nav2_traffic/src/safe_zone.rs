@@ -1,8 +1,7 @@
 use crate::{
     agent::AmclPose,
     inner_navigation_client::{
-        InnerNavigationAction, InnerNavigationClient, InnerNavigationServices,
-        InnerNavigationTarget,
+        InnerNavigationAction, InnerNavigationClient, InnerNavigationTarget,
     },
     state::{AgentNavState, SafeZoneDecision},
     Nav2Agent,
@@ -1484,9 +1483,7 @@ fn create_plan_error_publisher(
 
 pub(crate) fn process_plans_and_safe_zones_service(
     _: Blocking<()>,
-    mut commands: Commands,
     node: Res<RclrsNode>,
-    nav_services: Res<InnerNavigationServices>,
     inner_nav_clients: Query<&InnerNavigationClient>,
     mut subscriptions: Query<(
         Entity,
@@ -1643,10 +1640,6 @@ pub(crate) fn process_plans_and_safe_zones_service(
                                 let _ = progress_pub.publisher.publish(progress_msg.clone());
                                 latest_progress.0 = Some(progress_msg);
 
-                                if let Ok(client) = inner_nav_clients.get(e) {
-                                    client.mark_active_goal_superseded();
-                                }
-
                                 let pending = PendingNavigationTarget {
                                     required_seq: seq,
                                     target: InnerNavigationTarget::with_action(
@@ -1676,9 +1669,9 @@ pub(crate) fn process_plans_and_safe_zones_service(
                 "[{:?}] Costmap (seq={}) applied, dispatching SafeZone target: ({:.2}, {:.2}, {:.2})",
                 agent.name, pending.required_seq, tx, ty, tyaw
             );
-            let _ = commands
-                .request(pending.target, nav_services.dispatch_target.clone())
-                .detach();
+            if let Ok(client) = inner_nav_clients.get(e) {
+                client.dispatch(pending.target);
+            }
         } else if let Some(pending) = nav_state.pending_target_mut() {
             if pending.last_published.elapsed() >= Duration::from_millis(500) {
                 let _ = costmap_pub.publisher.publish(pending.costmap.clone());
