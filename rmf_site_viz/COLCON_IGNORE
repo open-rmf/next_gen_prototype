@@ -1,0 +1,1 @@
+# Prevent colcon from scanning this standalone Bevy/WASM Cargo workspace.

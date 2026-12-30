@@ -1,0 +1,48 @@
+[workspace]
+members = [
+    "crates/rmf_site_msgs",
+    "crates/rmf_site_viz",
+    "crates/rmf_site_viz_web",
+]
+default-members = [
+    "crates/rmf_site_msgs",
+    "crates/rmf_site_viz",
+]
+resolver = "3"
+
+# Compile time optimizations as suggested in
+# https://bevyengine.org/learn/quick-start/getting-started/setup/#compile-with-performance-optimizations
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[workspace.dependencies]
+# Upstream ROS-free rmf_site crates.
+# Currently pinned to the PR #448 commit that introduces the ROS-free extension points
+# (build_app, AppState::SiteReadOnly, MainMenuSectionPlugin, ShowInReadOnly, ZLayer).
+# Switch to https://github.com/open-rmf/rmf_site once those extension points are merged.
+rmf_site_editor = { git = "https://github.com/althea-tan/rmf_site", rev = "d863e2f08e13d9f8460bf11b3883711efff39a26" }
+rmf_site_egui = { git = "https://github.com/althea-tan/rmf_site", rev = "d863e2f08e13d9f8460bf11b3883711efff39a26" }
+rmf_site_format = { git = "https://github.com/althea-tan/rmf_site", rev = "d863e2f08e13d9f8460bf11b3883711efff39a26" }
+rmf_site_picking = { git = "https://github.com/althea-tan/rmf_site", rev = "d863e2f08e13d9f8460bf11b3883711efff39a26" }
+
+rmf_site_msgs = { path = "crates/rmf_site_msgs", version = "0.1.0" }
+rmf_site_viz = { path = "crates/rmf_site_viz", version = "0.0.1" }
+
+serde = { version = "1.0" }
+serde_json = "1.0"
+roslibrust = { git = "https://github.com/althea-tan/roslibrust", rev = "daa6e1ed", default-features = false, features = ["rosbridge", "codegen"] }
+roslibrust_codegen = { git = "https://github.com/althea-tan/roslibrust", rev = "daa6e1ed" }
+tokio = { version = "1.0", default-features = false }
+wasm-bindgen-futures = "0.4"
+gloo-timers = "0.3"
+uuid = { version = "1.20", features = ["js"] }
+ehttp = { version = "0.4" }
+bevy = { version = "0.16", features = ["configurable_error_handler"] }
+bevy_egui = { version = "0.34", default-features = false }
+bevy_rich_text3d = "0.4.1"
+wasm-bindgen = "=0.2.100"
+console_error_panic_hook = "0.1.7"
+getrandom = { version = "0.3.3" }
