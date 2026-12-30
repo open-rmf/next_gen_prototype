@@ -33,6 +33,7 @@ from rmf_layered_map_server_demo.replan_obstacle_demo import (
 )
 from rmf_layered_map_server_demo.replan_scenarios import (
     get_scenario,
+    PARALLEL_SCENARIO,
     SIMPLE_SCENARIO,
     WAREHOUSE_SCENARIO,
 )
@@ -193,3 +194,28 @@ def test_warehouse_scenario_layout():
     assert WAREHOUSE_SCENARIO.bar_center == (-2.5, -18.5)
     assert WAREHOUSE_SCENARIO.bar_size == (15.0, 0.5, 1.0)
     assert WAREHOUSE_SCENARIO.ttl_sec == 210.0
+
+
+def test_parallel_scenario_layout():
+    assert get_scenario('parallel') is PARALLEL_SCENARIO
+    robot0, robot1 = PARALLEL_SCENARIO.robots
+    assert robot0.pose[:2] == (-1.0, -5.0)
+    assert robot0.goal == (-1.0, 5.0)
+    assert robot1.pose[:2] == (1.0, -5.0)
+    assert robot1.goal == (1.0, 5.0)
+
+    bar_left = (
+        PARALLEL_SCENARIO.bar_center[0] - PARALLEL_SCENARIO.bar_size[0] / 2.0
+    )
+    bar_right = (
+        PARALLEL_SCENARIO.bar_center[0] + PARALLEL_SCENARIO.bar_size[0] / 2.0
+    )
+    assert bar_left == pytest.approx(0.65)
+    assert bar_right == pytest.approx(1.35)
+    # robot0's lane is unobstructed; robot1's lane is blocked by the cabinet.
+    assert robot0.pose[0] < bar_left
+    assert bar_left < robot1.pose[0] < bar_right
+    assert (
+        abs(PARALLEL_SCENARIO.bar_center[1] - robot1.pose[1])
+        < PARALLEL_SCENARIO.scan_radius
+    )

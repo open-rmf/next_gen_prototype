@@ -1,0 +1,2196 @@
+{
+  "format_version": "0.1",
+  "properties": {
+    "name": "empty_100_robots"
+  },
+  "levels": {
+    "1": {
+      "properties": {
+        "name": "L1",
+        "elevation": 0.0
+      },
+      "anchors": {
+        "2": {
+          "Translate2D": [
+            -15.0,
+            -15.0
+          ]
+        },
+        "3": {
+          "Translate2D": [
+            15.0,
+            -15.0
+          ]
+        },
+        "4": {
+          "Translate2D": [
+            15.0,
+            15.0
+          ]
+        },
+        "5": {
+          "Translate2D": [
+            -15.0,
+            15.0
+          ]
+        }
+      },
+      "floors": {
+        "10": {
+          "anchors": [
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      }
+    }
+  },
+  "scenarios": {
+    "200": {
+      "instances": {
+        "301": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "302": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "303": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "304": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "305": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "306": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "307": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "308": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "309": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "310": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "311": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "312": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "313": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "314": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "315": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "316": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "317": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "318": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "319": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "320": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "321": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "322": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "323": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "324": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "325": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "326": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "327": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "328": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "329": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "330": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "331": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "332": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "333": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "334": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "335": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "336": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "337": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "338": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "339": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "340": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "341": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "342": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "343": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "344": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "345": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "346": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "347": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "348": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "349": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "350": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "351": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "352": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "353": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "354": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "355": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "356": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "357": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "358": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "359": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "360": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "361": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "362": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "363": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "364": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "365": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "366": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "367": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "368": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "369": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "370": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "371": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "372": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "373": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "374": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "375": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "376": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "377": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "378": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "379": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "380": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "381": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "382": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "383": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "384": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "385": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "386": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "387": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "388": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "389": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "390": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "391": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "392": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "393": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "394": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "395": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "396": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "397": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "398": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "399": {
+          "inclusion": "Included",
+          "on_level": 1
+        },
+        "400": {
+          "inclusion": "Included",
+          "on_level": 1
+        }
+      },
+      "name": "Default Scenario",
+      "parent_scenario": null
+    }
+  },
+  "model_descriptions": {
+    "300": {
+      "name": "TinyRobot",
+      "source": {
+        "Search": "Open-RMF/TinyRobot"
+      }
+    }
+  },
+  "robots": {
+    "300": {
+      "properties": {
+        "Collision": {
+          "config": {
+            "offset": [
+              0.0,
+              0.0
+            ],
+            "radius": 0.285
+          },
+          "kind": "Circle Collision"
+        },
+        "Mobility": {
+          "config": {
+            "bidirectional": true,
+            "rotation_center_offset": [
+              0.0,
+              0.0
+            ],
+            "rotational_speed": 1.2,
+            "translational_speed": 1.5
+          },
+          "kind": "Differential Drive"
+        }
+      }
+    }
+  },
+  "model_instances": {
+    "301": {
+      "parent": 1,
+      "name": "robot0",
+      "pose": {
+        "trans": [
+          -8.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "302": {
+      "parent": 1,
+      "name": "robot1",
+      "pose": {
+        "trans": [
+          -8.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "303": {
+      "parent": 1,
+      "name": "robot2",
+      "pose": {
+        "trans": [
+          -8.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "304": {
+      "parent": 1,
+      "name": "robot3",
+      "pose": {
+        "trans": [
+          -8.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "305": {
+      "parent": 1,
+      "name": "robot4",
+      "pose": {
+        "trans": [
+          -8.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "306": {
+      "parent": 1,
+      "name": "robot5",
+      "pose": {
+        "trans": [
+          -8.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "307": {
+      "parent": 1,
+      "name": "robot6",
+      "pose": {
+        "trans": [
+          -8.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "308": {
+      "parent": 1,
+      "name": "robot7",
+      "pose": {
+        "trans": [
+          -8.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "309": {
+      "parent": 1,
+      "name": "robot8",
+      "pose": {
+        "trans": [
+          -8.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "310": {
+      "parent": 1,
+      "name": "robot9",
+      "pose": {
+        "trans": [
+          -8.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "311": {
+      "parent": 1,
+      "name": "robot10",
+      "pose": {
+        "trans": [
+          -9.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "312": {
+      "parent": 1,
+      "name": "robot11",
+      "pose": {
+        "trans": [
+          -9.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "313": {
+      "parent": 1,
+      "name": "robot12",
+      "pose": {
+        "trans": [
+          -9.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "314": {
+      "parent": 1,
+      "name": "robot13",
+      "pose": {
+        "trans": [
+          -9.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "315": {
+      "parent": 1,
+      "name": "robot14",
+      "pose": {
+        "trans": [
+          -9.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "316": {
+      "parent": 1,
+      "name": "robot15",
+      "pose": {
+        "trans": [
+          -9.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "317": {
+      "parent": 1,
+      "name": "robot16",
+      "pose": {
+        "trans": [
+          -9.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "318": {
+      "parent": 1,
+      "name": "robot17",
+      "pose": {
+        "trans": [
+          -9.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "319": {
+      "parent": 1,
+      "name": "robot18",
+      "pose": {
+        "trans": [
+          -9.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "320": {
+      "parent": 1,
+      "name": "robot19",
+      "pose": {
+        "trans": [
+          -9.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "321": {
+      "parent": 1,
+      "name": "robot20",
+      "pose": {
+        "trans": [
+          -10.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "322": {
+      "parent": 1,
+      "name": "robot21",
+      "pose": {
+        "trans": [
+          -10.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "323": {
+      "parent": 1,
+      "name": "robot22",
+      "pose": {
+        "trans": [
+          -10.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "324": {
+      "parent": 1,
+      "name": "robot23",
+      "pose": {
+        "trans": [
+          -10.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "325": {
+      "parent": 1,
+      "name": "robot24",
+      "pose": {
+        "trans": [
+          -10.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "326": {
+      "parent": 1,
+      "name": "robot25",
+      "pose": {
+        "trans": [
+          -10.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "327": {
+      "parent": 1,
+      "name": "robot26",
+      "pose": {
+        "trans": [
+          -10.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "328": {
+      "parent": 1,
+      "name": "robot27",
+      "pose": {
+        "trans": [
+          -10.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "329": {
+      "parent": 1,
+      "name": "robot28",
+      "pose": {
+        "trans": [
+          -10.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "330": {
+      "parent": 1,
+      "name": "robot29",
+      "pose": {
+        "trans": [
+          -10.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "331": {
+      "parent": 1,
+      "name": "robot30",
+      "pose": {
+        "trans": [
+          -11.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "332": {
+      "parent": 1,
+      "name": "robot31",
+      "pose": {
+        "trans": [
+          -11.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "333": {
+      "parent": 1,
+      "name": "robot32",
+      "pose": {
+        "trans": [
+          -11.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "334": {
+      "parent": 1,
+      "name": "robot33",
+      "pose": {
+        "trans": [
+          -11.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "335": {
+      "parent": 1,
+      "name": "robot34",
+      "pose": {
+        "trans": [
+          -11.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "336": {
+      "parent": 1,
+      "name": "robot35",
+      "pose": {
+        "trans": [
+          -11.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "337": {
+      "parent": 1,
+      "name": "robot36",
+      "pose": {
+        "trans": [
+          -11.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "338": {
+      "parent": 1,
+      "name": "robot37",
+      "pose": {
+        "trans": [
+          -11.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "339": {
+      "parent": 1,
+      "name": "robot38",
+      "pose": {
+        "trans": [
+          -11.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "340": {
+      "parent": 1,
+      "name": "robot39",
+      "pose": {
+        "trans": [
+          -11.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "341": {
+      "parent": 1,
+      "name": "robot40",
+      "pose": {
+        "trans": [
+          -12.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "342": {
+      "parent": 1,
+      "name": "robot41",
+      "pose": {
+        "trans": [
+          -12.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "343": {
+      "parent": 1,
+      "name": "robot42",
+      "pose": {
+        "trans": [
+          -12.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "344": {
+      "parent": 1,
+      "name": "robot43",
+      "pose": {
+        "trans": [
+          -12.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "345": {
+      "parent": 1,
+      "name": "robot44",
+      "pose": {
+        "trans": [
+          -12.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "346": {
+      "parent": 1,
+      "name": "robot45",
+      "pose": {
+        "trans": [
+          -12.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "347": {
+      "parent": 1,
+      "name": "robot46",
+      "pose": {
+        "trans": [
+          -12.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "348": {
+      "parent": 1,
+      "name": "robot47",
+      "pose": {
+        "trans": [
+          -12.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "349": {
+      "parent": 1,
+      "name": "robot48",
+      "pose": {
+        "trans": [
+          -12.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "350": {
+      "parent": 1,
+      "name": "robot49",
+      "pose": {
+        "trans": [
+          -12.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 0.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "351": {
+      "parent": 1,
+      "name": "robot50",
+      "pose": {
+        "trans": [
+          8.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "352": {
+      "parent": 1,
+      "name": "robot51",
+      "pose": {
+        "trans": [
+          8.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "353": {
+      "parent": 1,
+      "name": "robot52",
+      "pose": {
+        "trans": [
+          8.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "354": {
+      "parent": 1,
+      "name": "robot53",
+      "pose": {
+        "trans": [
+          8.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "355": {
+      "parent": 1,
+      "name": "robot54",
+      "pose": {
+        "trans": [
+          8.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "356": {
+      "parent": 1,
+      "name": "robot55",
+      "pose": {
+        "trans": [
+          8.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "357": {
+      "parent": 1,
+      "name": "robot56",
+      "pose": {
+        "trans": [
+          8.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "358": {
+      "parent": 1,
+      "name": "robot57",
+      "pose": {
+        "trans": [
+          8.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "359": {
+      "parent": 1,
+      "name": "robot58",
+      "pose": {
+        "trans": [
+          8.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "360": {
+      "parent": 1,
+      "name": "robot59",
+      "pose": {
+        "trans": [
+          8.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "361": {
+      "parent": 1,
+      "name": "robot60",
+      "pose": {
+        "trans": [
+          9.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "362": {
+      "parent": 1,
+      "name": "robot61",
+      "pose": {
+        "trans": [
+          9.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "363": {
+      "parent": 1,
+      "name": "robot62",
+      "pose": {
+        "trans": [
+          9.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "364": {
+      "parent": 1,
+      "name": "robot63",
+      "pose": {
+        "trans": [
+          9.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "365": {
+      "parent": 1,
+      "name": "robot64",
+      "pose": {
+        "trans": [
+          9.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "366": {
+      "parent": 1,
+      "name": "robot65",
+      "pose": {
+        "trans": [
+          9.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "367": {
+      "parent": 1,
+      "name": "robot66",
+      "pose": {
+        "trans": [
+          9.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "368": {
+      "parent": 1,
+      "name": "robot67",
+      "pose": {
+        "trans": [
+          9.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "369": {
+      "parent": 1,
+      "name": "robot68",
+      "pose": {
+        "trans": [
+          9.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "370": {
+      "parent": 1,
+      "name": "robot69",
+      "pose": {
+        "trans": [
+          9.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "371": {
+      "parent": 1,
+      "name": "robot70",
+      "pose": {
+        "trans": [
+          10.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "372": {
+      "parent": 1,
+      "name": "robot71",
+      "pose": {
+        "trans": [
+          10.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "373": {
+      "parent": 1,
+      "name": "robot72",
+      "pose": {
+        "trans": [
+          10.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "374": {
+      "parent": 1,
+      "name": "robot73",
+      "pose": {
+        "trans": [
+          10.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "375": {
+      "parent": 1,
+      "name": "robot74",
+      "pose": {
+        "trans": [
+          10.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "376": {
+      "parent": 1,
+      "name": "robot75",
+      "pose": {
+        "trans": [
+          10.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "377": {
+      "parent": 1,
+      "name": "robot76",
+      "pose": {
+        "trans": [
+          10.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "378": {
+      "parent": 1,
+      "name": "robot77",
+      "pose": {
+        "trans": [
+          10.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "379": {
+      "parent": 1,
+      "name": "robot78",
+      "pose": {
+        "trans": [
+          10.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "380": {
+      "parent": 1,
+      "name": "robot79",
+      "pose": {
+        "trans": [
+          10.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "381": {
+      "parent": 1,
+      "name": "robot80",
+      "pose": {
+        "trans": [
+          11.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "382": {
+      "parent": 1,
+      "name": "robot81",
+      "pose": {
+        "trans": [
+          11.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "383": {
+      "parent": 1,
+      "name": "robot82",
+      "pose": {
+        "trans": [
+          11.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "384": {
+      "parent": 1,
+      "name": "robot83",
+      "pose": {
+        "trans": [
+          11.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "385": {
+      "parent": 1,
+      "name": "robot84",
+      "pose": {
+        "trans": [
+          11.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "386": {
+      "parent": 1,
+      "name": "robot85",
+      "pose": {
+        "trans": [
+          11.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "387": {
+      "parent": 1,
+      "name": "robot86",
+      "pose": {
+        "trans": [
+          11.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "388": {
+      "parent": 1,
+      "name": "robot87",
+      "pose": {
+        "trans": [
+          11.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "389": {
+      "parent": 1,
+      "name": "robot88",
+      "pose": {
+        "trans": [
+          11.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "390": {
+      "parent": 1,
+      "name": "robot89",
+      "pose": {
+        "trans": [
+          11.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "391": {
+      "parent": 1,
+      "name": "robot90",
+      "pose": {
+        "trans": [
+          12.0,
+          -9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "392": {
+      "parent": 1,
+      "name": "robot91",
+      "pose": {
+        "trans": [
+          12.0,
+          -7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "393": {
+      "parent": 1,
+      "name": "robot92",
+      "pose": {
+        "trans": [
+          12.0,
+          -5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "394": {
+      "parent": 1,
+      "name": "robot93",
+      "pose": {
+        "trans": [
+          12.0,
+          -3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "395": {
+      "parent": 1,
+      "name": "robot94",
+      "pose": {
+        "trans": [
+          12.0,
+          -1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "396": {
+      "parent": 1,
+      "name": "robot95",
+      "pose": {
+        "trans": [
+          12.0,
+          1.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "397": {
+      "parent": 1,
+      "name": "robot96",
+      "pose": {
+        "trans": [
+          12.0,
+          3.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "398": {
+      "parent": 1,
+      "name": "robot97",
+      "pose": {
+        "trans": [
+          12.0,
+          5.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "399": {
+      "parent": 1,
+      "name": "robot98",
+      "pose": {
+        "trans": [
+          12.0,
+          7.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    },
+    "400": {
+      "parent": 1,
+      "name": "robot99",
+      "pose": {
+        "trans": [
+          12.0,
+          9.0,
+          0.0
+        ],
+        "rot": {
+          "yaw": {
+            "deg": 180.0
+          }
+        }
+      },
+      "description": 300
+    }
+  }
+}
