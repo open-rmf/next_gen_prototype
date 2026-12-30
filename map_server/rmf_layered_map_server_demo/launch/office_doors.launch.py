@@ -39,7 +39,6 @@ from launch_ros.actions import Node
 
 from rmf_layered_map_server_demo.office_doors import _office_blocks
 from rmf_layered_map_server_demo.replan_obstacle_demo import box_sdf
-from rmf_layered_map_server_demo.scan_region_publisher import _load_level
 
 _NS = 'robot1/inner'
 _TF = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
@@ -47,7 +46,6 @@ _START = (10.9, -3.7, 0.0)
 
 
 def _world(tmp, demo, site):
-    level = _load_level(site, 'L1')
     # Reuse the room's physics, ground, light and sensors.
     tree = ET.parse(demo / 'worlds/single_room.sdf')
     world = tree.find('world')
@@ -56,7 +54,7 @@ def _world(tmp, demo, site):
         if model.get('name') != 'ground_plane':
             world.remove(model)
 
-    for name, x, y, yaw, length, depth, height in _office_blocks(level):
+    for name, x, y, yaw, length, depth, height in _office_blocks(site):
         sdf = box_sdf(name, x, y, length, depth, height, (0.7, 0.7, 0.7, 1.0), yaw=yaw)
         world.append(ET.fromstring(sdf).find('model'))
     tree.write(tmp / 'office.sdf')
