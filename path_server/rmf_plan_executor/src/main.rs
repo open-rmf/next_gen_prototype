@@ -19,6 +19,7 @@ use ros_env::nav_msgs::msg::OccupancyGrid;
 use ros_env::rmf_prototype_msgs::msg::{ParticipantList, Plan, Progress};
 use std::collections::HashMap;
 use std::env;
+use std::time::Duration;
 
 struct RobotConnections {
     _progress_subscription: rclrs::WorkerSubscription<Progress, PlanExecutorRosNode>,
@@ -114,6 +115,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .read_only()?
         .get() as f32;
 
+    let safe_zone_period = node
+        .declare_parameter("safe_zone_period")
+        .default(0.0f64)
+        .range(ParameterRange {
+            lower: Some(0.0),
+            upper: Some(60.0),
+            step: None,
+        })
+        .description(
+            "Minimum seconds between fleet-wide SafeZone allocations (0 = every progress message)",
+        )
+        .read_only()?
+        .get();
+
     let args: Vec<String> = env::args().collect();
     let get_cli_arg = |flag: &str| -> Option<String> {
         args.iter()
@@ -176,7 +191,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = PlanExecutorConfig::new(grid_width, grid_height, grid_resolution, origin)
         .with_subdivision(grid_subdivision)
-        .with_blur_radius(blur_radius);
+        .with_blur_radius(blur_radius)
+        .with_safe_zone_period(Duration::from_secs_f64(safe_zone_period));
 
     rclrs::log!(
         node.logger(),
