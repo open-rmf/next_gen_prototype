@@ -34,6 +34,7 @@ fn test_pibt_planner_with_obstacle() {
 
     let map = Map {
         grid: occupancy_grid,
+        ..Default::default()
     };
 
     let mut starts = HashMap::new();

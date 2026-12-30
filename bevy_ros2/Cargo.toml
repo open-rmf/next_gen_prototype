@@ -7,6 +7,9 @@ edition = "2024"
 name = "bevy_ros2"
 
 [dependencies]
-bevy = "0.16"
+bevy = { version = "0.16", default-features = false, features = [
+    "std",
+    "bevy_log",
+] }
 futures = "0.3"
 rclrs = "0.8.0"
