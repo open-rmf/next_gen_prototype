@@ -24,7 +24,7 @@ use crate::{
 };
 use mapf_post::{
     na::{Isometry2, Vector2},
-    spatial_allocation::{CurrentPosition, Grid2D},
+    spatial_allocation::{AllocationField, CurrentPosition, Grid2D},
     SemanticPlan, SemanticWaypoint,
 };
 use ros_env::builtin_interfaces;
@@ -39,9 +39,9 @@ use ros_env::rmf_prototype_msgs::msg::{
 };
 use ros_env::std_msgs;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub struct RobotState {
@@ -52,6 +52,7 @@ pub struct RobotState {
     pub safe_zone_version: u64,
     pub last_incremental_target_wp: Option<usize>,
     blockage_monitor: BlockageMonitor,
+    plan_received: Instant,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -76,6 +77,9 @@ pub struct PlanExecutorConfig {
     /// Footprint dilation / blur radius in subdivided grid cells (Chebyshev
     /// step count) passed to `mapf_post::Grid2D` (`>= 0.0`).
     pub blur_radius: f32,
+    /// Minimum time between fleet-wide SafeZone allocations; robots reporting in between share
+    /// the last one. Zero recomputes it for every progress message, which costs O(robots) each.
+    pub safe_zone_period: Duration,
 }
 
 impl Default for PlanExecutorConfig {
@@ -89,6 +93,7 @@ impl Default for PlanExecutorConfig {
             grid_origin: origin,
             grid_subdivision: 1,
             blur_radius: 1.0,
+            safe_zone_period: Duration::ZERO,
         }
     }
 }
@@ -106,6 +111,7 @@ impl PlanExecutorConfig {
             grid_origin,
             grid_subdivision: 1,
             blur_radius: 1.0,
+            safe_zone_period: Duration::ZERO,
         }
     }
 
@@ -140,6 +146,11 @@ impl PlanExecutorConfig {
         };
         self
     }
+
+    pub fn with_safe_zone_period(mut self, period: Duration) -> Self {
+        self.safe_zone_period = period;
+        self
+    }
 }
 
 struct CachedSemanticPlan {
@@ -165,6 +176,9 @@ pub struct PlanExecutor {
     pub latest_map: Option<OccupancyGrid>,
     plan_registry: PlanRegistry,
     cached_semantic_plan: Option<CachedSemanticPlan>,
+    safe_zone_period: Duration,
+    /// Fleet-wide allocation for `cached_semantic_plan`'s snapshot, and when it was computed.
+    allocation: Option<(Instant, AllocationField)>,
     #[cfg(test)]
     semantic_plan_rebuilds: u64,
 }
@@ -303,6 +317,8 @@ impl PlanExecutor {
             latest_map: None,
             plan_registry: PlanRegistry::default(),
             cached_semantic_plan: None,
+            safe_zone_period: config.safe_zone_period,
+            allocation: None,
             #[cfg(test)]
             semantic_plan_rebuilds: 0,
         }
@@ -321,6 +337,7 @@ impl PlanExecutor {
                     safe_zone_version: 0,
                     last_incremental_target_wp: None,
                     blockage_monitor: BlockageMonitor::default(),
+                    plan_received: Instant::now(),
                 },
             );
             return true;
@@ -364,6 +381,7 @@ impl PlanExecutor {
         state.safe_zone_version = 0;
         state.last_incremental_target_wp = None;
         state.blockage_monitor.begin_plan();
+        state.plan_received = Instant::now();
         true
     }
 
@@ -472,6 +490,7 @@ impl PlanExecutor {
         self.grid = Arc::new(
             Grid2D::new(static_obstacles, self.grid_resolution).with_blur_radius(self.blur_radius),
         );
+        self.allocation = None;
     }
 
     /// Decide whether a traffic dependency has been satisfied.
@@ -482,11 +501,7 @@ impl PlanExecutor {
     /// robots' plans and progress reports align. Otherwise, we fall back to
     /// comparing the blocker's tracked `SemanticWaypoint` index against
     /// `blocker.required_progress`.
-    fn blocker_is_satisfied(
-        &self,
-        blocker: &TrafficDependency,
-        semantic_waypoints: &HashMap<String, SemanticWaypoint>,
-    ) -> bool {
+    fn blocker_is_satisfied(&self, blocker: &TrafficDependency) -> bool {
         if let Some(blocker_state) = self.active_robots.get(&blocker.name) {
             if let Some(prog) = &blocker_state.latest_progress {
                 if prog.plan_id == blocker.plan_id
@@ -505,11 +520,13 @@ impl PlanExecutor {
             }
         }
 
-        match semantic_waypoints.get(&blocker.name) {
-            Some(sem) => sem.trajectory_index >= blocker.required_progress.round() as usize,
+        match self.active_robots.get(&blocker.name) {
+            Some(state) if state.plan.is_some() => {
+                state.reached_waypoint >= blocker.required_progress.round() as usize
+            }
             // We know nothing about this participant, so we must assume it is in
             // the way.
-            None => false,
+            _ => false,
         }
     }
 
@@ -583,19 +600,6 @@ impl PlanExecutor {
             });
         }
 
-        let mut semantic_waypoints = HashMap::new();
-        for (robot_index, (name, r_state)) in self.active_robots.iter().enumerate() {
-            if r_state.plan.is_some() {
-                semantic_waypoints.insert(
-                    name.clone(),
-                    SemanticWaypoint {
-                        agent: robot_index,
-                        trajectory_index: r_state.reached_waypoint,
-                    },
-                );
-            }
-        }
-
         // 1. Calculate PlanRelease
         let robot_state = self
             .active_robots
@@ -610,10 +614,7 @@ impl PlanExecutor {
                 "Active plan for robot '{robot_id}' has no waypoints"
             ));
         }
-        let curr_wp_idx = semantic_waypoints
-            .get(robot_id)
-            .map(|w| w.trajectory_index)
-            .unwrap_or(0);
+        let curr_wp_idx = robot_state.reached_waypoint;
 
         let mut released_wp_idx = curr_wp_idx;
         while released_wp_idx < plan.waypoints.len() {
@@ -632,7 +633,7 @@ impl PlanExecutor {
             }
             let mut blocked = false;
             for blocker in &wp.departure_blockers {
-                if !self.blocker_is_satisfied(blocker, &semantic_waypoints) {
+                if !self.blocker_is_satisfied(blocker) {
                     blocked = true;
                     break;
                 }
@@ -652,154 +653,30 @@ impl PlanExecutor {
             plan_id: plan.plan_id.clone(),
         };
 
-        // --- Dynamic grid resizing ---
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-
-        for r_state in self.active_robots.values() {
-            if let Some(r_progress) = &r_state.latest_progress {
-                min_x = min_x.min(r_progress.pose.pose.position.x as f32);
-                min_y = min_y.min(r_progress.pose.pose.position.y as f32);
-                max_x = max_x.max(r_progress.pose.pose.position.x as f32);
-                max_y = max_y.max(r_progress.pose.pose.position.y as f32);
-            }
-            if let Some(r_plan) = &r_state.plan {
-                for wp in &r_plan.waypoints {
-                    min_x = min_x.min(wp.position[0]);
-                    min_y = min_y.min(wp.position[1]);
-                    max_x = max_x.max(wp.position[0]);
-                    max_y = max_y.max(wp.position[1]);
-                }
-            }
-        }
-
-        let current_min_x = self.grid_origin.position.x as f32;
-        let current_min_y = self.grid_origin.position.y as f32;
-        let current_max_x = current_min_x + (self.grid_width as f32 * self.grid_resolution);
-        let current_max_y = current_min_y + (self.grid_height as f32 * self.grid_resolution);
-
-        if min_x.is_finite()
-            && min_y.is_finite()
-            && max_x.is_finite()
-            && max_y.is_finite()
-            && min_x <= max_x
-            && min_y <= max_y
-            && (min_x < current_min_x
-                || min_y < current_min_y
-                || max_x > current_max_x
-                || max_y > current_max_y)
+        // 2. Generate SafeZone from the fleet-wide allocation
+        if !self
+            .allocation
+            .as_ref()
+            .is_some_and(|(computed, _)| computed.elapsed() < self.safe_zone_period)
         {
-            let new_min_x = min_x - 20.0;
-            let new_min_y = min_y - 20.0;
-            let new_max_x = max_x + 20.0;
-            let new_max_y = max_y + 20.0;
-
-            let cand_w = ((new_max_x - new_min_x) / self.grid_resolution).ceil();
-            let cand_h = ((new_max_y - new_min_y) / self.grid_resolution).ceil();
-            if cand_w.is_finite()
-                && cand_h.is_finite()
-                && cand_w >= 1.0
-                && cand_h >= 1.0
-                && cand_w <= (u32::MAX as f32)
-                && cand_h <= (u32::MAX as f32)
-            {
-                let new_w = cand_w as u32;
-                let new_h = cand_h as u32;
-                if (new_w as usize)
-                    .checked_mul(new_h as usize)
-                    .is_some_and(|cells| cells <= MAX_GRID_CELLS)
-                {
-                    self.grid_origin.position.x = new_min_x as f64;
-                    self.grid_origin.position.y = new_min_y as f64;
-                    self.grid_origin.orientation.w = 1.0;
-                    self.grid_width = new_w;
-                    self.grid_height = new_h;
-                    self.rebuild_grid_from_latest_map();
-                }
-            }
+            self.allocate_fleet();
         }
-        // --- End dynamic grid resizing ---
-
-        // 2. Generate SafeZone using the cached DFS-reconstructed snapshot and SemanticPlan
-        let origin_offset = Vector2::new(
-            self.grid_origin.position.x as f32,
-            self.grid_origin.position.y as f32,
-        );
-        let registry_revision = self.plan_registry.revision();
-        let cached = match &self.cached_semantic_plan {
-            Some(cached)
-                if cached.registry_revision == registry_revision
-                    && cached.origin_offset == origin_offset =>
-            {
-                cached
-            }
-            _ => {
-                let (snapshot, semantic_plan) =
-                    self.plan_registry.build_semantic_snapshot(origin_offset);
-                #[cfg(test)]
-                {
-                    self.semantic_plan_rebuilds += 1;
-                }
-                self.cached_semantic_plan.insert(CachedSemanticPlan {
-                    registry_revision,
-                    origin_offset,
-                    snapshot,
-                    semantic_plan,
-                })
-            }
+        let (Some((computed, allocation_field)), Some(cached)) =
+            (&self.allocation, &self.cached_semantic_plan)
+        else {
+            return Err("SafeZone allocation missing after refresh".to_string());
         };
-        let snapshot = &cached.snapshot;
+        let plan_is_allocated = self
+            .active_robots
+            .get(robot_id)
+            .is_some_and(|state| state.plan_received <= *computed);
+        let origin_offset = cached.origin_offset;
 
-        let mut current_positions = Vec::with_capacity(snapshot.included_robots.len());
-        for (idx, r_name) in snapshot.included_robots.iter().enumerate() {
-            let r_state = &self.active_robots[r_name];
-            let real_position = if let Some(r_progress) = &r_state.latest_progress {
-                (
-                    r_progress.pose.pose.position.x as f32 - origin_offset.x,
-                    r_progress.pose.pose.position.y as f32 - origin_offset.y,
-                )
-            } else {
-                (0.0, 0.0)
-            };
-
-            let max_traj_idx = snapshot
-                .mapf_result
-                .trajectories
-                .get(idx)
-                .map(|t| t.poses.len().saturating_sub(1))
-                .unwrap_or(0);
-
-            let semantic_position = semantic_waypoints
-                .get(r_name)
-                .map(|sem| {
-                    let global_idx = snapshot
-                        .get_global_waypoint_index(r_name, sem.trajectory_index)
-                        .unwrap_or(max_traj_idx)
-                        .min(max_traj_idx);
-                    SemanticWaypoint {
-                        agent: idx,
-                        trajectory_index: global_idx,
-                    }
-                })
-                .unwrap_or(SemanticWaypoint {
-                    agent: idx,
-                    trajectory_index: 0,
-                });
-            current_positions.push(CurrentPosition {
-                semantic_position,
-                real_position,
-            });
-        }
-
-        let allocation_field = self.grid.allocate_trajectory_with_semantic_plan(
-            &snapshot.mapf_result,
-            &current_positions,
-            &cached.semantic_plan,
-        );
-
-        let Some(snapshot_agent_idx) = snapshot.get_agent_index(robot_id) else {
+        let Some(snapshot_agent_idx) = cached
+            .snapshot
+            .get_agent_index(robot_id)
+            .filter(|_| plan_is_allocated)
+        else {
             return Ok(ExecutionStepOutput {
                 plan_release: Some(plan_release),
                 safe_zone: None,
@@ -898,6 +775,158 @@ impl PlanExecutor {
             safe_zone: Some(safe_zone),
             plan_error,
         })
+    }
+
+    /// Allocate the grid between all robots, growing it first if any of them left it.
+    fn allocate_fleet(&mut self) {
+        // --- Dynamic grid resizing ---
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+
+        for r_state in self.active_robots.values() {
+            if let Some(r_progress) = &r_state.latest_progress {
+                min_x = min_x.min(r_progress.pose.pose.position.x as f32);
+                min_y = min_y.min(r_progress.pose.pose.position.y as f32);
+                max_x = max_x.max(r_progress.pose.pose.position.x as f32);
+                max_y = max_y.max(r_progress.pose.pose.position.y as f32);
+            }
+            if let Some(r_plan) = &r_state.plan {
+                for wp in &r_plan.waypoints {
+                    min_x = min_x.min(wp.position[0]);
+                    min_y = min_y.min(wp.position[1]);
+                    max_x = max_x.max(wp.position[0]);
+                    max_y = max_y.max(wp.position[1]);
+                }
+            }
+        }
+
+        let current_min_x = self.grid_origin.position.x as f32;
+        let current_min_y = self.grid_origin.position.y as f32;
+        let current_max_x = current_min_x + (self.grid_width as f32 * self.grid_resolution);
+        let current_max_y = current_min_y + (self.grid_height as f32 * self.grid_resolution);
+
+        if min_x.is_finite()
+            && min_y.is_finite()
+            && max_x.is_finite()
+            && max_y.is_finite()
+            && min_x <= max_x
+            && min_y <= max_y
+            && (min_x < current_min_x
+                || min_y < current_min_y
+                || max_x > current_max_x
+                || max_y > current_max_y)
+        {
+            let new_min_x = min_x - 20.0;
+            let new_min_y = min_y - 20.0;
+            let new_max_x = max_x + 20.0;
+            let new_max_y = max_y + 20.0;
+
+            let cand_w = ((new_max_x - new_min_x) / self.grid_resolution).ceil();
+            let cand_h = ((new_max_y - new_min_y) / self.grid_resolution).ceil();
+            if cand_w.is_finite()
+                && cand_h.is_finite()
+                && cand_w >= 1.0
+                && cand_h >= 1.0
+                && cand_w <= (u32::MAX as f32)
+                && cand_h <= (u32::MAX as f32)
+            {
+                let new_w = cand_w as u32;
+                let new_h = cand_h as u32;
+                if (new_w as usize)
+                    .checked_mul(new_h as usize)
+                    .is_some_and(|cells| cells <= MAX_GRID_CELLS)
+                {
+                    self.grid_origin.position.x = new_min_x as f64;
+                    self.grid_origin.position.y = new_min_y as f64;
+                    self.grid_origin.orientation.w = 1.0;
+                    self.grid_width = new_w;
+                    self.grid_height = new_h;
+                    self.rebuild_grid_from_latest_map();
+                }
+            }
+        }
+        // --- End dynamic grid resizing ---
+
+        // Use the cached DFS-reconstructed snapshot and SemanticPlan
+        let origin_offset = Vector2::new(
+            self.grid_origin.position.x as f32,
+            self.grid_origin.position.y as f32,
+        );
+        let registry_revision = self.plan_registry.revision();
+        let cached = match &self.cached_semantic_plan {
+            Some(cached)
+                if cached.registry_revision == registry_revision
+                    && cached.origin_offset == origin_offset =>
+            {
+                cached
+            }
+            _ => {
+                let (snapshot, semantic_plan) =
+                    self.plan_registry.build_semantic_snapshot(origin_offset);
+                #[cfg(test)]
+                {
+                    self.semantic_plan_rebuilds += 1;
+                }
+                self.cached_semantic_plan.insert(CachedSemanticPlan {
+                    registry_revision,
+                    origin_offset,
+                    snapshot,
+                    semantic_plan,
+                })
+            }
+        };
+        let snapshot = &cached.snapshot;
+
+        let mut current_positions = Vec::with_capacity(snapshot.included_robots.len());
+        for (idx, r_name) in snapshot.included_robots.iter().enumerate() {
+            let r_state = &self.active_robots[r_name];
+            let real_position = if let Some(r_progress) = &r_state.latest_progress {
+                (
+                    r_progress.pose.pose.position.x as f32 - origin_offset.x,
+                    r_progress.pose.pose.position.y as f32 - origin_offset.y,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+
+            let max_traj_idx = snapshot
+                .mapf_result
+                .trajectories
+                .get(idx)
+                .map(|t| t.poses.len().saturating_sub(1))
+                .unwrap_or(0);
+
+            let semantic_position = r_state
+                .plan
+                .as_ref()
+                .map(|_| {
+                    let global_idx = snapshot
+                        .get_global_waypoint_index(r_name, r_state.reached_waypoint)
+                        .unwrap_or(max_traj_idx)
+                        .min(max_traj_idx);
+                    SemanticWaypoint {
+                        agent: idx,
+                        trajectory_index: global_idx,
+                    }
+                })
+                .unwrap_or(SemanticWaypoint {
+                    agent: idx,
+                    trajectory_index: 0,
+                });
+            current_positions.push(CurrentPosition {
+                semantic_position,
+                real_position,
+            });
+        }
+
+        let allocation_field = self.grid.allocate_trajectory_with_semantic_plan(
+            &snapshot.mapf_result,
+            &current_positions,
+            &cached.semantic_plan,
+        );
+        self.allocation = Some((Instant::now(), allocation_field));
     }
 
     fn update_route_blockage(&mut self, robot_id: &str) -> Option<PlanError> {
@@ -1014,6 +1043,7 @@ mod tests {
         nav_msgs::msg::OccupancyGrid,
         rmf_prototype_msgs::msg::{Plan, PlanId, Progress, TrafficDependency, Waypoint},
     };
+    use std::time::Duration;
 
     fn plan_with_positions(positions: &[[f32; 2]]) -> Plan {
         Plan {
@@ -2104,6 +2134,44 @@ mod tests {
         done_prog.mode = Progress::MODE_IDLE;
         exec.handle_progress("r1", done_prog).unwrap();
         assert_eq!(exec.semantic_plan_rebuilds, 6);
+    }
+
+    #[test]
+    fn safe_zone_period_shares_one_allocation_but_never_with_a_newer_plan() {
+        let config =
+            PlanExecutorConfig::default().with_safe_zone_period(Duration::from_secs(3600));
+        let mut exec = PlanExecutor::with_config(config);
+        let mut ids = Vec::new();
+        for (i, robot) in ["r1", "r2"].into_iter().enumerate() {
+            let y = 5.0 * i as f32;
+            let mut plan = plan_with_positions(&[[0.0, y], [1.0, y], [2.0, y]]);
+            plan.plan_id.destination_session.uuid = [i as u8 + 1; 16];
+            ids.push(plan.plan_id.clone());
+            exec.handle_robot_added(robot, 0.4);
+            exec.handle_plan(robot, plan);
+        }
+        let report = |exec: &mut PlanExecutor, robot: &str, id: &PlanId| {
+            let y = if robot == "r1" { 0.0 } else { 5.0 };
+            exec.handle_progress(robot, progress_with_progress(0.0, y, id, 0, 0.0))
+                .unwrap()
+        };
+
+        assert!(report(&mut exec, "r1", &ids[0]).safe_zone.is_some());
+        assert!(report(&mut exec, "r2", &ids[1]).safe_zone.is_some());
+        assert_eq!(exec.semantic_plan_rebuilds, 1);
+
+        // A plan newer than the allocation is released at once, but has no safe zone in it yet.
+        let mut replan = plan_with_positions(&[[0.0, 0.0], [0.0, 1.0]]);
+        replan.plan_id.destination_session.uuid = [9; 16];
+        let replan_id = replan.plan_id.clone();
+        exec.handle_plan("r1", replan);
+        let output = report(&mut exec, "r1", &replan_id);
+        assert!(output.plan_release.is_some());
+        assert!(output.safe_zone.is_none());
+
+        exec.safe_zone_period = Duration::ZERO;
+        assert!(report(&mut exec, "r1", &replan_id).safe_zone.is_some());
+        assert_eq!(exec.semantic_plan_rebuilds, 2);
     }
 
     fn costmap_value_at(
