@@ -1483,7 +1483,6 @@ fn create_plan_error_publisher(
 
 pub(crate) fn process_plans_and_safe_zones_service(
     _: Blocking<()>,
-    node: Res<RclrsNode>,
     inner_nav_clients: Query<&InnerNavigationClient>,
     mut subscriptions: Query<(
         Entity,
@@ -1533,19 +1532,17 @@ pub(crate) fn process_plans_and_safe_zones_service(
             }
         }
 
-        // 3. Drain incoming SafeZones (only the latest matters) and evaluate against active Plan
+        // 3. Drain incoming SafeZones (only the latest matters) and strictly require
+        //    a matching Plan before forwarding to Nav2.
         let mut latest_safe_zone = None;
         while let Some(safe_zone) = safe_zone_sub.subscriber.take_data() {
             latest_safe_zone = Some(safe_zone);
         }
 
-        let require_matching_plan = nav_state.active_plan_id().is_some()
-            || node.count_publishers(&plan_sub.topic).unwrap_or(0) > 0;
-
         for safe_zone in joined_safe_zone.into_iter().chain(latest_safe_zone) {
             if is_valid(&safe_zone) {
                 if let Some((target_x, target_y, target_yaw)) = next_target(&safe_zone) {
-                    let decision = nav_state.evaluate_safe_zone(&safe_zone, require_matching_plan);
+                    let decision = nav_state.evaluate_safe_zone(&safe_zone);
                     match decision {
                         SafeZoneDecision::Ignore => {
                             debug!(

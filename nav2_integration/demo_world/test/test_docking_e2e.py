@@ -346,6 +346,10 @@ class TestDockingE2E(unittest.TestCase):
 
         try:
             # 1. DockRobot success
+            plan_dock_ok = Plan()
+            plan_dock_ok.plan_id.destination_session.uuid = [1] * 16
+            plan_dock_ok.plan_id.plan_version = 1
+            plan_pub.publish(plan_dock_ok)
             sz_dock_ok = self.make_safe_zone(
                 session_byte=1,
                 plan_version=1,
@@ -386,6 +390,10 @@ class TestDockingE2E(unittest.TestCase):
             self.assertEqual(len(received_errors), 0, 'Unexpected PlanError on DockRobot success')
 
             # 2. UndockRobot success (robot is now docked at dock_north_1)
+            plan_undock_ok = Plan()
+            plan_undock_ok.plan_id.destination_session.uuid = [2] * 16
+            plan_undock_ok.plan_id.plan_version = 1
+            plan_pub.publish(plan_undock_ok)
             sz_undock_ok = self.make_safe_zone(
                 session_byte=2,
                 plan_version=1,
@@ -429,6 +437,10 @@ class TestDockingE2E(unittest.TestCase):
 
             # 3. DockRobot failure -> CODE_UNSPECIFIED_ERROR, MODE_IDLE, and no retry/replan loop
             dock_should_fail.set()
+            plan_dock_fail = Plan()
+            plan_dock_fail.plan_id.destination_session.uuid = [3] * 16
+            plan_dock_fail.plan_id.plan_version = 1
+            plan_pub.publish(plan_dock_fail)
             sz_dock_fail = self.make_safe_zone(
                 session_byte=3,
                 plan_version=1,

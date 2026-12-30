@@ -32,6 +32,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rmf_prototype_msgs.msg import (
     DestinationConstraints,
+    Plan,
     PlanError,
     Progress,
     Region,
@@ -126,6 +127,12 @@ class TestDirectSafeZone(unittest.TestCase):
         msg.target_progress = float(progress)
         return msg
 
+    def make_plan(self, session_byte, plan_version):
+        msg = Plan()
+        msg.plan_id.destination_session.uuid = [session_byte] * 16
+        msg.plan_id.plan_version = plan_version
+        return msg
+
     def test_direct_safe_zone_commands_inner_nav2(self):
         received_goals = []
         cancelled_goals = []
@@ -208,6 +215,11 @@ class TestDirectSafeZone(unittest.TestCase):
             callback_group=self.cb_group,
         )
 
+        plan_pub = self.node.create_publisher(
+            Plan,
+            'robot0/plan',
+            qos_profile=safe_zone_qos,
+        )
         safe_zone_pub = self.node.create_publisher(
             SafeZone,
             'robot0/plan/safe_zone',
@@ -217,9 +229,24 @@ class TestDirectSafeZone(unittest.TestCase):
         time.sleep(2.0)
 
         try:
-            # 1. Publish a SafeZone directly without any outer NavigateToPose request
+            # 1. Publish a SafeZone BEFORE its matching Plan -> must be held without
+            #    forwarding to Nav2 or publishing a costmap until the matching Plan arrives.
             sz1 = self.make_safe_zone(1, 1, 1, 4.0, 2.0, last_wp=0, target_wp=1, progress=1.0)
             safe_zone_pub.publish(sz1)
+            time.sleep(0.5)
+            self.assertEqual(
+                len(received_goals),
+                0,
+                'SafeZone arriving without a matching Plan must not be forwarded to Nav2',
+            )
+            self.assertEqual(
+                len(received_costmaps),
+                0,
+                'SafeZone arriving without a matching Plan must not publish a Costmap',
+            )
+
+            # Now publish the matching Plan -> held SafeZone joins and dispatches immediately.
+            plan_pub.publish(self.make_plan(1, 1))
 
             deadline = time.time() + 10.0
             while time.time() < deadline:
@@ -235,7 +262,7 @@ class TestDirectSafeZone(unittest.TestCase):
             self.assertEqual(received_progress[-1].reached_waypoint, 0)
             self.assertEqual(received_progress[-1].target_waypoint, 1)
 
-            # 2. Publish an updated SafeZone with a moved target -> cancels first goal
+            # 2. Publish an updated SafeZone for the same Plan -> cancels/preempts first goal
             sz2 = self.make_safe_zone(1, 1, 2, 8.0, 2.0, last_wp=1, target_wp=2, progress=2.0)
             safe_zone_pub.publish(sz2)
 
@@ -251,11 +278,22 @@ class TestDirectSafeZone(unittest.TestCase):
             self.assertAlmostEqual(received_goals[1][0], 8.0, places=3)
             self.assertAlmostEqual(received_goals[1][1], 2.0, places=3)
 
-            # 3. Abort a subsequent direct SafeZone goal -> publishes CODE_PATH_BLOCKED
+            # 3. Publish a replan SafeZone (plan_version=2) BEFORE Plan v2 -> held until
+            #    Plan v2 arrives, then dispatches, aborts, and publishes CODE_PATH_BLOCKED.
             time.sleep(0.5)
             abort_next_goal.set()
+            goals_before_replan = len(received_goals)
             sz3 = self.make_safe_zone(1, 2, 1, 10.0, 2.0, last_wp=2, target_wp=3, progress=3.0)
             safe_zone_pub.publish(sz3)
+            time.sleep(0.4)
+            self.assertEqual(
+                len(received_goals),
+                goals_before_replan,
+                'Replan SafeZone v2 must be held until Plan v2 arrives',
+            )
+            self.assertEqual(len(received_errors), 0)
+
+            plan_pub.publish(self.make_plan(1, 2))
 
             deadline = time.time() + 10.0
             while time.time() < deadline:

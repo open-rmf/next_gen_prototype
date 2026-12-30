@@ -353,15 +353,11 @@ impl AgentNavState {
     /// 2. Rejects any `SafeZone` that is not strictly newer than the current `SafeZone`
     ///    (for the same `plan_id`, `safe_zone_version` must strictly increase; for the
     ///    same `destination_session`, `plan_version` must strictly increase).
-    /// 3. When `require_matching_plan` is `true`, only accepts `SafeZone`s whose
-    ///    `plan_id` matches `active_plan_id`. Older plans are ignored; newer plans whose
-    ///    `Plan` message has not arrived yet are held in `pending_safe_zone_for_plan`.
+    /// 3. Strictly requires `safe_zone.id.plan_id` to match `active_plan_id`. Older plans
+    ///    are ignored; `SafeZone`s whose `Plan` has not arrived yet are held in
+    ///    `pending_safe_zone_for_plan` without forwarding to Nav2.
     /// 4. If an active outer request has a different session, cancels it (external preemption).
-    pub fn evaluate_safe_zone(
-        &mut self,
-        safe_zone: &SafeZone,
-        require_matching_plan: bool,
-    ) -> SafeZoneDecision {
+    pub fn evaluate_safe_zone(&mut self, safe_zone: &SafeZone) -> SafeZoneDecision {
         let incoming_session = &safe_zone.id.plan_id.destination_session;
         if self.is_session_inactive(incoming_session) {
             return SafeZoneDecision::Ignore;
@@ -373,19 +369,17 @@ impl AgentNavState {
             }
         }
 
-        if require_matching_plan {
-            match &self.active_plan_id {
-                Some(active) if &safe_zone.id.plan_id == active => {}
-                Some(active)
-                    if active.destination_session == safe_zone.id.plan_id.destination_session
-                        && safe_zone.id.plan_id.plan_version < active.plan_version =>
-                {
-                    return SafeZoneDecision::Ignore;
-                }
-                _ => {
-                    self.buffer_safe_zone_for_plan(safe_zone);
-                    return SafeZoneDecision::WaitForPlan;
-                }
+        match &self.active_plan_id {
+            Some(active) if &safe_zone.id.plan_id == active => {}
+            Some(active)
+                if active.destination_session == safe_zone.id.plan_id.destination_session
+                    && safe_zone.id.plan_id.plan_version < active.plan_version =>
+            {
+                return SafeZoneDecision::Ignore;
+            }
+            _ => {
+                self.buffer_safe_zone_for_plan(safe_zone);
+                return SafeZoneDecision::WaitForPlan;
             }
         }
 
@@ -699,13 +693,14 @@ mod tests {
     fn stale_safe_zone_after_stage1_completion_does_not_cancel_stage2() {
         let mut state = AgentNavState::default();
 
-        // Stage 1: accept request, receive SafeZone, ack costmap, complete inner goal & request
+        // Stage 1: accept request, receive Plan + SafeZone, ack costmap, complete inner goal & request
         let (req1, mut fb1, _cancel1) = make_active_request(1);
         assert!(!state.accept_new_request(req1));
 
         let sz1 = make_safe_zone(1, 0, 1, 5.0, 5.0);
+        state.on_plan_received(&sz1.id.plan_id);
         assert_eq!(
-            state.evaluate_safe_zone(&sz1, false),
+            state.evaluate_safe_zone(&sz1),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -731,7 +726,7 @@ mod tests {
         // Trailing Stage 1 SafeZone (even with a newer plan_version/sequence!) arrives
         let stale_sz1 = make_safe_zone(1, 1, 99, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&stale_sz1, false),
+            state.evaluate_safe_zone(&stale_sz1),
             SafeZoneDecision::Ignore
         );
 
@@ -747,10 +742,11 @@ mod tests {
         let (req1, mut fb1, _cancel1) = make_active_request(1);
         state.accept_new_request(req1);
 
-        // Unseen external session 99 arrives
+        // Unseen external session 99 arrives with its Plan
         let external_sz = make_safe_zone(99, 0, 1, 3.0, 4.0);
+        state.on_plan_received(&external_sz.id.plan_id);
         assert_eq!(
-            state.evaluate_safe_zone(&external_sz, false),
+            state.evaluate_safe_zone(&external_sz),
             SafeZoneDecision::Accept {
                 preempted_request: true
             }
@@ -802,7 +798,7 @@ mod tests {
 
         let late_sz1 = make_safe_zone(1, 0, 1, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&late_sz1, false),
+            state.evaluate_safe_zone(&late_sz1),
             SafeZoneDecision::Ignore
         );
     }
@@ -843,8 +839,9 @@ mod tests {
     fn safe_zone_with_older_or_equal_version_is_ignored() {
         let mut state = AgentNavState::default();
         let sz_v2 = make_safe_zone(1, 0, 2, 5.0, 5.0);
+        state.on_plan_received(&sz_v2.id.plan_id);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_v2, false),
+            state.evaluate_safe_zone(&sz_v2),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -854,21 +851,21 @@ mod tests {
         // Same version -> ignored
         let sz_v2_dup = make_safe_zone(1, 0, 2, 6.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_v2_dup, false),
+            state.evaluate_safe_zone(&sz_v2_dup),
             SafeZoneDecision::Ignore
         );
 
         // Older version -> ignored
         let sz_v1_old = make_safe_zone(1, 0, 1, 4.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_v1_old, false),
+            state.evaluate_safe_zone(&sz_v1_old),
             SafeZoneDecision::Ignore
         );
 
         // Strictly newer version -> accepted
         let sz_v3_new = make_safe_zone(1, 0, 3, 7.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_v3_new, false),
+            state.evaluate_safe_zone(&sz_v3_new),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -887,14 +884,14 @@ mod tests {
         // SafeZone for older plan_version=1 must be ignored even with high safe_zone_version
         let sz_old_plan = make_safe_zone(1, 1, 99, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_old_plan, true),
+            state.evaluate_safe_zone(&sz_old_plan),
             SafeZoneDecision::Ignore
         );
 
         // SafeZone for active plan_version=2 is accepted
         let sz_active_plan = make_safe_zone(1, 2, 1, 6.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_active_plan, true),
+            state.evaluate_safe_zone(&sz_active_plan),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -907,10 +904,10 @@ mod tests {
         let (req1, _fb1, _cancel1) = make_active_request(1);
         state.accept_new_request(req1);
 
-        // SafeZone arrives before its Plan while ~/plan has a publisher -> WaitForPlan
+        // SafeZone arrives before its Plan -> WaitForPlan (never forwarded without a Plan)
         let sz1 = make_safe_zone(1, 0, 1, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz1, true),
+            state.evaluate_safe_zone(&sz1),
             SafeZoneDecision::WaitForPlan
         );
         // Phase must still be WaitingForSafeZone (no premature dispatch!)
@@ -922,7 +919,7 @@ mod tests {
         // Newer SafeZone for same plan replaces the held one
         let sz2 = make_safe_zone(1, 0, 2, 6.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz2, true),
+            state.evaluate_safe_zone(&sz2),
             SafeZoneDecision::WaitForPlan
         );
 
@@ -934,7 +931,7 @@ mod tests {
 
         // Now evaluate_safe_zone accepts it immediately
         assert_eq!(
-            state.evaluate_safe_zone(&joined, true),
+            state.evaluate_safe_zone(&joined),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -952,7 +949,7 @@ mod tests {
 
         let sz_v0 = make_safe_zone(1, 0, 1, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_v0, true),
+            state.evaluate_safe_zone(&sz_v0),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -964,7 +961,7 @@ mod tests {
         // SafeZone for replan v1 arrives before Plan v1 -> held without clobbering Executing(v0)
         let sz_v1 = make_safe_zone(1, 1, 1, 8.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_v1, true),
+            state.evaluate_safe_zone(&sz_v1),
             SafeZoneDecision::WaitForPlan
         );
         assert!(matches!(state.phase, AgentNavPhase::Executing { .. }));
@@ -977,7 +974,7 @@ mod tests {
         let joined = state.on_plan_received(&sz_v1.id.plan_id).unwrap();
         assert_eq!(joined.id.plan_id.plan_version, 1);
         assert_eq!(
-            state.evaluate_safe_zone(&joined, true),
+            state.evaluate_safe_zone(&joined),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -1223,7 +1220,7 @@ mod tests {
         state.on_plan_received(&plan_v0);
         let sz_v0 = make_safe_zone(1, 0, 1, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_v0, true),
+            state.evaluate_safe_zone(&sz_v0),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -1243,7 +1240,7 @@ mod tests {
         state.on_plan_received(&plan_v1);
         let sz_v1 = make_safe_zone(1, 1, 1, 5.0, 5.0);
         assert_eq!(
-            state.evaluate_safe_zone(&sz_v1, true),
+            state.evaluate_safe_zone(&sz_v1),
             SafeZoneDecision::Accept {
                 preempted_request: false
             }
@@ -1309,7 +1306,6 @@ mod tests {
             external_session: u8,
             plan_version: u64,
             safe_zone_version: u64,
-            require_plan: bool,
         },
         CostmapAck,
         TryPromotePending,
@@ -1333,33 +1329,17 @@ mod tests {
                     plan_version,
                 }
             }),
-            (
-                any::<bool>(),
-                0usize..16,
-                200u8..220,
-                0u64..4,
-                1u64..6,
-                any::<bool>()
-            )
-                .prop_map(
-                    |(
+            (any::<bool>(), 0usize..16, 200u8..220, 0u64..4, 1u64..6).prop_map(
+                |(external, session_idx, external_session, plan_version, safe_zone_version)| {
+                    NavStateOp::SafeZoneReceived {
                         external,
                         session_idx,
                         external_session,
                         plan_version,
                         safe_zone_version,
-                        require_plan,
-                    )| {
-                        NavStateOp::SafeZoneReceived {
-                            external,
-                            session_idx,
-                            external_session,
-                            plan_version,
-                            safe_zone_version,
-                            require_plan,
-                        }
-                    },
-                ),
+                    }
+                },
+            ),
             Just(NavStateOp::CostmapAck),
             Just(NavStateOp::TryPromotePending),
             any::<bool>()
@@ -1429,7 +1409,6 @@ mod tests {
                         external_session,
                         plan_version,
                         safe_zone_version,
-                        require_plan,
                     } => {
                         let s = if active_sessions.is_empty() || external {
                             external_session
@@ -1440,11 +1419,16 @@ mod tests {
                         let was_inactive =
                             state.is_session_inactive(&sz.id.plan_id.destination_session);
                         let prev_sz_id = state.current_safe_zone().map(|c| c.id.clone());
+                        let had_matching_plan = state.active_plan_id() == Some(&sz.id.plan_id);
 
-                        let decision = state.evaluate_safe_zone(&sz, require_plan);
+                        let decision = state.evaluate_safe_zone(&sz);
                         if was_inactive {
                             proptest::prop_assert_eq!(decision, SafeZoneDecision::Ignore);
                         } else if matches!(decision, SafeZoneDecision::Accept { .. }) {
+                            proptest::prop_assert!(
+                                had_matching_plan,
+                                "SafeZone must never be accepted without its matching Plan"
+                            );
                             if let Some(prev) = prev_sz_id {
                                 proptest::prop_assert!(AgentNavState::is_safe_zone_newer_than(
                                     &sz.id, &prev

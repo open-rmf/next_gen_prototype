@@ -27,7 +27,7 @@ graph TD
 - **`update_amcl_pose_service`**: Drains `/<robot>/inner/amcl_pose`, updates `AgentPose`, publishes `/<robot>/odom`, and emits `/<robot>/plan/progress` updates using `AgentNavState`.
 - **`process_nav_requests_and_cancellations_service`**: Single site for polling client cancellations on the active outer request and accepting new outer `/<robot>/navigate_to_pose` goals (recording superseded/cancelled sessions as inactive and sending `InnerNavCommand::Cancel` to the agent's actor).
 - **`process_inner_nav_events_service`**: Drains `InnerNavEvent::Feedback` and `InnerNavEvent::Finished` from each agent's actor synchronously into `AgentNavState` and `ProgressTracker` (forwarding matching-session feedback, retrying unsatisfied target poses up to `MAX_TARGET_POSE_RETRIES` (3), marking inner completion, publishing `CODE_PATH_BLOCKED` on navigation abort, and failing the session on docking/undocking failure or unsolicited inner cancellation).
-- **`process_plans_and_safe_zones_service`**: Drains `/<robot>/plan`, costmap acks (`costmap_updated`), and `/<robot>/plan/safe_zone`. Enforces monotonic `SafeZone` versions (`safe_zone_version` within a `plan_id`; `plan_version` within a `destination_session`) and, when a `~/plan` publisher is active, joins each `SafeZone` with its matching `Plan` before publishing the costmap and sending `InnerNavCommand::Dispatch` to the agent's actor.
+- **`process_plans_and_safe_zones_service`**: Drains `/<robot>/plan`, costmap acks (`costmap_updated`), and `/<robot>/plan/safe_zone`. Enforces monotonic `SafeZone` versions (`safe_zone_version` within a `plan_id`; `plan_version` within a `destination_session`) and strictly joins each `SafeZone` with its matching `Plan` before publishing the costmap and sending `InnerNavCommand::Dispatch` to the agent's actor.
 - **`reconcile_navigation_completion_service`**: Completes the active outer `NavigateToPose` action once `AgentNavState::is_ready_to_complete()` holds (an inner goal for the active `destination_session` succeeded) and the robot is within `threshold` of the target, recording the session inactive and publishing final `MODE_IDLE` progress.
 
 ### `AgentNavState` Lifecycle
@@ -36,7 +36,7 @@ graph TD
 stateDiagram-v2
     [*] --> Idle
     Idle --> WaitingForSafeZone: accept_new_request
-    Idle --> WaitingForCostmapAck: SafeZone accepted (direct)
+    Idle --> WaitingForCostmapAck: matching (Plan, SafeZone) accepted (direct)
     WaitingForSafeZone --> WaitingForCostmapAck: matching (Plan, SafeZone) accepted
     WaitingForCostmapAck --> Executing: costmap seq acked (Dispatch)
     Executing --> WaitingForCostmapAck: newer SafeZone accepted
@@ -48,7 +48,7 @@ stateDiagram-v2
 Key invariants:
 
 - **Session isolation**: Completed, cancelled, and superseded `destination_session` UUIDs are recorded in `inactive_sessions` (bounded ring buffer, capacity 128) so trailing `SafeZone` or `Plan` messages from prior goals are ignored rather than preempting a newly submitted goal.
-- **`(Plan, SafeZone)` join**: When `~/plan` has an active publisher, `SafeZone`s that arrive before their matching `Plan` are held in `pending_safe_zone_for_plan` (without disturbing the current phase or prematurely calling `NavigateToPose`) and dispatched once the matching `Plan` arrives. When `~/plan` has no publishers (direct `SafeZone`-only mode), `SafeZone`s proceed directly with monotonic version enforcement.
+- **Strict `(Plan, SafeZone)` join**: No `SafeZone` is ever forwarded to Nav2 without its matching `Plan`. `SafeZone`s that arrive before their matching `Plan` are held in `pending_safe_zone_for_plan` (without disturbing the current phase or prematurely calling `NavigateToPose`) and dispatched once the matching `Plan` arrives.
 - **Monotonicity**: Within the same `plan_id`, `safe_zone_version` must strictly increase; within the same `destination_session`, `plan_version` must strictly increase.
 
 ## Per-Agent Inner Navigation Actor (`run_inner_nav_actor`)
