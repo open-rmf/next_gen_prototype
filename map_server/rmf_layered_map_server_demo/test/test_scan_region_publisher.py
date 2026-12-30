@@ -18,6 +18,7 @@ from geometry_msgs.msg import Transform
 from rmf_layered_map_msgs.msg import MapRegionPatch
 from rmf_layered_map_server_demo.scan_region_publisher import (
     _filter_site_hits,
+    _site_segments,
     filter_obstacle_points,
     make_scan_patches,
 )
@@ -57,7 +58,16 @@ def test_rotated_scan_keeps_obstacle_past_door_jamb():
     transform.rotation.z = transform.rotation.w = sqrt(0.5)
 
     # The door from (2, 4) to (2, 6) spans (1, 0) to (3, 0) in the scan.
-    segments = [(2, 4, 0, 1, 2)]
+    level = {
+        'anchors': {
+            '1': {'CategorizedTranslate2D': {'General': [3, 4], 'Door': [2, 4]}},
+            '2': {'Translate2D': [2, 6]},
+            '3': {'Translate2D': [2, 7]},
+        },
+        'doors': {'4': {'anchors': [1, 2]}},
+        'walls': {'5': {'anchors': [2, 3]}},
+    }
+    segments = _site_segments(level, ['doors'])
     points = [(2, 0.05), (2, 0.2), (3.5, 0)]
     assert _filter_site_hits(points, transform, segments, 0.1) == [
         (2, 0.2), (3.5, 0),

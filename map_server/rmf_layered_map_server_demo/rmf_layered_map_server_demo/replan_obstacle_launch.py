@@ -31,8 +31,8 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from nav2_common.launch import RewrittenYaml
 
-from .scan_launch import _site_arguments, _site_parameters
 from .replan_scenarios import get_scenario
+from .scan_launch import _site_arguments, _site_parameters
 
 
 def _robots_argument(scenario):

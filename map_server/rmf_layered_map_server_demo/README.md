@@ -49,7 +49,7 @@ The Office demo passes `site_file` and `map_name` to `scan_region_publisher`. To
 
 By default, `ignore_groups` is `[doors]`. Use `ignore_groups:='[walls]'` or `ignore_groups:='[doors, walls]'` to filter walls alone or both groups.
 
-The scan publisher skips obstacle points within `ignore_tolerance` (default 0.10 m) of a selected segment. This can also hide a real obstacle in a doorway. Each clear sector still ends at the measured range.
+The scan publisher skips obstacle points within `ignore_tolerance` of a selected segment. The default is 0.10 m. The Office demo uses 0.12 m to account for lidar noise and localization error. This can also hide a real obstacle in a doorway. Each clear sector still ends at the measured range.
 
 ## Two-Robot Obstacle Replanning Demo
 

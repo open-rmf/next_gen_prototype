@@ -248,6 +248,7 @@ def _launch(context):
                 'robot_name': 'robot1',
                 'map_name': 'L1',
                 'site_file': str(site),
+                'ignore_tolerance': 0.12,
                 'self_filter_radius': 0.22,
                 'publish_period_sec': 0.0,
                 'ttl_sec': 0.55,

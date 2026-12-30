@@ -78,8 +78,7 @@ def _load_level(site_file, map_name):
     return levels[0]
 
 
-def _load_segments(site_file, map_name, groups):
-    level = _load_level(site_file, map_name)
+def _site_segments(level, groups):
     segments = []
     categories = {'doors': 'Door', 'walls': 'Wall'}
     for group in groups:
@@ -194,7 +193,8 @@ class ScanRegionPublisher(Node):
             raise ValueError('ignore_tolerance must be finite and non-negative')
         self.segments = []
         if site_file:
-            self.segments = _load_segments(site_file, self.map_name, groups)
+            level = _load_level(site_file, self.map_name)
+            self.segments = _site_segments(level, groups)
             self.get_logger().info(
                 f'Filtering scan hits within {self.ignore_tolerance} m of '
                 f'{len(self.segments)} segments on {self.map_name}'
