@@ -122,6 +122,8 @@ def _rviz(tmp, demo, nav):
 
 def _nav2_params(tmp, nav):
     params = yaml.safe_load((nav / 'params/nav2_multirobot_params_all.yaml').read_text())
+    # With both RViz windows open, Nav2 can miss the 20 ms action acknowledgment timeout.
+    params['bt_navigator']['ros__parameters']['default_server_timeout'] = 100
     # Localize against the walls. The closed door and box are absent from the static map.
     params['amcl']['ros__parameters'].update(
         laser_model_type='likelihood_field_prob',
