@@ -497,7 +497,12 @@ parking_spots:
                 .iter()
                 .map(|spot| spot.name.as_str())
                 .collect::<Vec<_>>(),
-            ["parking_west", "parking_east"]
+            [
+                "parking_north",
+                "parking_south",
+                "parking_west",
+                "parking_east",
+            ]
         );
     }
 

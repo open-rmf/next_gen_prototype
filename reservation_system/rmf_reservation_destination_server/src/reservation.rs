@@ -18,7 +18,7 @@ use super::{
     SessionUUID,
 };
 use crate::config::{ParkingSpot, ReservationConfig};
-use ros_env::rmf_prototype_msgs::msg::DestinationError;
+use ros_env::rmf_prototype_msgs::msg::{DestinationError, Region};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -58,6 +58,35 @@ fn parking_constraints(spot: &ParkingSpot) -> DomainDestinationConstraints {
     }
 }
 
+fn parking_point_constraints(spot: &ParkingSpot) -> DomainDestinationConstraints {
+    let pts = &spot.region.points;
+    let point = match spot.region.hint {
+        Region::HINT_AXIS_ALIGNED_RECTANGLE if pts.len() >= 4 => {
+            vec![(pts[0] + pts[2]) * 0.5, (pts[1] + pts[3]) * 0.5]
+        }
+        Region::HINT_POLYGON if pts.len() >= 4 => {
+            let count = (pts.len() / 2) as f32;
+            let (sx, sy) = pts
+                .chunks_exact(2)
+                .fold((0.0_f32, 0.0_f32), |(ax, ay), p| (ax + p[0], ay + p[1]));
+            vec![sx / count, sy / count]
+        }
+        _ => pts.clone(),
+    };
+
+    DomainDestinationConstraints {
+        regions: vec![DomainTargetRegion {
+            tolerance: 0.0,
+            region: DomainRegion {
+                points: point,
+                hint: Region::HINT_POINT,
+            },
+            orientations: Vec::new(),
+        }],
+        nodes: Vec::new(),
+    }
+}
+
 pub(super) struct ReservationState {
     currently_occupied: CurrentlyOccupiedDestinations,
     config: Arc<ReservationConfig>,
@@ -89,17 +118,21 @@ impl ReservationState {
     fn reserve_free_parking(
         &mut self,
         agent: &str,
-    ) -> Option<(SessionUUID, DomainDestinationConstraints)> {
-        let constraints = self
-            .config
-            .parking_spots
-            .iter()
-            .map(parking_constraints)
-            .find(|constraints| self.currently_occupied.is_constraints_free(constraints))?;
+    ) -> Option<(
+        SessionUUID,
+        DomainDestinationConstraints,
+        DomainDestinationConstraints,
+    )> {
+        let spot = self.config.parking_spots.iter().find(|spot| {
+            let constraints = parking_constraints(spot);
+            self.currently_occupied.is_constraints_free(&constraints)
+        })?;
+        let occupancy_constraints = parking_constraints(spot);
+        let goal_constraints = parking_point_constraints(spot);
         let session = self.next_detour_session();
         self.currently_occupied
-            .reserve_constraints(agent, &session, &constraints);
-        Some((session, constraints))
+            .reserve_constraints(agent, &session, &occupancy_constraints);
+        Some((session, occupancy_constraints, goal_constraints))
     }
 
     pub(super) fn request(&mut self, agent: &str, goal: DomainDestinationGoal) -> Vec<Outcome> {
@@ -191,7 +224,9 @@ impl ReservationState {
                     detour_for_goal: None,
                 },
             });
-        } else if let Some((detour_session, constraints)) = self.reserve_free_parking(agent) {
+        } else if let Some((detour_session, occupancy_constraints, goal_constraints)) =
+            self.reserve_free_parking(agent)
+        {
             if !self.queue.iter().any(|a| a == agent) {
                 self.queue.push(agent.to_string());
             }
@@ -201,7 +236,7 @@ impl ReservationState {
                     desired_options: options,
                     goal_session: goal.session,
                     occupied: OccupiedReservation {
-                        constraints: constraints.clone(),
+                        constraints: occupancy_constraints,
                         session: detour_session,
                     },
                 },
@@ -209,7 +244,7 @@ impl ReservationState {
             outcomes.push(Outcome::Reserve {
                 agent: agent.to_string(),
                 destination: DomainDestination {
-                    constraints,
+                    constraints: goal_constraints,
                     session: detour_session,
                     detour_for_goal: Some(goal.session),
                 },
@@ -406,6 +441,8 @@ mod tests {
 
         let dest = reserved_for(&outcomes, "robot_2").expect("robot_2 should be diverted");
         assert_eq!(dest.detour_for_goal, Some(SessionUUID { uuid: [2; 16] }));
+        assert_eq!(dest.constraints.regions[0].region.hint, Region::HINT_POINT);
+        assert_eq!(dest.constraints.regions[0].region.points, vec![-8.0, -8.0]);
         assert!(state.queue.contains(&"robot_2".to_string()));
     }
 
