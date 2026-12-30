@@ -8,6 +8,6 @@ edition = "2021"
 rclrs = "0.8.0"
 ros-env = "0.3"
 
-mapf_post = { git = "https://github.com/arjo129/mapf_post", rev = "ce43ac3" }
+mapf_post = { git = "https://github.com/arjo129/mapf_post", rev = "b6cefca" }
 rmf_participant_discovery = { path = "../../rmf_participant_discovery" }
 rmf_plan_registry = { path = "../rmf_plan_registry" }
