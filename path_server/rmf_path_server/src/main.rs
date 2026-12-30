@@ -31,7 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .description("Minimum PiBT grid cell size in meters")
         .read_only()?;
-    let planner = PibtPlanner::with_grid_resolution(100, planning_grid_resolution.get())?;
+    // PiBT stops as soon as every robot arrives; a plan that hits the cap is silently cut short.
+    let planner = PibtPlanner::with_grid_resolution(400, planning_grid_resolution.get())?;
 
     let _path_server_guard = start_path_server(Arc::clone(&node), planner)?;
 
