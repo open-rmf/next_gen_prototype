@@ -427,7 +427,13 @@ where
         maybe_status = &mut status_fut => match maybe_status {
             Some(status) => status,
             // Status channel closed without a terminal status; keep awaiting GetResult.
-            None => return initial_result.await,
+            None => {
+                warn!(
+                    "{} status channel closed without terminal status; continuing to await GetResult.",
+                    config.action_label
+                );
+                return initial_result.await;
+            }
         },
     };
 
@@ -483,12 +489,25 @@ impl InnerNavBackend for RosInnerNavBackend {
                         max_staging_time: 1000.0,
                         navigate_to_staging_pose,
                     };
+                    info!(
+                        "Requesting DockRobot goal for SafeZone {:?}...",
+                        target.safe_zone_id
+                    );
                     let Some(goal_client) = self.dock_client.request_goal(goal).await else {
+                        warn!(
+                            "DockRobot goal rejected/failed to send for SafeZone {:?}.",
+                            target.safe_zone_id
+                        );
                         return Err(GoalOutcomeStatus::DockingFailed {
                             error_code: 0,
                             msg: "Failed to request DockRobot goal".to_string(),
                         });
                     };
+                    info!(
+                        "DockRobot goal accepted (goal_id={:?}) for SafeZone {:?}; awaiting result.",
+                        goal_client.status.borrow().goal_id,
+                        target.safe_zone_id
+                    );
                     let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
                     let retry = make_retry_result(
                         "DockRobot",
@@ -517,12 +536,25 @@ impl InnerNavBackend for RosInnerNavBackend {
                         dock_type: String::new(),
                         max_undocking_time: 30.0,
                     };
+                    info!(
+                        "Requesting UndockRobot goal for SafeZone {:?}...",
+                        target.safe_zone_id
+                    );
                     let Some(goal_client) = self.undock_client.request_goal(goal).await else {
+                        warn!(
+                            "UndockRobot goal rejected/failed to send for SafeZone {:?}.",
+                            target.safe_zone_id
+                        );
                         return Err(GoalOutcomeStatus::UndockingFailed {
                             error_code: 0,
                             msg: "Failed to request UndockRobot goal".to_string(),
                         });
                     };
+                    info!(
+                        "UndockRobot goal accepted (goal_id={:?}) for SafeZone {:?}; awaiting result.",
+                        goal_client.status.borrow().goal_id,
+                        target.safe_zone_id
+                    );
                     let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
                     let retry = make_retry_result(
                         "UndockRobot",
@@ -839,6 +871,12 @@ pub async fn run_inner_nav_actor<B: InnerNavBackend>(
                             });
                         }
                         Some(InnerGoalStreamEvent::Finished(status)) => {
+                            if target.action.holds_pre_waypoint_progress() {
+                                info!(
+                                    "Inner actor received terminal outcome {:?} for {:?} (SafeZone {:?}).",
+                                    status, target.action, target.safe_zone_id
+                                );
+                            }
                             let _ = event_tx.send(InnerNavEvent::Finished {
                                 target,
                                 status,
@@ -1090,12 +1128,32 @@ pub(crate) fn apply_inner_nav_event(
             requested_by_us,
         } => {
             if requested_by_us || !nav_state.is_executing_safe_zone(&target.safe_zone_id) {
+                if !requested_by_us && target.action.holds_pre_waypoint_progress() {
+                    warn!(
+                        "[{:?}] Dropping InnerNavEvent::Finished ({:?}) for {:?} (SafeZone {:?}): not executing this safe zone (current_sz={:?}).",
+                        agent_comp.name,
+                        status,
+                        target.action,
+                        target.safe_zone_id,
+                        nav_state.current_safe_zone().map(|sz| &sz.id)
+                    );
+                }
                 return None;
             }
             if tracker.as_deref().is_some_and(|t| {
                 t.plan_id.as_ref() == Some(&target.safe_zone_id.plan_id)
                     && t.active_action != target.action
             }) {
+                if target.action.holds_pre_waypoint_progress() {
+                    warn!(
+                        "[{:?}] Dropping InnerNavEvent::Finished ({:?}) for {:?} (SafeZone {:?}): tracker active_action mismatch ({:?}).",
+                        agent_comp.name,
+                        status,
+                        target.action,
+                        target.safe_zone_id,
+                        tracker.as_deref().map(|t| &t.active_action)
+                    );
+                }
                 return None;
             }
 
