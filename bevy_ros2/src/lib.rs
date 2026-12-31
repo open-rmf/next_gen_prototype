@@ -13,15 +13,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 use bevy::prelude::*;
 use futures::Future;
 use rclrs::{
     ActionClientState, ActionIDL, ActionServerState, ClientState, Context, CreateBasicExecutor,
-    ExecutorCommands, IntoPrimitiveOptions, MessageIDL, MultiCancelResponseClient, NodeState,
-    PublisherState, RclrsError, RequestedGoal, RequestedGoalClient, ServiceIDL, SpinOptions,
-    Subscription, TerminatedGoal,
+    ExecutorCommands, GoalUuid, IntoPrimitiveOptions, MessageIDL, MultiCancelResponseClient,
+    NodeState, PublisherState, RclrsError, RequestedGoal, RequestedGoalClient, ResultClient,
+    ServiceIDL, SpinOptions, Subscription, TerminatedGoal,
 };
 use std::{
     fmt::Debug,
@@ -157,6 +157,10 @@ impl<T: ActionIDL> RosActionClient<T> {
 
     pub fn request_goal(&self, goal: T::Goal) -> RequestedGoalClient<T> {
         self.action_client.request_goal(goal)
+    }
+
+    pub fn try_receive_result(&self, goal_id: GoalUuid) -> Result<ResultClient<T>, RclrsError> {
+        self.action_client.try_receive_result(goal_id)
     }
 
     pub fn cancel_all_goals(&self) -> MultiCancelResponseClient<T> {

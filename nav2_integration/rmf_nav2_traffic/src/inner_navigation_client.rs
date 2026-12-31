@@ -27,6 +27,7 @@ use ros_env::{
 };
 use std::{
     future::Future,
+    ops::DerefMut,
     pin::Pin,
     sync::{Arc, Condvar, Mutex},
     time::Duration,
@@ -35,16 +36,30 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 const MAX_TARGET_POSE_RETRIES: u8 = 3;
 const INNER_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const RESULT_AFTER_TERMINAL_STATUS_RETRY_DELAY: Duration = Duration::from_secs(1);
+const RESULT_AFTER_TERMINAL_STATUS_FALLBACK_DELAY: Duration = Duration::from_secs(2);
+
+struct TimeoutWakeGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for TimeoutWakeGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cvar.notify_one();
+    }
+}
 
 /// Executor-agnostic timeout wrapper (safe on both `rclrs::BasicExecutor` and `tokio::runtime`).
 ///
-/// Uses a `Condvar`-cancellable timer thread so fast completions wake and exit
-/// the timer immediately without leaking sleeping threads.
-async fn with_cancel_timeout<F, T>(duration: Duration, fut: F) -> Option<T>
+/// Uses a `Condvar`-cancellable timer thread with a `Drop` guard so both fast
+/// completions and dropped futures wake and exit the timer thread immediately.
+async fn with_timeout<F, T>(duration: Duration, fut: F) -> Option<T>
 where
     F: Future<Output = T>,
 {
     let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let _wake_guard = TimeoutWakeGuard(Arc::clone(&done));
     let done_timer = Arc::clone(&done);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -59,18 +74,11 @@ where
         }
     });
 
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         val = fut => Some(val),
         _ = rx => None,
-    };
-
-    let (lock, cvar) = &*done;
-    if let Ok(mut finished) = lock.lock() {
-        *finished = true;
-        cvar.notify_one();
     }
-    result
 }
 
 /// Action-agnostic cancellation strategy for any active ROS 2 inner goal handle.
@@ -83,7 +91,17 @@ impl<A: ActionIDL> NavActionStrategy for GoalClient<A> {
         Box::pin(async move {
             let accepted = self.cancellation.cancel().await.is_accepted();
             if accepted {
-                let _ = self.result.clone().await;
+                let result_fut = self.result.clone();
+                let status_fut = wait_for_terminal_status(self.status.clone());
+                tokio::select! {
+                    biased;
+                    _ = result_fut => {}
+                    maybe_status = status_fut => {
+                        if maybe_status.is_none() {
+                            let _ = self.result.clone().await;
+                        }
+                    }
+                }
             }
             accepted
         })
@@ -254,6 +272,196 @@ struct RosInnerNavBackend {
     undock_client: Arc<RosActionClient<UndockRobot>>,
 }
 
+async fn wait_for_terminal_status(
+    mut status: impl DerefMut<Target = tokio::sync::watch::Receiver<GoalStatus>>,
+) -> Option<GoalStatus> {
+    loop {
+        {
+            let current = status.borrow_and_update();
+            if current.code.is_terminated() {
+                return Some(current.clone());
+            }
+        }
+        if status.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+/// Awaits a goal's `GetResult` response while also watching `/_action/status`.
+///
+/// `rclrs` sends `GetResult` once upon goal acceptance; if the RMW (e.g. CycloneDDS
+/// during initial endpoint matching) drops that service call or response, `result`
+/// would hang forever even after the action server publishes a terminal `GoalStatus`.
+/// When a terminal status arrives first:
+/// 1. Give the initial `GetResult` response `retry_delay` to arrive normally.
+/// 2. Re-issue `GetResult` once via `retry_result(goal_id)` and race both for `fallback_delay`.
+/// 3. Fall back to `fallback_from_status(code)` if neither response arrives.
+#[derive(Clone, Copy, Debug)]
+struct ResultFallbackConfig {
+    action_label: &'static str,
+    retry_delay: Duration,
+    fallback_delay: Duration,
+}
+
+impl ResultFallbackConfig {
+    const fn default_for(action_label: &'static str) -> Self {
+        Self {
+            action_label,
+            retry_delay: RESULT_AFTER_TERMINAL_STATUS_RETRY_DELAY,
+            fallback_delay: RESULT_AFTER_TERMINAL_STATUS_FALLBACK_DELAY,
+        }
+    }
+}
+
+fn map_nav_status(code: GoalStatusCode) -> GoalOutcomeStatus {
+    match code {
+        GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::Aborted,
+    }
+}
+
+fn map_dock_result(
+    (status, response): (GoalStatusCode, ros_env::nav2_msgs::action::DockRobot_Result),
+) -> GoalOutcomeStatus {
+    match status {
+        GoalStatusCode::Succeeded if response.success => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::DockingFailed {
+            error_code: response.error_code,
+            msg: response.error_msg,
+        },
+    }
+}
+
+fn map_dock_fallback(code: GoalStatusCode) -> GoalOutcomeStatus {
+    match code {
+        GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::DockingFailed {
+            error_code: 0,
+            msg: format!(
+                "DockRobot terminated with status {:?} (GetResult timed out)",
+                code
+            ),
+        },
+    }
+}
+
+fn map_undock_result(
+    (status, response): (
+        GoalStatusCode,
+        ros_env::nav2_msgs::action::UndockRobot_Result,
+    ),
+) -> GoalOutcomeStatus {
+    match status {
+        GoalStatusCode::Succeeded if response.success => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::UndockingFailed {
+            error_code: response.error_code,
+            msg: response.error_msg,
+        },
+    }
+}
+
+fn map_undock_fallback(code: GoalStatusCode) -> GoalOutcomeStatus {
+    match code {
+        GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::UndockingFailed {
+            error_code: 0,
+            msg: format!(
+                "UndockRobot terminated with status {:?} (GetResult timed out)",
+                code
+            ),
+        },
+    }
+}
+
+fn map_nav_result(
+    (code, _): (
+        GoalStatusCode,
+        ros_env::nav2_msgs::action::NavigateToPose_Result,
+    ),
+) -> GoalOutcomeStatus {
+    map_nav_status(code)
+}
+
+fn make_retry_result<A: ActionIDL>(
+    action_label: &'static str,
+    client: Arc<RosActionClient<A>>,
+    map_res: fn((GoalStatusCode, A::Result)) -> GoalOutcomeStatus,
+) -> impl FnOnce(GoalUuid) -> Option<Pin<Box<dyn Future<Output = GoalOutcomeStatus> + Send>>> {
+    move |goal_id| match client.try_receive_result(goal_id) {
+        Ok(res) => Some(Box::pin(res.map(map_res))),
+        Err(err) => {
+            warn!(
+                "{} try_receive_result failed for {:?}: {}",
+                action_label, goal_id, err
+            );
+            None
+        }
+    }
+}
+
+async fn resolve_goal_outcome_with_status_fallback<FRes, FRetry, FFb>(
+    config: ResultFallbackConfig,
+    initial_result: FRes,
+    status_watcher: impl DerefMut<Target = tokio::sync::watch::Receiver<GoalStatus>>,
+    retry_result: FRetry,
+    fallback_from_status: FFb,
+) -> GoalOutcomeStatus
+where
+    FRes: Future<Output = GoalOutcomeStatus>,
+    FRetry: FnOnce(GoalUuid) -> Option<Pin<Box<dyn Future<Output = GoalOutcomeStatus> + Send>>>,
+    FFb: FnOnce(GoalStatusCode) -> GoalOutcomeStatus,
+{
+    tokio::pin!(initial_result);
+    let status_fut = wait_for_terminal_status(status_watcher);
+    tokio::pin!(status_fut);
+
+    let terminal_status = tokio::select! {
+        biased;
+        outcome = &mut initial_result => return outcome,
+        maybe_status = &mut status_fut => match maybe_status {
+            Some(status) => status,
+            // Status channel closed without a terminal status; keep awaiting GetResult.
+            None => return initial_result.await,
+        },
+    };
+
+    if let Some(outcome) = with_timeout(config.retry_delay, &mut initial_result).await {
+        return outcome;
+    }
+
+    warn!(
+        "{} goal {:?} reached terminal status {:?} without GetResult response after {:?}; retrying GetResult.",
+        config.action_label, terminal_status.goal_id, terminal_status.code, config.retry_delay
+    );
+
+    if let Some(mut retried_fut) = retry_result(terminal_status.goal_id) {
+        let raced = async {
+            tokio::select! {
+                biased;
+                outcome = &mut initial_result => outcome,
+                outcome = &mut retried_fut => outcome,
+            }
+        };
+        if let Some(outcome) = with_timeout(config.fallback_delay, raced).await {
+            return outcome;
+        }
+    } else if let Some(outcome) = with_timeout(config.fallback_delay, &mut initial_result).await {
+        return outcome;
+    }
+
+    warn!(
+        "{} goal {:?} GetResult still unanswered after retry ({:?}); falling back to /_action/status ({:?}).",
+        config.action_label, terminal_status.goal_id, config.fallback_delay, terminal_status.code
+    );
+    fallback_from_status(terminal_status.code)
+}
+
 impl InnerNavBackend for RosInnerNavBackend {
     fn start_goal<'a>(
         &'a self,
@@ -282,18 +490,21 @@ impl InnerNavBackend for RosInnerNavBackend {
                         });
                     };
                     let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
+                    let retry = make_retry_result(
+                        "DockRobot",
+                        Arc::clone(&self.dock_client),
+                        map_dock_result,
+                    );
+                    let GoalClient { result, status, .. } = goal_client;
                     let events = futures::stream::once(async move {
-                        let (status, response) = goal_client.result.await;
-                        let outcome = match status {
-                            GoalStatusCode::Succeeded if response.success => {
-                                GoalOutcomeStatus::Succeeded
-                            }
-                            GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
-                            _ => GoalOutcomeStatus::DockingFailed {
-                                error_code: response.error_code,
-                                msg: response.error_msg,
-                            },
-                        };
+                        let outcome = resolve_goal_outcome_with_status_fallback(
+                            ResultFallbackConfig::default_for("DockRobot"),
+                            result.map(map_dock_result),
+                            status,
+                            retry,
+                            map_dock_fallback,
+                        )
+                        .await;
                         InnerGoalStreamEvent::Finished(outcome)
                     });
                     Ok(RunningInnerGoal {
@@ -313,18 +524,21 @@ impl InnerNavBackend for RosInnerNavBackend {
                         });
                     };
                     let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
+                    let retry = make_retry_result(
+                        "UndockRobot",
+                        Arc::clone(&self.undock_client),
+                        map_undock_result,
+                    );
+                    let GoalClient { result, status, .. } = goal_client;
                     let events = futures::stream::once(async move {
-                        let (status, response) = goal_client.result.await;
-                        let outcome = match status {
-                            GoalStatusCode::Succeeded if response.success => {
-                                GoalOutcomeStatus::Succeeded
-                            }
-                            GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
-                            _ => GoalOutcomeStatus::UndockingFailed {
-                                error_code: response.error_code,
-                                msg: response.error_msg,
-                            },
-                        };
+                        let outcome = resolve_goal_outcome_with_status_fallback(
+                            ResultFallbackConfig::default_for("UndockRobot"),
+                            result.map(map_undock_result),
+                            status,
+                            retry,
+                            map_undock_fallback,
+                        )
+                        .await;
                         InnerGoalStreamEvent::Finished(outcome)
                     });
                     Ok(RunningInnerGoal {
@@ -341,20 +555,35 @@ impl InnerNavBackend for RosInnerNavBackend {
                         return Err(GoalOutcomeStatus::Aborted);
                     };
                     let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
-                    let events = goal_client.stream().filter_map(|event| async move {
-                        match event {
-                            GoalEvent::Feedback(fb) => Some(InnerGoalStreamEvent::Feedback(fb)),
-                            GoalEvent::Status(_) => None,
-                            GoalEvent::Result((status, _)) => {
-                                let outcome = match status {
-                                    GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
-                                    GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
-                                    _ => GoalOutcomeStatus::Aborted,
-                                };
-                                Some(InnerGoalStreamEvent::Finished(outcome))
-                            }
-                        }
+                    let retry = make_retry_result(
+                        "NavigateToPose",
+                        Arc::clone(&self.nav_client),
+                        map_nav_result,
+                    );
+                    let GoalClient {
+                        feedback,
+                        status,
+                        result,
+                        ..
+                    } = goal_client;
+                    let feedback_stream = futures::stream::unfold(feedback, |mut fb| async move {
+                        fb.recv()
+                            .await
+                            .map(|msg| (InnerGoalStreamEvent::Feedback(msg), fb))
                     });
+                    let result_stream = futures::stream::once(async move {
+                        let outcome = resolve_goal_outcome_with_status_fallback(
+                            ResultFallbackConfig::default_for("NavigateToPose"),
+                            result.map(map_nav_result),
+                            status,
+                            retry,
+                            map_nav_status,
+                        )
+                        .await;
+                        InnerGoalStreamEvent::Finished(outcome)
+                    });
+                    let events =
+                        futures::stream::select(Box::pin(feedback_stream), Box::pin(result_stream));
                     Ok(RunningInnerGoal {
                         cancel_handle,
                         events: Box::pin(events),
@@ -453,7 +682,7 @@ impl CoalescedCommands {
 }
 
 async fn cancel_handle_bounded(handle: &Arc<dyn NavActionStrategy>, context: &str) {
-    if with_cancel_timeout(INNER_CANCEL_TIMEOUT, handle.cancel_and_wait())
+    if with_timeout(INNER_CANCEL_TIMEOUT, handle.cancel_and_wait())
         .await
         .is_none()
     {
@@ -547,7 +776,7 @@ pub async fn run_inner_nav_actor<B: InnerNavBackend>(
             if result.is_none() {
                 // Interrupted while start_goal was in flight: await acceptance (bounded) so we
                 // can cancel the exact handle if Nav2 accepted it, preventing orphan goals.
-                match with_cancel_timeout(INNER_CANCEL_TIMEOUT, start_fut).await {
+                match with_timeout(INNER_CANCEL_TIMEOUT, start_fut).await {
                     Some(Ok(running)) => {
                         cancel_handle_bounded(&running.cancel_handle, "mid-request interrupt")
                             .await;
@@ -905,6 +1134,10 @@ pub(crate) fn apply_inner_nav_event(
                             && tracker.plan_id.as_ref() == Some(&target.safe_zone_id.plan_id)
                         {
                             if target.action.holds_pre_waypoint_progress() {
+                                info!(
+                                    "[{:?}] Inner action {:?} succeeded for SafeZone {:?}.",
+                                    agent_comp.name, target.action, target.safe_zone_id
+                                );
                                 tracker.mark_action_completed();
                             }
                             let fb_pose = latest_fb_pose.as_deref().and_then(|p| p.0.as_ref());
@@ -1994,6 +2227,238 @@ mod tests {
                     ..
                 }
             )));
+        });
+    }
+
+    fn make_goal_status(code: GoalStatusCode) -> GoalStatus {
+        GoalStatus {
+            code,
+            goal_id: GoalUuid::default(),
+            stamp: RosTime { sec: 0, nanosec: 0 },
+        }
+    }
+
+    fn make_test_fallback_config(retry_ms: u64, fallback_ms: u64) -> ResultFallbackConfig {
+        ResultFallbackConfig {
+            action_label: "DockRobot",
+            retry_delay: Duration::from_millis(retry_ms),
+            fallback_delay: Duration::from_millis(fallback_ms),
+        }
+    }
+
+    #[test]
+    fn result_fallback_returns_initial_result_immediately_without_retry() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let retried = Arc::new(AtomicUsize::new(0));
+            let retried_clone = Arc::clone(&retried);
+
+            let outcome = resolve_goal_outcome_with_status_fallback(
+                make_test_fallback_config(50, 50),
+                async { GoalOutcomeStatus::Succeeded },
+                &mut rx,
+                move |_| {
+                    retried_clone.fetch_add(1, Ordering::SeqCst);
+                    None
+                },
+                |_| GoalOutcomeStatus::Aborted,
+            )
+            .await;
+
+            assert_eq!(outcome, GoalOutcomeStatus::Succeeded);
+            assert_eq!(retried.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn result_fallback_waits_for_initial_result_within_grace_after_terminal_status() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let (res_tx, res_rx) = oneshot::channel::<GoalOutcomeStatus>();
+            let retried = Arc::new(AtomicUsize::new(0));
+            let retried_clone = Arc::clone(&retried);
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(200, 200),
+                    async move { res_rx.await.unwrap() },
+                    &mut rx,
+                    move |_| {
+                        retried_clone.fetch_add(1, Ordering::SeqCst);
+                        None
+                    },
+                    |_| GoalOutcomeStatus::Aborted,
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Succeeded))
+                .unwrap();
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            let expected = GoalOutcomeStatus::DockingFailed {
+                error_code: 7,
+                msg: "charge contact failed".to_string(),
+            };
+            res_tx.send(expected.clone()).unwrap();
+
+            assert_eq!(handle.await.unwrap(), expected);
+            assert_eq!(retried.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn result_fallback_retries_get_result_and_preserves_retry_response() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let retried = Arc::new(AtomicUsize::new(0));
+            let retried_clone = Arc::clone(&retried);
+            let expected = GoalOutcomeStatus::DockingFailed {
+                error_code: 42,
+                msg: "from retry".to_string(),
+            };
+            let expected_clone = expected.clone();
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(20, 200),
+                    std::future::pending::<GoalOutcomeStatus>(),
+                    &mut rx,
+                    move |_| {
+                        retried_clone.fetch_add(1, Ordering::SeqCst);
+                        Some(Box::pin(async move { expected_clone }))
+                    },
+                    |_| GoalOutcomeStatus::Succeeded,
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Succeeded))
+                .unwrap();
+            assert_eq!(handle.await.unwrap(), expected);
+            assert_eq!(retried.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn result_fallback_uses_terminal_status_when_initial_and_retry_both_hang() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let retried = Arc::new(AtomicUsize::new(0));
+            let retried_clone = Arc::clone(&retried);
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(20, 20),
+                    std::future::pending::<GoalOutcomeStatus>(),
+                    &mut rx,
+                    move |_| {
+                        retried_clone.fetch_add(1, Ordering::SeqCst);
+                        Some(Box::pin(std::future::pending::<GoalOutcomeStatus>()))
+                    },
+                    |code| match code {
+                        GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
+                        _ => GoalOutcomeStatus::Aborted,
+                    },
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Succeeded))
+                .unwrap();
+            assert_eq!(handle.await.unwrap(), GoalOutcomeStatus::Succeeded);
+            assert_eq!(retried.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn result_fallback_keeps_waiting_when_status_channel_closes_non_terminal() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let (res_tx, res_rx) = oneshot::channel::<GoalOutcomeStatus>();
+            drop(tx);
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(20, 20),
+                    async move { res_rx.await.unwrap() },
+                    &mut rx,
+                    |_| None,
+                    |_| GoalOutcomeStatus::Aborted,
+                )
+                .await
+            });
+
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert!(!handle.is_finished());
+            res_tx.send(GoalOutcomeStatus::Succeeded).unwrap();
+            assert_eq!(handle.await.unwrap(), GoalOutcomeStatus::Succeeded);
+        });
+    }
+
+    #[test]
+    fn result_fallback_waits_fallback_delay_for_initial_result_when_retry_returns_none() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let (res_tx, res_rx) = oneshot::channel::<GoalOutcomeStatus>();
+            let (retry_called_tx, retry_called_rx) = oneshot::channel::<()>();
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(15, 250),
+                    async move { res_rx.await.unwrap() },
+                    &mut rx,
+                    move |_| {
+                        let _ = retry_called_tx.send(());
+                        None
+                    },
+                    |_| GoalOutcomeStatus::Succeeded,
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Succeeded))
+                .unwrap();
+            // Wait deterministically until retry_result has been invoked and returned None.
+            retry_called_rx.await.unwrap();
+            let expected = GoalOutcomeStatus::DockingFailed {
+                error_code: 19,
+                msg: "late initial result after retry returned None".to_string(),
+            };
+            res_tx.send(expected.clone()).unwrap();
+
+            assert_eq!(handle.await.unwrap(), expected);
         });
     }
 }
