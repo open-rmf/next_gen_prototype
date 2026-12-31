@@ -1,20 +1,18 @@
 use crate::{
     agent::AmclPose,
     destination::DestinationGoalPublisher,
-    inner_navigation_client::{
-        CancelInnerForAgent, InnerNavigationClient, InnerNavigationFeedback,
-        InnerNavigationServices,
-    },
+    inner_navigation_client::{CancelInnerForAgent, InnerNavigationClient},
     safe_zone::{
-        build_progress_status, update_incremental_target, CurrentSafeZone, LatestProgress,
-        ProgressPublisher, ProgressTracker, SafeZoneSubscription,
+        build_progress_status, LatestProgress, ProgressPublisher, ProgressTracker,
+        SafeZoneSubscription,
     },
+    state::{ActiveNavRequest, AgentNavState},
     Nav2Agent,
 };
 use bevy::prelude::*;
 use bevy_ros2::{RclrsNode, RosActionServer, RosPublisher};
 use crossbeam::channel::{unbounded, Receiver, Sender};
-use crossflow::{prelude::*, service::Service};
+use crossflow::prelude::*;
 use rclrs::*;
 use ros_env::{
     geometry_msgs::msg::PoseStamped,
@@ -25,9 +23,8 @@ use ros_env::{
     },
     unique_identifier_msgs::msg::UUID as RosUuid,
 };
-use std::collections::HashSet;
 use std::sync::Arc;
-use tokio::sync::mpsc::{error::SendError, unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{error::SendError, unbounded_channel, UnboundedReceiver};
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
@@ -40,25 +37,8 @@ pub enum NavigationActionUpdate {
 #[derive(Component)]
 pub struct NavigateToPoseServer {
     pub action_server: Arc<RosActionServer<NavigateToPose>>,
-    pub request_receiver: Receiver<CurrentNavigationRequest>,
-    pub request_sender: Sender<CurrentNavigationRequest>,
-}
-
-#[derive(Component, Clone, Debug, Default)]
-pub struct CancelledNavigationSessions {
-    // Store the raw 16-byte UUID array (`[u8; 16]`), which always implements `Eq + Hash`
-    // even if generated `RosUuid` (`unique_identifier_msgs::msg::UUID`) does not derive `Hash`.
-    sessions: HashSet<[u8; 16]>,
-}
-
-impl CancelledNavigationSessions {
-    pub fn insert(&mut self, session: RosUuid) {
-        self.sessions.insert(session.uuid);
-    }
-
-    pub fn contains(&self, session: &RosUuid) -> bool {
-        self.sessions.contains(&session.uuid)
-    }
+    pub request_receiver: Receiver<ActiveNavRequest>,
+    pub request_sender: Sender<ActiveNavRequest>,
 }
 
 #[derive(Default)]
@@ -66,21 +46,7 @@ pub struct NavigationServerPlugin {}
 
 impl Plugin for NavigationServerPlugin {
     fn build(&self, app: &mut App) {
-        // TODO(@xiyuoh) have a systematic approach to setting schedules for systems
-        app.add_systems(
-            PreUpdate,
-            (
-                handle_navigation_cancellations.before(update_incremental_target),
-                request_publish_feedback_service.after(update_incremental_target),
-            ),
-        )
-        .add_systems(PostUpdate, cleanup_navigation)
-        .add_event::<NavigationCompleted>()
-        .add_observer(create_navigation_server)
-        .add_observer(on_inner_navigation_feedback);
-
-        let navigation_services = NavigationServices::from_app(app);
-        app.insert_resource(navigation_services);
+        app.add_observer(create_navigation_server);
     }
 }
 
@@ -97,29 +63,27 @@ fn create_navigation_server(
     else {
         return;
     };
-    let (tx, rx) = unbounded::<CurrentNavigationRequest>();
+    let (tx, rx) = unbounded::<ActiveNavRequest>();
     let (tx_for_closure, publisher_for_closure) =
         (tx.clone(), destination_publisher.publisher.clone());
     let action_name = agent_name + "/navigate_to_pose";
-    // Set up action server for incoming navigation goals
+
     let action_server = RosActionServer::<NavigateToPose>::new(&node, action_name, move |handle| {
         let (feedback_sender, feedback_receiver) = unbounded_channel::<NavigationActionUpdate>();
         let (cancel_sender, cancel_receiver) = unbounded_channel::<CancelInnerForAgent>();
         let pose = &handle.goal().pose;
         info!("Received a new NavigationRequest to {:?}!", pose);
 
-        // Throw sender into workflow
-        let nav_request = NavigationRequest::new(agent_entity.clone(), pose.clone());
+        let nav_request = NavigationRequest::new(agent_entity, pose.clone());
         let session = nav_request.plan_id.destination_session.clone();
-        let _ = tx_for_closure.send(CurrentNavigationRequest {
-            request: nav_request,
-            superseded_sessions: Vec::new(),
+        let _ = tx_for_closure.send(ActiveNavRequest::new(
+            nav_request,
             feedback_sender,
             cancel_receiver,
-        });
+        ));
         let send_cancel = move || {
             cancel_sender.send(CancelInnerForAgent {
-                agent: agent_entity.clone(),
+                agent: agent_entity,
             })
         };
 
@@ -132,186 +96,271 @@ fn create_navigation_server(
         )
     });
 
-    commands.entity(agent_entity).insert((
-        NavigateToPoseServer {
-            action_server: Arc::new(action_server),
-            request_receiver: rx,
-            request_sender: tx,
-        },
-        CancelledNavigationSessions::default(),
-    ));
+    commands.entity(agent_entity).insert(NavigateToPoseServer {
+        action_server: Arc::new(action_server),
+        request_receiver: rx,
+        request_sender: tx,
+    });
 }
 
-fn handle_navigation_cancellations(
-    mut commands: Commands,
-    mut current_nav_requests: Query<(Entity, &mut CurrentNavigationRequest)>,
-    mut cancelled_sessions: Query<&mut CancelledNavigationSessions>,
-    inner_nav_services: Res<InnerNavigationServices>,
-) {
-    for (agent, mut current_nav_request) in current_nav_requests.iter_mut() {
-        if let Ok(cancel) = current_nav_request.cancel_receiver.try_recv() {
+/// Processes client cancellations and incoming outer `NavigateToPose` requests
+/// for a single agent, returning `true` if `InnerNavigationServices::cancel_agent`
+/// should be dispatched.
+fn process_agent_nav_requests(
+    entity: Entity,
+    nav_state: &mut AgentNavState,
+    request_receiver: Option<&Receiver<ActiveNavRequest>>,
+    mut progress_tracker: Option<&mut ProgressTracker>,
+    progress_pub: Option<&ProgressPublisher>,
+    mut latest_progress: Option<&mut LatestProgress>,
+    amcl_pose: Option<&AmclPose>,
+    agent_pose: Option<&AgentPose>,
+    agent: &Nav2Agent,
+) -> bool {
+    let mut should_dispatch_cancel = false;
+
+    // 1. Poll cancellation on any active outer request (single cancellation site)
+    if let Some(cancelled_plan_id) = nav_state.poll_client_cancellation() {
+        info!(
+            "[{:?}] Client cancelled NavigationRequest {:?}, cancelling inner navigation",
+            entity.index(),
+            cancelled_plan_id
+        );
+        publish_idle_progress_on_cancel(
+            agent,
+            amcl_pose,
+            agent_pose,
+            progress_pub,
+            latest_progress.as_deref_mut(),
+            progress_tracker.as_deref_mut(),
+        );
+        should_dispatch_cancel = true;
+    }
+
+    // 2. Drain incoming outer NavigateToPose requests (keep latest)
+    let Some(receiver) = request_receiver else {
+        return should_dispatch_cancel;
+    };
+
+    let mut latest_request: Option<ActiveNavRequest> = None;
+    while let Ok(request) = receiver.try_recv() {
+        if let Some(prev) = latest_request.replace(request) {
             info!(
-                "[{:?}] Client cancelled NavigationRequest {:?}, cancelling inner navigation",
-                agent.index(),
-                current_nav_request.plan_id()
+                "[{:?}] Cancelling queued NavigationRequest {:?} superseded by newer request",
+                prev.request.agent.index(),
+                prev.plan_id()
             );
-            if let Ok(mut cancelled) = cancelled_sessions.get_mut(agent) {
-                for session in current_nav_request.superseded_sessions() {
-                    cancelled.insert(session.clone());
-                }
-                cancelled.insert(current_nav_request.session().clone());
+            nav_state.record_inactive_session(prev.session());
+            prev.cancel();
+        }
+    }
+
+    let Some(new_request) = latest_request else {
+        return should_dispatch_cancel;
+    };
+
+    let should_cancel_inner = nav_state.accept_new_request(new_request);
+
+    // If the newly accepted request was already cancelled before we processed it,
+    // immediately transition back to Idle, clear progress/holds, and cancel inner navigation.
+    if let Some(cancelled_plan_id) = nav_state.poll_client_cancellation() {
+        info!(
+            "[{:?}] Newly queued NavigationRequest {:?} already cancelled",
+            entity.index(),
+            cancelled_plan_id
+        );
+        publish_idle_progress_on_cancel(
+            agent,
+            amcl_pose,
+            agent_pose,
+            progress_pub,
+            latest_progress,
+            progress_tracker,
+        );
+        return true;
+    }
+
+    should_dispatch_cancel || should_cancel_inner
+}
+
+/// Crossflow tick step: processes client cancellations and incoming outer
+/// `NavigateToPose` requests in a single deterministic pass.
+pub(crate) fn process_nav_requests_and_cancellations_service(
+    _: Blocking<()>,
+    mut agents: Query<(
+        Entity,
+        &mut AgentNavState,
+        Option<&NavigateToPoseServer>,
+        Option<&InnerNavigationClient>,
+        Option<&mut ProgressTracker>,
+        Option<&ProgressPublisher>,
+        Option<&mut LatestProgress>,
+        Option<&AmclPose>,
+        Option<&AgentPose>,
+        &Nav2Agent,
+    )>,
+) {
+    for (
+        entity,
+        mut nav_state,
+        server,
+        inner_nav_client,
+        progress_tracker,
+        progress_pub,
+        latest_progress,
+        amcl_pose,
+        agent_pose,
+        agent,
+    ) in agents.iter_mut()
+    {
+        let should_cancel = process_agent_nav_requests(
+            entity,
+            &mut nav_state,
+            server.map(|s| &s.request_receiver),
+            progress_tracker.map(Mut::into_inner),
+            progress_pub,
+            latest_progress.map(Mut::into_inner),
+            amcl_pose,
+            agent_pose,
+            agent,
+        );
+        if should_cancel {
+            if let Some(client) = inner_nav_client {
+                client.cancel();
             }
-            let _ = commands
-                .request(cancel.agent, inner_nav_services.cancel_agent.clone())
-                .detach();
-            commands.entity(agent).remove::<CurrentNavigationRequest>();
         }
     }
 }
 
-fn request_publish_feedback_service(
-    mut commands: Commands,
-    mut navigation_servers: Query<&NavigateToPoseServer>,
-    current_nav_requests: Query<&CurrentNavigationRequest>,
-    current_safe_zones: Query<&CurrentSafeZone>,
-    mut cancelled_sessions: Query<&mut CancelledNavigationSessions>,
-    inner_nav_services: Res<InnerNavigationServices>,
-    navigation_services: Res<NavigationServices>,
+/// Returns `true` when the outer completion gates are satisfied:
+/// 1. `nav_state.is_ready_to_complete()` (the active session's inner goal finished), and
+/// 2. the robot's current pose is within the outer request's destination threshold.
+fn should_complete_navigation(nav_state: &AgentNavState, agent_pose: Option<&AgentPose>) -> bool {
+    nav_state.is_ready_to_complete()
+        && agent_pose.is_some_and(|pose| {
+            nav_state
+                .active_request()
+                .is_some_and(|req| req.request.destination_reached(pose))
+        })
+}
+
+/// Crossflow tick step: detects outer `NavigateToPose` completion once the active
+/// session's inner goal has finished and the robot has reached the destination.
+pub(crate) fn reconcile_navigation_completion_service(
+    _: Blocking<()>,
+    mut agents: Query<(
+        Entity,
+        &Nav2Agent,
+        Option<&AgentPose>,
+        Option<&AmclPose>,
+        &mut AgentNavState,
+        Option<&SafeZoneSubscription>,
+        Option<&mut ProgressTracker>,
+        Option<&ProgressPublisher>,
+        Option<&mut LatestProgress>,
+    )>,
 ) {
-    for server in navigation_servers.iter_mut() {
-        let mut latest_request: Option<CurrentNavigationRequest> = None;
-        let mut queued_superseded_sessions: Vec<RosUuid> = Vec::new();
-        while let Ok(request) = server.request_receiver.try_recv() {
-            if let Some(prev) = latest_request.replace(request) {
-                info!(
-                    "[{:?}] Cancelling queued NavigationRequest {:?} superseded by newer request",
-                    prev.request.agent.index(),
-                    prev.plan_id()
+    for (
+        entity,
+        agent,
+        agent_pose,
+        amcl_pose,
+        mut nav_state,
+        safe_zone_sub,
+        mut progress_tracker,
+        progress_pub,
+        mut latest_progress,
+    ) in agents.iter_mut()
+    {
+        if !should_complete_navigation(&nav_state, agent_pose) {
+            continue;
+        }
+
+        info!(
+            "[{:?}] Destination reached, marking NavigationRequest as completed",
+            entity.index()
+        );
+
+        let completed_sz = nav_state.complete_active_request();
+
+        let pose = amcl_pose
+            .filter(|_| agent.localized)
+            .map(|p| PoseStamped {
+                header: p.0.header.clone(),
+                pose: p.0.pose.pose.clone(),
+            })
+            .or_else(|| agent_pose.map(|p| p.0.clone()))
+            .unwrap_or_default();
+
+        if let (Some(progress_pub), Some(latest_progress)) =
+            (progress_pub, latest_progress.as_deref_mut())
+        {
+            if let Some(safe_zone) = safe_zone_sub
+                .and_then(|sub| sub.subscriber.data_callback())
+                .or(completed_sz)
+            {
+                let target_wp = safe_zone.target_waypoint.first().copied().unwrap_or(0);
+                let prev_same_plan = latest_progress
+                    .0
+                    .as_ref()
+                    .filter(|p| p.plan_id == safe_zone.id.plan_id);
+                let reached_wp = prev_same_plan
+                    .map(|p| p.reached_waypoint.max(target_wp))
+                    .unwrap_or(target_wp);
+                let reached_prog = prev_same_plan
+                    .map(|p| p.progress.max(safe_zone.target_progress))
+                    .unwrap_or(safe_zone.target_progress);
+                let base_progress = Progress {
+                    progress: reached_prog,
+                    reached_waypoint: reached_wp,
+                    target_waypoint: target_wp,
+                    reached_keys: vec![],
+                    plan_id: safe_zone.id.plan_id.clone(),
+                    ..Default::default()
+                };
+                let final_progress = build_progress_status(
+                    pose,
+                    Progress::MODE_IDLE,
+                    Some(&base_progress),
+                    Some(&safe_zone.id),
                 );
-                queued_superseded_sessions.push(prev.session().clone());
-                prev.cancel();
+                let _ = progress_pub.publisher.publish(final_progress.clone());
+                latest_progress.0 = Some(final_progress);
             }
         }
 
-        let Some(mut request) = latest_request else {
-            continue;
-        };
-        for session in queued_superseded_sessions {
-            request.add_superseded_session(session);
+        if let Some(tracker) = progress_tracker.as_deref_mut() {
+            tracker.clear();
         }
-        let agent = request.request.agent;
-        let mut should_cancel_inner = false;
-
-        if let Ok(existing) = current_nav_requests.get(agent) {
-            info!(
-                "[{:?}] Cancelling active NavigationRequest {:?} superseded by new NavigationRequest {:?}",
-                agent.index(),
-                existing.plan_id(),
-                request.plan_id()
-            );
-            for session in existing.superseded_sessions() {
-                request.add_superseded_session(session.clone());
-            }
-            request.add_superseded_session(existing.session().clone());
-            existing.cancel();
-            should_cancel_inner = true;
-        }
-
-        if let Ok(current_sz) = current_safe_zones.get(agent) {
-            if let Some(sz) = current_sz.as_ref() {
-                if &sz.id.plan_id.destination_session != request.session() {
-                    request.add_superseded_session(sz.id.plan_id.destination_session.clone());
-                    should_cancel_inner = true;
-                }
-            }
-        }
-
-        if let Ok(mut cancelled) = cancelled_sessions.get_mut(agent) {
-            for session in request.superseded_sessions() {
-                cancelled.insert(session.clone());
-            }
-        }
-
-        if let Ok(cancel) = request.cancel_receiver.try_recv() {
-            if let Ok(mut cancelled) = cancelled_sessions.get_mut(agent) {
-                cancelled.insert(request.session().clone());
-            }
-            let _ = commands
-                .request(cancel.agent, inner_nav_services.cancel_agent.clone())
-                .detach();
-            commands.entity(agent).remove::<CurrentNavigationRequest>();
-            continue;
-        }
-
-        if should_cancel_inner {
-            let _ = commands
-                .request(agent, inner_nav_services.cancel_agent.clone())
-                .detach();
-        }
-
-        commands
-            .request(
-                request.request.clone(),
-                navigation_services.publish_feedback,
-            )
-            .detach();
-        commands.entity(agent).insert(request);
     }
 }
 
-#[derive(Resource)]
-pub struct NavigationServices {
-    publish_feedback: Service<NavigationRequest, (), ()>,
-}
+fn publish_idle_progress_on_cancel(
+    agent: &Nav2Agent,
+    amcl_pose: Option<&AmclPose>,
+    agent_pose: Option<&AgentPose>,
+    progress_pub: Option<&ProgressPublisher>,
+    latest_progress: Option<&mut LatestProgress>,
+    progress_tracker: Option<&mut ProgressTracker>,
+) {
+    let pose = amcl_pose
+        .filter(|_| agent.localized)
+        .map(|p| PoseStamped {
+            header: p.0.header.clone(),
+            pose: p.0.pose.pose.clone(),
+        })
+        .or_else(|| agent_pose.map(|p| p.0.clone()))
+        .unwrap_or_default();
 
-impl NavigationServices {
-    pub fn from_app(app: &mut App) -> Self {
-        let monitor_inner_navigation_clients_service =
-            app.spawn_continuous_service(Update, monitor_inner_navigation_clients);
-        let monitor_inner_navigation_feedback_service =
-            app.spawn_continuous_service(Update, monitor_inner_navigation_feedback);
-        let publish_navigation_feedback_service = app.spawn_service(publish_navigation_feedback);
+    if let (Some(progress_pub), Some(latest_progress)) = (progress_pub, latest_progress) {
+        let cancel_progress =
+            build_progress_status(pose, Progress::MODE_IDLE, latest_progress.0.as_ref(), None);
+        let _ = progress_pub.publisher.publish(cancel_progress.clone());
+        latest_progress.0 = Some(cancel_progress);
+    }
 
-        let publish_feedback = app.world_mut().spawn_workflow(|scope, builder| {
-            // Create nodes
-            let monitor_inner_navigation_clients =
-                builder.create_node(monitor_inner_navigation_clients_service);
-            let monitor_inner_navigation_feedback =
-                builder.create_node(monitor_inner_navigation_feedback_service);
-            let publish_navigation_feedback =
-                builder.create_node(publish_navigation_feedback_service);
-
-            let (fork_clone_input, fork_clone) = builder.create_fork_clone();
-
-            // Continuous service to manage incoming navigation requests and
-            // respond to orders when the entire nav is completed
-            builder.connect(scope.start, fork_clone_input);
-            let cloned = fork_clone.clone_output(builder);
-            builder.connect(cloned, monitor_inner_navigation_clients.input);
-
-            // Stream out inner navigation feedback buffer
-            let cloned = fork_clone.clone_output(builder);
-            builder.connect(cloned, monitor_inner_navigation_feedback.input);
-            let feedback_buffer =
-                builder.create_buffer::<InnerNavigationFeedback>(BufferSettings::keep_last(10));
-            builder.connect(
-                monitor_inner_navigation_feedback.streams,
-                feedback_buffer.input_slot(),
-            );
-
-            // Publish feedback
-            let access = builder
-                .create_buffer_access::<NavigationRequest, Buffer<InnerNavigationFeedback>>(
-                    feedback_buffer,
-                );
-            builder.connect(monitor_inner_navigation_clients.streams, access.input);
-            builder.connect(access.output, publish_navigation_feedback.input);
-
-            // Connect only monitor_inner_navigation_clients to terminate
-            builder.connect(monitor_inner_navigation_clients.output, scope.terminate);
-        });
-
-        Self { publish_feedback }
+    if let Some(tracker) = progress_tracker {
+        tracker.clear();
     }
 }
 
@@ -344,17 +393,14 @@ async fn nav_to_pose_action(
                 executing.publish_feedback(next);
             }
             Ok(Some(NavigationActionUpdate::Completed)) => {
-                // Navigation for this PlanId completed
                 debug!("NavigationRequest completed!");
                 return executing.succeeded_with(result);
             }
             Ok(Some(NavigationActionUpdate::Cancelled)) | Ok(None) => {
-                // Navigation for this PlanId was cancelled/preempted
                 debug!("NavigationRequest preempted/cancelled!");
                 return executing.begin_cancelling().cancelled_with(result);
             }
             Err(_) => {
-                // Cancellation requested
                 debug!("NavigationRequest cancelling!");
                 let cancelling = executing.begin_cancelling();
                 break cancelling;
@@ -376,7 +422,6 @@ fn pose_stamped_to_destination_goal(pose: &PoseStamped, session: RosUuid) -> Des
     let quat = Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32);
     let (yaw, _pitch, _roll) = quat.to_euler(EulerRot::ZXY);
 
-    // Consider this a single-point region
     let region = Region {
         points: vec![x, y],
         hint: Region::HINT_POINT,
@@ -392,7 +437,6 @@ fn pose_stamped_to_destination_goal(pose: &PoseStamped, session: RosUuid) -> Des
         orientations: vec![target_orientation],
     };
 
-    // Populate either regions or nodes, not both
     let constraints = DestinationConstraints {
         regions: vec![target_region],
         nodes: vec![],
@@ -449,60 +493,7 @@ impl NavigationRequest {
     pub fn destination_reached(&self, pose: &AgentPose) -> bool {
         let current_pos = &pose.pose().pose.position;
         let target_pos = &self.target.pose.position;
-        if dist((current_pos.x, current_pos.y), (target_pos.x, target_pos.y)) < self.threshold {
-            return true;
-        }
-        false
-    }
-}
-
-#[derive(Component)]
-pub struct CurrentNavigationRequest {
-    request: NavigationRequest,
-    superseded_sessions: Vec<RosUuid>,
-    feedback_sender: UnboundedSender<NavigationActionUpdate>,
-    cancel_receiver: UnboundedReceiver<CancelInnerForAgent>,
-}
-
-impl CurrentNavigationRequest {
-    pub fn plan_id(&self) -> &PlanId {
-        &self.request.plan_id
-    }
-
-    pub fn session(&self) -> &RosUuid {
-        &self.request.plan_id.destination_session
-    }
-
-    pub fn superseded_sessions(&self) -> &[RosUuid] {
-        &self.superseded_sessions
-    }
-
-    pub fn add_superseded_session(&mut self, session: RosUuid) {
-        if &session != self.session() && !self.superseded_sessions.contains(&session) {
-            self.superseded_sessions.push(session);
-        }
-    }
-
-    pub fn is_superseded_session(&self, session: &RosUuid) -> bool {
-        self.superseded_sessions.contains(session)
-    }
-
-    pub fn clear_superseded_sessions(&mut self) {
-        self.superseded_sessions.clear();
-    }
-
-    pub fn send_feedback(&self, feedback: NavigateToPose_Feedback) {
-        let _ = self
-            .feedback_sender
-            .send(NavigationActionUpdate::Feedback(feedback));
-    }
-
-    pub fn complete(&self) {
-        let _ = self.feedback_sender.send(NavigationActionUpdate::Completed);
-    }
-
-    pub fn cancel(&self) {
-        let _ = self.feedback_sender.send(NavigationActionUpdate::Cancelled);
+        dist((current_pos.x, current_pos.y), (target_pos.x, target_pos.y)) < self.threshold
     }
 }
 
@@ -528,250 +519,253 @@ impl AgentPose {
     }
 }
 
-#[derive(Event, Clone)]
-pub struct NavigationCompleted {
-    pub agent: Entity,
-    pub plan_id: PlanId,
-    pub cancelled: bool,
-}
-
-fn on_inner_navigation_feedback(
-    trigger: Trigger<InnerNavigationFeedback>,
-    mut inner_nav_feedback: EventWriter<InnerNavigationFeedback>,
-    inner_nav_clients: Query<&InnerNavigationClient>,
-) {
-    let event = trigger.event();
-    if let Ok(inner_nav_client) = inner_nav_clients.get(event.agent) {
-        if !inner_nav_client.matches_active_goal_id(&event.safe_zone_id) {
-            return;
-        }
-    }
-    inner_nav_feedback.write(event.clone());
-}
-
-/// This continuous service listens for InnerNavigationFeedback via events and
-/// re-publishes them as feedback for the external navigation action.
-fn monitor_inner_navigation_feedback(
-    srv: ContinuousService<NavigationRequest, (), StreamOf<InnerNavigationFeedback>>,
-    mut orders: ContinuousQuery<NavigationRequest, (), StreamOf<InnerNavigationFeedback>>,
-    mut inner_nav_feedback: EventReader<InnerNavigationFeedback>,
-) {
-    let Some(mut orders) = orders.get_mut(&srv.key) else {
-        return;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        inner_navigation_client::{InnerNavigationAction, InnerNavigationTarget},
+        safe_zone::{seq_to_stamp, PendingNavigationTarget},
+        state::AgentNavPhase,
     };
-    if orders.is_empty() {
-        return;
-    }
-
-    for feedback in inner_nav_feedback.read() {
-        orders.for_each(|order| {
-            if feedback.agent == order.request().agent {
-                order.streams().send(feedback.clone())
-            }
-        });
-    }
-}
-
-/// Monitors the state of the inner navigation clients to determine if a requested navigation
-/// goal is completed. It handles completion conditions (like reaching the destination) and
-/// propagates external cancellation requests downstream.
-fn monitor_inner_navigation_clients(
-    srv: ContinuousService<NavigationRequest, (), StreamOf<NavigationRequest>>,
-    mut orders: ContinuousQuery<NavigationRequest, (), StreamOf<NavigationRequest>>,
-    mut commands: Commands,
-    mut agents: Query<(
-        &InnerNavigationClient,
-        Option<&AgentPose>,
-        &mut CurrentNavigationRequest,
-    )>,
-    mut cancelled_sessions: Query<&mut CancelledNavigationSessions>,
-    inner_nav_services: Res<InnerNavigationServices>,
-    mut nav_completed: EventWriter<NavigationCompleted>,
-) {
-    let Some(mut orders) = orders.get_mut(&srv.key) else {
-        return;
+    use ros_env::{
+        nav2_msgs::msg::Costmap,
+        rmf_prototype_msgs::msg::{SafeZone, SafeZoneId},
     };
-    if orders.is_empty() {
-        return;
+    use std::time::Instant;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    fn make_uuid(byte: u8) -> RosUuid {
+        RosUuid { uuid: [byte; 16] }
     }
 
-    orders.for_each(|order| {
-        let request = order.request().clone();
-        order.streams().send(request.clone());
+    fn make_pose(x: f64, y: f64) -> PoseStamped {
+        let mut p = PoseStamped::default();
+        p.pose.position.x = x;
+        p.pose.position.y = y;
+        p.pose.orientation.w = 1.0;
+        p
+    }
 
-        let Ok((client, maybe_pose, mut current_nav_request)) = agents.get_mut(request.agent)
-        else {
-            order.respond(());
-            return;
+    fn make_active_request(
+        session_byte: u8,
+        x: f64,
+        y: f64,
+    ) -> (
+        ActiveNavRequest,
+        UnboundedReceiver<NavigationActionUpdate>,
+        UnboundedSender<CancelInnerForAgent>,
+    ) {
+        let mut req = NavigationRequest::new(Entity::PLACEHOLDER, make_pose(x, y));
+        req.plan_id.destination_session = make_uuid(session_byte);
+        let (fb_tx, fb_rx) = unbounded_channel();
+        let (cancel_tx, cancel_rx) = unbounded_channel();
+        (
+            ActiveNavRequest::new(req, fb_tx, cancel_rx),
+            fb_rx,
+            cancel_tx,
+        )
+    }
+
+    fn make_executing_state(
+        session_byte: u8,
+        x: f64,
+        y: f64,
+    ) -> (
+        AgentNavState,
+        UnboundedReceiver<NavigationActionUpdate>,
+        UnboundedSender<CancelInnerForAgent>,
+        SafeZoneId,
+    ) {
+        let mut state = AgentNavState::default();
+        let (req, fb_rx, cancel_tx) = make_active_request(session_byte, x, y);
+        state.accept_new_request(req);
+
+        let mut sz = SafeZone::default();
+        sz.id = SafeZoneId {
+            plan_id: PlanId {
+                destination_session: make_uuid(session_byte),
+                plan_version: 0,
+            },
+            safe_zone_version: 1,
         };
-
-        if current_nav_request.request.plan_id != request.plan_id {
-            order.respond(());
-            return;
-        }
-
-        // If reached destination, complete order
-        if let Some(pose) = maybe_pose {
-            if !client.has_active_goal() && request.destination_reached(pose) {
-                info!(
-                    "[{:?}] Destination reached, marking NavigationRequest as completed",
-                    request.agent.index()
-                );
-                nav_completed.write(NavigationCompleted {
-                    agent: request.agent,
-                    plan_id: request.plan_id.clone(),
-                    cancelled: false,
-                });
-                order.respond(());
-                return;
-            }
-        }
-
-        // If cancellation requested, request inner cancellation service and clean up
-        if let Ok(cancel) = current_nav_request.cancel_receiver.try_recv() {
-            info!(
-                "[{:?}] Client cancelled NavigationRequest, cancelling inner navigation",
-                request.agent.index()
-            );
-            if let Ok(mut cancelled) = cancelled_sessions.get_mut(request.agent) {
-                for session in current_nav_request.superseded_sessions() {
-                    cancelled.insert(session.clone());
-                }
-                cancelled.insert(current_nav_request.session().clone());
-            }
-            let _ = commands
-                .request(cancel.agent, inner_nav_services.cancel_agent.clone())
-                .detach();
-            commands
-                .entity(request.agent)
-                .remove::<CurrentNavigationRequest>();
-            order.respond(());
-            return;
-        }
-    });
-}
-
-/// Forwards the inner navigation feedback to the outer navigation request tracking channels.
-fn publish_navigation_feedback(
-    Blocking {
-        request: (_, key),
-        id,
-        ..
-    }: Blocking<(NavigationRequest, BufferKey<InnerNavigationFeedback>)>,
-    mut commands: Commands,
-    mut access: BufferAccessMut<InnerNavigationFeedback>,
-    current_nav_request: Query<&CurrentNavigationRequest>,
-) {
-    let Ok(feedback_vec) = access
-        .get_mut(id, &key)
-        .map(|mut res| res.drain(..).collect::<Vec<InnerNavigationFeedback>>())
-    else {
-        return;
-    };
-
-    for feedback in feedback_vec.iter() {
-        // Update AgentPose
-        commands
-            .entity(feedback.agent)
-            .insert(AgentPose(feedback.feedback.current_pose.clone()));
-
-        if let Ok(current_nav_request) = current_nav_request.get(feedback.agent) {
-            current_nav_request.send_feedback(feedback.feedback.clone());
-        }
+        let mut cm = Costmap::default();
+        cm.header.stamp = seq_to_stamp(1);
+        let pending = PendingNavigationTarget {
+            required_seq: 1,
+            target: InnerNavigationTarget::new(Entity::PLACEHOLDER, sz.id.clone(), x, y, 0.0),
+            target_xy_yaw: (x as f32, y as f32, 0.0),
+            costmap: cm,
+            last_published: Instant::now(),
+        };
+        let sz_id = sz.id.clone();
+        state.queue_safe_zone_target(sz, pending);
+        state.handshake.acked_seq = 1;
+        assert!(state.try_promote_pending_target().is_some());
+        (state, fb_rx, cancel_tx, sz_id)
     }
-}
 
-fn cleanup_navigation(
-    mut commands: Commands,
-    mut nav_completed: EventReader<NavigationCompleted>,
-    current_nav_requests: Query<&CurrentNavigationRequest>,
-    mut safe_zones: Query<(
-        &Nav2Agent,
-        &SafeZoneSubscription,
-        &mut CurrentSafeZone,
-        &mut ProgressTracker,
-        &ProgressPublisher,
-        &mut LatestProgress,
-        Option<&AmclPose>,
-        Option<&AgentPose>,
-    )>,
-) {
-    for event in nav_completed.read() {
-        if let Ok(req) = current_nav_requests.get(event.agent) {
-            if req.request.agent == event.agent && req.request.plan_id == event.plan_id {
-                if event.cancelled {
-                    req.cancel();
-                } else {
-                    req.complete();
-                }
-                if let Ok((
-                    agent,
-                    safe_zone_sub,
-                    mut current_safe_zone,
-                    mut progress_tracker,
-                    progress_pub,
-                    mut latest_progress,
-                    amcl_pose,
-                    agent_pose,
-                )) = safe_zones.get_mut(event.agent)
-                {
-                    let pose = amcl_pose
-                        .filter(|_| agent.localized)
-                        .map(|p| PoseStamped {
-                            header: p.0.header.clone(),
-                            pose: p.0.pose.pose.clone(),
-                        })
-                        .or_else(|| agent_pose.map(|p| p.0.clone()))
-                        .unwrap_or_default();
-                    if event.cancelled {
-                        let cancel_progress = build_progress_status(
-                            pose,
-                            Progress::MODE_IDLE,
-                            latest_progress.0.as_ref(),
-                            None,
-                        );
-                        let _ = progress_pub.publisher.publish(cancel_progress.clone());
-                        latest_progress.0 = Some(cancel_progress);
-                    } else if let Some(safe_zone) = safe_zone_sub
-                        .subscriber
-                        .data_callback()
-                        .or_else(|| current_safe_zone.0.clone())
-                    {
-                        let target_wp = safe_zone.target_waypoint.first().copied().unwrap_or(0);
-                        let prev_same_plan = latest_progress
-                            .0
-                            .as_ref()
-                            .filter(|p| p.plan_id == safe_zone.id.plan_id);
-                        let reached_wp = prev_same_plan
-                            .map(|p| p.reached_waypoint.max(target_wp))
-                            .unwrap_or(target_wp);
-                        let reached_prog = prev_same_plan
-                            .map(|p| p.progress.max(safe_zone.target_progress))
-                            .unwrap_or(safe_zone.target_progress);
-                        let base_progress = Progress {
-                            progress: reached_prog,
-                            reached_waypoint: reached_wp,
-                            target_waypoint: target_wp,
-                            reached_keys: vec![],
-                            plan_id: safe_zone.id.plan_id.clone(),
-                            ..Default::default()
-                        };
-                        let final_progress = build_progress_status(
-                            pose,
-                            Progress::MODE_IDLE,
-                            Some(&base_progress),
-                            Some(&safe_zone.id),
-                        );
-                        let _ = progress_pub.publisher.publish(final_progress.clone());
-                        latest_progress.0 = Some(final_progress);
-                    }
-                    progress_tracker.clear();
-                    current_safe_zone.clear();
-                }
-                commands
-                    .entity(event.agent)
-                    .remove::<CurrentNavigationRequest>();
-            }
-        }
+    #[test]
+    fn queued_request_already_cancelled_transitions_to_idle_clears_tracker_and_triggers_cancel() {
+        let (tx, rx) = unbounded::<ActiveNavRequest>();
+        let (req, _fb_rx, cancel_tx) = make_active_request(1, 5.0, 5.0);
+        let _ = cancel_tx.send(CancelInnerForAgent {
+            agent: Entity::PLACEHOLDER,
+        });
+        tx.send(req).unwrap();
+
+        let mut nav_state = AgentNavState::default();
+        let mut tracker = ProgressTracker::default();
+        tracker.active_action = InnerNavigationAction::DockRobot {
+            navigate_to_staging_pose: false,
+        };
+        assert!(tracker.is_holding_at_pre_waypoint());
+
+        let agent = Nav2Agent::new("robot0".to_string());
+        let should_cancel = process_agent_nav_requests(
+            Entity::PLACEHOLDER,
+            &mut nav_state,
+            Some(&rx),
+            Some(&mut tracker),
+            None,
+            None,
+            None,
+            None,
+            &agent,
+        );
+
+        assert!(should_cancel);
+        assert!(matches!(nav_state.phase, AgentNavPhase::Idle));
+        assert!(nav_state.is_session_inactive(&make_uuid(1)));
+        assert!(
+            !tracker.is_holding_at_pre_waypoint(),
+            "tracker must be cleared when a queued-then-cancelled request is drained"
+        );
+    }
+
+    #[test]
+    fn multiple_queued_requests_in_same_tick_cancel_earlier_and_accept_latest() {
+        let (tx, rx) = unbounded::<ActiveNavRequest>();
+        let (req1, mut fb1, _c1) = make_active_request(1, 1.0, 0.0);
+        let (req2, mut fb2, _c2) = make_active_request(2, 2.0, 0.0);
+        let (req3, mut fb3, _c3) = make_active_request(3, 3.0, 0.0);
+        tx.send(req1).unwrap();
+        tx.send(req2).unwrap();
+        tx.send(req3).unwrap();
+
+        let mut nav_state = AgentNavState::default();
+        let agent = Nav2Agent::new("robot0".to_string());
+        let should_cancel = process_agent_nav_requests(
+            Entity::PLACEHOLDER,
+            &mut nav_state,
+            Some(&rx),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &agent,
+        );
+
+        assert!(!should_cancel);
+        assert!(matches!(
+            fb1.try_recv(),
+            Ok(NavigationActionUpdate::Cancelled)
+        ));
+        assert!(matches!(
+            fb2.try_recv(),
+            Ok(NavigationActionUpdate::Cancelled)
+        ));
+        assert!(fb3.try_recv().is_err());
+        assert!(nav_state.is_session_inactive(&make_uuid(1)));
+        assert!(nav_state.is_session_inactive(&make_uuid(2)));
+        assert_eq!(nav_state.active_request().unwrap().session(), &make_uuid(3));
+    }
+
+    #[test]
+    fn outer_cancel_during_docking_hold_clears_tracker_and_triggers_cancel() {
+        let (mut nav_state, _fb_rx, cancel_tx, _sz_id) = make_executing_state(1, 5.0, 5.0);
+        let mut tracker = ProgressTracker::default();
+        tracker.active_action = InnerNavigationAction::DockRobot {
+            navigate_to_staging_pose: true,
+        };
+        assert!(tracker.is_holding_at_pre_waypoint());
+
+        let _ = cancel_tx.send(CancelInnerForAgent {
+            agent: Entity::PLACEHOLDER,
+        });
+        let agent = Nav2Agent::new("robot0".to_string());
+        let should_cancel = process_agent_nav_requests(
+            Entity::PLACEHOLDER,
+            &mut nav_state,
+            None,
+            Some(&mut tracker),
+            None,
+            None,
+            None,
+            None,
+            &agent,
+        );
+
+        assert!(should_cancel);
+        assert!(matches!(nav_state.phase, AgentNavPhase::Idle));
+        assert!(nav_state.is_session_inactive(&make_uuid(1)));
+        assert!(!tracker.is_holding_at_pre_waypoint());
+        assert_eq!(tracker.execution_mode(false), Progress::MODE_IDLE);
+    }
+
+    #[test]
+    fn outer_cancel_and_inner_succeeded_on_same_tick_cancels_without_completing() {
+        let (mut nav_state, mut fb_rx, cancel_tx, sz_id) = make_executing_state(1, 5.0, 5.0);
+        // Inner goal succeeded right before the tick, and outer cancel is also queued.
+        nav_state.mark_inner_goal_completed(&sz_id);
+        assert!(nav_state.is_ready_to_complete());
+        let _ = cancel_tx.send(CancelInnerForAgent {
+            agent: Entity::PLACEHOLDER,
+        });
+
+        let agent = Nav2Agent::new("robot0".to_string());
+        let should_cancel = process_agent_nav_requests(
+            Entity::PLACEHOLDER,
+            &mut nav_state,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&AgentPose(make_pose(5.0, 5.0))),
+            &agent,
+        );
+
+        assert!(should_cancel);
+        assert!(matches!(nav_state.phase, AgentNavPhase::Idle));
+        // Completion step (step 5) now sees !is_ready_to_complete() and cannot send Completed.
+        assert!(!nav_state.is_ready_to_complete());
+        assert!(nav_state.complete_active_request().is_none());
+        assert!(fb_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn should_complete_navigation_requires_completion_and_pose_threshold() {
+        let (mut nav_state, _fb_rx, _cancel_tx, sz_id) = make_executing_state(1, 5.0, 5.0);
+        let at_goal = AgentPose(make_pose(5.0, 5.0));
+        let far_from_goal = AgentPose(make_pose(0.0, 0.0));
+
+        // 1. Inner goal still in flight -> false even when at goal pose
+        assert!(nav_state.has_active_inner_goal());
+        assert!(!should_complete_navigation(&nav_state, Some(&at_goal)));
+
+        // Mark inner goal completed.
+        nav_state.mark_inner_goal_completed(&sz_id);
+        assert!(!nav_state.has_active_inner_goal());
+
+        // 2. Missing pose -> false
+        assert!(!should_complete_navigation(&nav_state, None));
+        // 3. Pose outside threshold -> false
+        assert!(!should_complete_navigation(
+            &nav_state,
+            Some(&far_from_goal)
+        ));
+        // 4. Both gates satisfied -> true
+        assert!(should_complete_navigation(&nav_state, Some(&at_goal)));
     }
 }

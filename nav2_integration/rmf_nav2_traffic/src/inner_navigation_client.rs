@@ -1,16 +1,18 @@
 use crate::{
     agent::AmclPose,
-    navigation_server::{AgentPose, CancelledNavigationSessions, CurrentNavigationRequest},
+    navigation_server::AgentPose,
     safe_zone::{
-        build_progress_status, CurrentSafeZone, LatestProgress, PlanErrorPublisher,
-        ProgressPublisher, ProgressTracker,
+        build_progress_status, LatestProgress, PlanErrorPublisher, ProgressPublisher,
+        ProgressTracker,
     },
+    state::AgentNavState,
     Nav2Agent,
 };
 use bevy::prelude::*;
 use bevy_ros2::{RclrsExecutorCommands, RclrsNode, RosActionClient};
-use crossflow::{prelude::*, service::Service};
-use futures::{FutureExt, StreamExt};
+use crossbeam::channel::{unbounded, Receiver, Sender};
+use crossflow::prelude::Blocking;
+use futures::{FutureExt, Stream, StreamExt};
 use nalgebra::UnitQuaternion;
 use rclrs::*;
 use ros_env::{
@@ -25,25 +27,82 @@ use ros_env::{
 };
 use std::{
     future::Future,
+    ops::DerefMut,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+const MAX_TARGET_POSE_RETRIES: u8 = 3;
+const INNER_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const SEND_GOAL_RECOVERY_GRACE_DELAY: Duration = Duration::from_millis(200);
+const RESULT_AFTER_TERMINAL_STATUS_RETRY_DELAY: Duration = Duration::from_secs(1);
+const RESULT_AFTER_TERMINAL_STATUS_FALLBACK_DELAY: Duration = Duration::from_secs(2);
+
+struct TimeoutWakeGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for TimeoutWakeGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cvar.notify_one();
+    }
+}
+
+/// Executor-agnostic timeout wrapper (safe on both `rclrs::BasicExecutor` and `tokio::runtime`).
+///
+/// Uses a `Condvar`-cancellable timer thread with a `Drop` guard so both fast
+/// completions and dropped futures wake and exit the timer thread immediately.
+async fn with_timeout<F, T>(duration: Duration, fut: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let _wake_guard = TimeoutWakeGuard(Arc::clone(&done));
+    let done_timer = Arc::clone(&done);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+    std::thread::spawn(move || {
+        let (lock, cvar) = &*done_timer;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, duration, |&mut finished| !finished)
+            .unwrap_or_else(|e| e.into_inner());
+        if !*guard {
+            let _ = tx.send(());
+        }
+    });
+
+    tokio::select! {
+        biased;
+        val = fut => Some(val),
+        _ = rx => None,
+    }
+}
 
 /// Action-agnostic cancellation strategy for any active ROS 2 inner goal handle.
-///
-/// Implementing this trait for `GoalClient<A>` decouples `ActiveInnerGoal` and
-/// the core traffic manager from concrete action types (such as `NavigateToPose`,
-/// `DockRobot`, `UndockRobot`, etc.).
 pub trait NavActionStrategy: Send + Sync {
-    fn is_cancellation_accepted<'a>(&'a self) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+    fn cancel_and_wait<'a>(&'a self) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 }
 
 impl<A: ActionIDL> NavActionStrategy for GoalClient<A> {
-    fn is_cancellation_accepted<'a>(&'a self) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+    fn cancel_and_wait<'a>(&'a self) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let accepted = self.cancellation.cancel().await.is_accepted();
             if accepted {
-                let _ = self.result.clone().await;
+                let result_fut = self.result.clone();
+                let status_fut = wait_for_terminal_status(self.status.clone());
+                tokio::select! {
+                    biased;
+                    _ = result_fut => {}
+                    maybe_status = status_fut => {
+                        if maybe_status.is_none() {
+                            let _ = self.result.clone().await;
+                        }
+                    }
+                }
             }
             accepted
         })
@@ -74,6 +133,7 @@ pub struct InnerNavigationTarget {
     pub y: f64,
     pub yaw: f64,
     pub action: InnerNavigationAction,
+    pub retry_count: u8,
 }
 
 impl InnerNavigationTarget {
@@ -85,6 +145,7 @@ impl InnerNavigationTarget {
             y,
             yaw,
             action: InnerNavigationAction::NavigateToPose,
+            retry_count: 0,
         }
     }
 
@@ -103,96 +164,7 @@ impl InnerNavigationTarget {
             y,
             yaw,
             action,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct ActiveInnerGoal {
-    pub seq: u64,
-    pub safe_zone_id: SafeZoneId,
-    pub action: InnerNavigationAction,
-    pub superseded: bool,
-    pub goal_client: Option<Arc<dyn NavActionStrategy>>,
-}
-
-impl ActiveInnerGoal {
-    pub fn id(&self) -> &SafeZoneId {
-        &self.safe_zone_id
-    }
-
-    pub fn is_superseded(&self) -> bool {
-        self.superseded
-    }
-
-    pub fn mark_superseded(&mut self) {
-        self.superseded = true;
-    }
-}
-
-#[derive(Default)]
-pub struct AgentGoalState {
-    pub next_seq: u64,
-    pub cancelled_up_to_seq: u64,
-    pub last_action: Option<InnerNavigationAction>,
-    pub active_goal: Option<ActiveInnerGoal>,
-}
-
-#[derive(Component, Clone)]
-pub struct InnerNavigationClient {
-    pub action_client: Arc<RosActionClient<NavigateToPose>>,
-    pub dock_client: Arc<RosActionClient<DockRobot>>,
-    pub undock_client: Arc<RosActionClient<UndockRobot>>,
-    pub state: Arc<Mutex<AgentGoalState>>,
-}
-
-impl InnerNavigationClient {
-    pub fn new(
-        action_client: Arc<RosActionClient<NavigateToPose>>,
-        dock_client: Arc<RosActionClient<DockRobot>>,
-        undock_client: Arc<RosActionClient<UndockRobot>>,
-    ) -> Self {
-        Self {
-            action_client,
-            dock_client,
-            undock_client,
-            state: Arc::new(Mutex::new(AgentGoalState::default())),
-        }
-    }
-
-    pub fn has_active_goal(&self) -> bool {
-        self.state
-            .lock()
-            .map(|s| s.active_goal.is_some())
-            .unwrap_or(false)
-    }
-
-    pub fn active_safe_zone_id(&self) -> Option<SafeZoneId> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|s| s.active_goal.as_ref().map(|g| g.safe_zone_id.clone()))
-    }
-
-    pub fn matches_active_goal_id(&self, id: &SafeZoneId) -> bool {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|s| s.active_goal.as_ref().map(|g| &g.safe_zone_id == id))
-            .unwrap_or(true)
-    }
-
-    pub fn mark_active_goal_superseded(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(active) = state.active_goal.as_mut() {
-                active.superseded = true;
-            }
-        }
-    }
-
-    pub fn reset_goal(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.active_goal = None;
+            retry_count: 0,
         }
     }
 }
@@ -200,28 +172,6 @@ impl InnerNavigationClient {
 #[derive(Clone, Debug, Event)]
 pub struct CancelInnerForAgent {
     pub agent: Entity,
-}
-
-#[derive(Clone, Debug, Component)]
-pub struct CancellingInnerNavigation {
-    pub success: bool,
-}
-
-#[derive(Clone, Event)]
-pub struct InnerNavigationFeedback {
-    pub agent: Entity,
-    pub safe_zone_id: SafeZoneId,
-    pub feedback: NavigateToPose_Feedback,
-}
-
-impl InnerNavigationFeedback {
-    pub fn new(agent: Entity, safe_zone_id: SafeZoneId, feedback: NavigateToPose_Feedback) -> Self {
-        Self {
-            agent,
-            safe_zone_id,
-            feedback,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,292 +183,641 @@ pub enum GoalOutcomeStatus {
     UndockingFailed { error_code: u16, msg: String },
 }
 
+/// Commands sent from Bevy's deterministic tick pipeline to an agent's serialized
+/// inner-navigation actor.
+#[derive(Clone, Debug)]
+pub enum InnerNavCommand {
+    Dispatch(InnerNavigationTarget),
+    Cancel,
+}
+
+/// Events emitted by an agent's serialized inner-navigation actor back to Bevy.
 #[derive(Clone)]
-pub struct GoalExecutionOutcome {
-    pub seq: u64,
-    pub target: InnerNavigationTarget,
-    pub status: GoalOutcomeStatus,
+pub enum InnerNavEvent {
+    Feedback {
+        safe_zone_id: SafeZoneId,
+        feedback: NavigateToPose_Feedback,
+    },
+    Finished {
+        target: InnerNavigationTarget,
+        status: GoalOutcomeStatus,
+        /// `true` when this cancellation was requested by us (explicit `Cancel` or
+        /// preemption); `false` when inner Nav2 terminated or cancelled the goal on its own.
+        requested_by_us: bool,
+    },
 }
 
-#[derive(Resource, Clone)]
-pub struct InnerNavigationServices {
-    pub dispatch_target: Service<InnerNavigationTarget, ()>,
-    pub cancel_agent: Service<Entity, ()>,
+/// Per-agent handle to its single serialized inner-navigation actor.
+///
+/// All inner Nav2 RPCs (`NavigateToPose`, `DockRobot`, `UndockRobot`) for a robot
+/// are serialized inside that robot's actor task, eliminating concurrent goal
+/// dispatches, handle-registration races, and `cancel_all_goals()` TOCTOU windows.
+#[derive(Component, Clone)]
+pub struct InnerNavigationClient {
+    cmd_tx: UnboundedSender<InnerNavCommand>,
+    event_rx: Receiver<InnerNavEvent>,
 }
 
-impl InnerNavigationServices {
-    pub fn from_app(app: &mut App) -> Self {
-        let preempt_and_prepare_service = app.spawn_service(preempt_and_prepare_goal);
-        let execute_dock_service = app.spawn_service(execute_dock_robot);
-        let execute_undock_service = app.spawn_service(execute_undock_robot);
-        let execute_nav_service = app.spawn_service(execute_navigate_to_pose);
-        let reconcile_outcome_service = app.spawn_service(reconcile_goal_outcome);
+impl InnerNavigationClient {
+    pub fn from_channels(
+        cmd_tx: UnboundedSender<InnerNavCommand>,
+        event_rx: Receiver<InnerNavEvent>,
+    ) -> Self {
+        Self { cmd_tx, event_rx }
+    }
 
-        // One-shot branching Crossflow workflow:
-        //   preempt_and_prepare_goal
-        //     ├── [Dock]     -> execute_dock_robot     ──┐
-        //     ├── [Undock]   -> execute_undock_robot   ──┼──> reconcile_goal_outcome
-        //     └── [Navigate] -> execute_navigate_to_pose ┘
-        let dispatch_target = app.world_mut().spawn_io_workflow(|scope, builder| {
-            let reconcile = builder.create_node(reconcile_outcome_service);
-
-            builder
-                .chain(scope.start)
-                .then(preempt_and_prepare_service)
-                .dispose_on_none()
-                .fork_result(
-                    |dock_chain| {
-                        dock_chain
-                            .then(execute_dock_service)
-                            .connect(reconcile.input);
-                    },
-                    |rest_chain| {
-                        rest_chain.fork_result(
-                            |undock_chain| {
-                                undock_chain
-                                    .then(execute_undock_service)
-                                    .connect(reconcile.input);
-                            },
-                            |nav_chain| {
-                                nav_chain.then(execute_nav_service).connect(reconcile.input);
-                            },
-                        );
-                    },
-                );
-
-            builder.chain(reconcile.output).connect(scope.terminate);
-        });
-
-        let prepare_cancel_service = app.spawn_service(prepare_external_cancellation);
-        let execute_cancel_service = app.spawn_service(execute_external_cancellation);
-        let finish_cancel_service = app.spawn_service(finish_external_cancellation);
-
-        let cancel_agent = app.world_mut().spawn_io_workflow(|scope, builder| {
-            builder
-                .chain(scope.start)
-                .then(prepare_cancel_service)
-                .dispose_on_none()
-                .then(execute_cancel_service)
-                .then(finish_cancel_service)
-                .connect(scope.terminate);
-        });
-
-        Self {
-            dispatch_target,
-            cancel_agent,
+    pub fn dispatch(&self, target: InnerNavigationTarget) {
+        if self.cmd_tx.send(InnerNavCommand::Dispatch(target)).is_err() {
+            error!("Inner navigation actor channel closed; failed to send Dispatch command.");
         }
+    }
+
+    pub fn cancel(&self) {
+        if self.cmd_tx.send(InnerNavCommand::Cancel).is_err() {
+            error!("Inner navigation actor channel closed; failed to send Cancel command.");
+        }
+    }
+
+    pub fn try_recv_event(&self) -> Option<InnerNavEvent> {
+        self.event_rx.try_recv().ok()
     }
 }
 
 #[derive(Component, Clone, Default)]
 pub struct LatestInnerFeedbackPose(pub Option<PoseStamped>);
 
-fn record_inner_navigation_feedback(
-    trigger: Trigger<InnerNavigationFeedback>,
-    mut commands: Commands,
-    inner_nav_clients: Query<&InnerNavigationClient>,
-) {
-    let event = trigger.event();
-    if let Ok(inner_nav_client) = inner_nav_clients.get(event.agent) {
-        if !inner_nav_client.matches_active_goal_id(&event.safe_zone_id) {
-            return;
+/// Stream item yielded by a running inner Nav2 goal inside [`run_inner_nav_actor`].
+pub enum InnerGoalStreamEvent {
+    Feedback(NavigateToPose_Feedback),
+    Finished(GoalOutcomeStatus),
+}
+
+/// An accepted inner Nav2 goal with its exact cancellation handle and event stream.
+pub struct RunningInnerGoal {
+    pub cancel_handle: Arc<dyn NavActionStrategy>,
+    pub events: Pin<Box<dyn Stream<Item = InnerGoalStreamEvent> + Send>>,
+}
+
+/// Async transport abstraction used by [`run_inner_nav_actor`] so the actor loop is
+/// action-type-agnostic and unit-testable without a live ROS 2 DDS graph.
+pub trait InnerNavBackend: Send + Sync + 'static {
+    fn start_goal<'a>(
+        &'a self,
+        target: &'a InnerNavigationTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<RunningInnerGoal, GoalOutcomeStatus>> + Send + 'a>>;
+}
+
+struct RosInnerNavBackend {
+    nav_client: Arc<RosActionClient<NavigateToPose>>,
+    dock_client: Arc<RosActionClient<DockRobot>>,
+    undock_client: Arc<RosActionClient<UndockRobot>>,
+}
+
+async fn wait_for_terminal_status(
+    mut status: impl DerefMut<Target = tokio::sync::watch::Receiver<GoalStatus>>,
+) -> Option<GoalStatus> {
+    loop {
+        {
+            let current = status.borrow_and_update();
+            if current.code.is_terminated() {
+                return Some(current.clone());
+            }
+        }
+        if status.changed().await.is_err() {
+            return None;
         }
     }
-    commands
-        .entity(event.agent)
-        .insert(LatestInnerFeedbackPose(Some(
-            event.feedback.current_pose.clone(),
-        )));
 }
 
-#[derive(Default)]
-pub struct InnerNavigationClientPlugin {}
+/// Awaits a goal's `GetResult` response while also watching `/_action/status`.
+///
+/// `rclrs` sends `GetResult` once upon goal acceptance; if the RMW (e.g. CycloneDDS
+/// during initial endpoint matching) drops that service call or response, `result`
+/// would hang forever even after the action server publishes a terminal `GoalStatus`.
+/// When a terminal status arrives first:
+/// 1. Give the initial `GetResult` response `retry_delay` to arrive normally.
+/// 2. Re-issue `GetResult` once via `retry_result(goal_id)` and race both for `fallback_delay`.
+/// 3. Fall back to `fallback_from_status(code)` if neither response arrives.
+#[derive(Clone, Copy, Debug)]
+struct ResultFallbackConfig {
+    action_label: &'static str,
+    retry_delay: Duration,
+    fallback_delay: Duration,
+}
 
-impl Plugin for InnerNavigationClientPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_event::<InnerNavigationTarget>()
-            .add_event::<InnerNavigationFeedback>()
-            .add_event::<CancelInnerForAgent>()
-            .add_systems(Update, dispatch_external_cancellations)
-            .add_observer(create_inner_navigation_client)
-            .add_observer(record_inner_navigation_feedback);
-
-        let navigation_services = InnerNavigationServices::from_app(app);
-        app.insert_resource(navigation_services);
+impl ResultFallbackConfig {
+    const fn default_for(action_label: &'static str) -> Self {
+        Self {
+            action_label,
+            retry_delay: RESULT_AFTER_TERMINAL_STATUS_RETRY_DELAY,
+            fallback_delay: RESULT_AFTER_TERMINAL_STATUS_FALLBACK_DELAY,
+        }
     }
 }
 
-fn create_inner_navigation_client(
-    trigger: Trigger<OnAdd, Nav2Agent>,
-    mut commands: Commands,
-    agents: Query<&Nav2Agent>,
-    node: Res<RclrsNode>,
-) {
-    let e = trigger.target();
-    let Ok(agent_name) = agents.get(e).map(|agent| agent.name.clone()) else {
-        return;
-    };
-    let nav_action = format!("{}/inner/navigate_to_pose", agent_name);
-    let dock_action = format!("{}/inner/dock_robot", agent_name);
-    let undock_action = format!("{}/inner/undock_robot", agent_name);
-
-    commands.entity(e).insert(InnerNavigationClient::new(
-        Arc::new(RosActionClient::<NavigateToPose>::new(&node, nav_action)),
-        Arc::new(RosActionClient::<DockRobot>::new(&node, dock_action)),
-        Arc::new(RosActionClient::<UndockRobot>::new(&node, undock_action)),
-    ));
-}
-
-fn dispatch_external_cancellations(
-    mut commands: Commands,
-    mut cancel_requests: EventReader<CancelInnerForAgent>,
-    nav_services: Res<InnerNavigationServices>,
-) {
-    for request in cancel_requests.read() {
-        let _ = commands
-            .request(request.agent, nav_services.cancel_agent.clone())
-            .detach();
+fn map_nav_status(code: GoalStatusCode) -> GoalOutcomeStatus {
+    match code {
+        GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::Aborted,
     }
 }
 
-#[derive(Clone)]
-struct PreparedCancelContext {
-    agent: Entity,
-    prior_to_cancel: Option<Arc<dyn NavActionStrategy>>,
-    cancel_all_nav: Option<Arc<RosActionClient<NavigateToPose>>>,
+fn map_dock_result(
+    (status, response): (GoalStatusCode, ros_env::nav2_msgs::action::DockRobot_Result),
+) -> GoalOutcomeStatus {
+    match status {
+        GoalStatusCode::Succeeded if response.success => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::DockingFailed {
+            error_code: response.error_code,
+            msg: response.error_msg,
+        },
+    }
 }
 
-fn prepare_external_cancellation(
-    Blocking { request: agent, .. }: Blocking<Entity>,
-    mut commands: Commands,
-    clients: Query<&InnerNavigationClient>,
-) -> Option<PreparedCancelContext> {
-    let Ok(client) = clients.get(agent) else {
-        return None;
-    };
-    let mut state = client.state.lock().ok()?;
-    state.cancelled_up_to_seq = state.next_seq;
+fn map_dock_fallback(code: GoalStatusCode) -> GoalOutcomeStatus {
+    match code {
+        GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::DockingFailed {
+            error_code: 0,
+            msg: format!(
+                "DockRobot terminated with status {:?} (GetResult timed out)",
+                code
+            ),
+        },
+    }
+}
 
-    let (prior_to_cancel, cancel_all_nav) = if let Some(active) = state.active_goal.as_mut() {
-        active.superseded = true;
-        let prior = active.goal_client.take();
-        let cancel_nav =
-            if prior.is_none() && matches!(active.action, InnerNavigationAction::NavigateToPose) {
-                Some(Arc::clone(&client.action_client))
-            } else {
-                None
+fn map_undock_result(
+    (status, response): (
+        GoalStatusCode,
+        ros_env::nav2_msgs::action::UndockRobot_Result,
+    ),
+) -> GoalOutcomeStatus {
+    match status {
+        GoalStatusCode::Succeeded if response.success => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::UndockingFailed {
+            error_code: response.error_code,
+            msg: response.error_msg,
+        },
+    }
+}
+
+fn map_undock_fallback(code: GoalStatusCode) -> GoalOutcomeStatus {
+    match code {
+        GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
+        GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
+        _ => GoalOutcomeStatus::UndockingFailed {
+            error_code: 0,
+            msg: format!(
+                "UndockRobot terminated with status {:?} (GetResult timed out)",
+                code
+            ),
+        },
+    }
+}
+
+fn map_nav_result(
+    (code, _): (
+        GoalStatusCode,
+        ros_env::nav2_msgs::action::NavigateToPose_Result,
+    ),
+) -> GoalOutcomeStatus {
+    map_nav_status(code)
+}
+
+fn make_retry_result<A: ActionIDL>(
+    action_label: &'static str,
+    client: Arc<RosActionClient<A>>,
+    map_res: fn((GoalStatusCode, A::Result)) -> GoalOutcomeStatus,
+) -> impl FnOnce(GoalUuid) -> Option<Pin<Box<dyn Future<Output = GoalOutcomeStatus> + Send>>> {
+    move |goal_id| match client.try_receive_result(goal_id) {
+        Ok(res) => Some(Box::pin(res.map(map_res))),
+        Err(err) => {
+            warn!(
+                "{} try_receive_result failed for {:?}: {}",
+                action_label, goal_id, err
+            );
+            None
+        }
+    }
+}
+
+async fn resolve_goal_outcome_with_status_fallback<FRes, FRetry, FFb>(
+    config: ResultFallbackConfig,
+    initial_result: FRes,
+    status_watcher: impl DerefMut<Target = tokio::sync::watch::Receiver<GoalStatus>>,
+    retry_result: FRetry,
+    fallback_from_status: FFb,
+) -> GoalOutcomeStatus
+where
+    FRes: Future<Output = GoalOutcomeStatus>,
+    FRetry: FnOnce(GoalUuid) -> Option<Pin<Box<dyn Future<Output = GoalOutcomeStatus> + Send>>>,
+    FFb: FnOnce(GoalStatusCode) -> GoalOutcomeStatus,
+{
+    tokio::pin!(initial_result);
+    let status_fut = wait_for_terminal_status(status_watcher);
+    tokio::pin!(status_fut);
+
+    let terminal_status = tokio::select! {
+        biased;
+        outcome = &mut initial_result => return outcome,
+        maybe_status = &mut status_fut => match maybe_status {
+            Some(status) => status,
+            // Status channel closed without a terminal status; keep awaiting GetResult.
+            None => {
+                warn!(
+                    "{} status channel closed without terminal status; continuing to await GetResult.",
+                    config.action_label
+                );
+                return initial_result.await;
+            }
+        },
+    };
+
+    if let Some(outcome) = with_timeout(config.retry_delay, &mut initial_result).await {
+        return outcome;
+    }
+
+    warn!(
+        "{} goal {:?} reached terminal status {:?} without GetResult response after {:?}; retrying GetResult.",
+        config.action_label, terminal_status.goal_id, terminal_status.code, config.retry_delay
+    );
+
+    if let Some(mut retried_fut) = retry_result(terminal_status.goal_id) {
+        let raced = async {
+            tokio::select! {
+                biased;
+                outcome = &mut initial_result => outcome,
+                outcome = &mut retried_fut => outcome,
+            }
+        };
+        if let Some(outcome) = with_timeout(config.fallback_delay, raced).await {
+            return outcome;
+        }
+    } else if let Some(outcome) = with_timeout(config.fallback_delay, &mut initial_result).await {
+        return outcome;
+    }
+
+    warn!(
+        "{} goal {:?} GetResult still unanswered after retry ({:?}); falling back to /_action/status ({:?}).",
+        config.action_label, terminal_status.goal_id, config.fallback_delay, terminal_status.code
+    );
+    fallback_from_status(terminal_status.code)
+}
+
+async fn wait_for_accepted_or_later_status(
+    mut status: impl DerefMut<Target = tokio::sync::watch::Receiver<GoalStatus>>,
+) -> Option<GoalStatus> {
+    loop {
+        {
+            let current = status.borrow_and_update();
+            if current.code != GoalStatusCode::Unknown {
+                return Some(current.clone());
+            }
+        }
+        if status.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum GoalAcceptance<G> {
+    Accepted(G),
+    Rejected,
+    RecoveredFromStatus(GoalStatus),
+}
+
+/// Awaits `RequestedGoalClient` while watching `/_action/status` for `goal_id`.
+///
+/// Works around an `rclrs` 0.8.0 TOCTOU race in `ActionClientGoalBoard::request_goal`,
+/// where `rcl_action_send_goal_request` runs before `pending_goal_clients.insert(seq, ...)`,
+/// causing fast loopback `SendGoal` responses to be discarded and `.await` to hang forever.
+/// If `/_action/status` reports a non-`Unknown` status for `goal_id` and `requested` still
+/// has not resolved after `grace_delay`, returns `RecoveredFromStatus`.
+async fn await_goal_acceptance_with_status_recovery<G, FReq>(
+    action_label: &'static str,
+    goal_id: GoalUuid,
+    requested: FReq,
+    status_watcher: impl DerefMut<Target = tokio::sync::watch::Receiver<GoalStatus>>,
+    grace_delay: Duration,
+) -> GoalAcceptance<G>
+where
+    FReq: Future<Output = Option<G>>,
+{
+    tokio::pin!(requested);
+    let status_fut = wait_for_accepted_or_later_status(status_watcher);
+    tokio::pin!(status_fut);
+
+    let observed_status = tokio::select! {
+        biased;
+        res = &mut requested => {
+            return match res {
+                Some(goal_client) => GoalAcceptance::Accepted(goal_client),
+                None => GoalAcceptance::Rejected,
             };
-        (prior, cancel_nav)
-    } else if matches!(
-        state.last_action,
-        Some(InnerNavigationAction::NavigateToPose)
-    ) {
-        (None, Some(Arc::clone(&client.action_client)))
-    } else {
-        return None;
+        }
+        maybe_status = &mut status_fut => match maybe_status {
+            Some(status) => status,
+            None => {
+                return match requested.await {
+                    Some(goal_client) => GoalAcceptance::Accepted(goal_client),
+                    None => GoalAcceptance::Rejected,
+                };
+            }
+        },
     };
 
-    commands
-        .entity(agent)
-        .insert(CancellingInnerNavigation { success: false });
-
-    Some(PreparedCancelContext {
-        agent,
-        prior_to_cancel,
-        cancel_all_nav,
-    })
-}
-
-fn execute_external_cancellation(
-    Async {
-        request: prepared, ..
-    }: Async<PreparedCancelContext>,
-    executor_commands: Res<RclrsExecutorCommands>,
-) -> impl Future<Output = Entity> {
-    let agent = prepared.agent;
-    executor_commands
-        .run(async move {
-            if let Some(prior) = prepared.prior_to_cancel {
-                let _ = prior.is_cancellation_accepted().await;
-            } else if let Some(nav_client) = prepared.cancel_all_nav {
-                let mut cancel_req = nav_client.cancel_all_goals();
-                let _ = (&mut *cancel_req).await;
-            }
-            agent
-        })
-        .map(move |res| res.unwrap_or(agent))
-}
-
-fn finish_external_cancellation(
-    Blocking { request: agent, .. }: Blocking<Entity>,
-    clients: Query<&InnerNavigationClient>,
-    mut cancelling_inner: Query<&mut CancellingInnerNavigation>,
-) {
-    if let Ok(client) = clients.get(agent) {
-        if let Ok(mut state) = client.state.lock() {
-            if state
-                .active_goal
-                .as_ref()
-                .is_some_and(|g| g.seq <= state.cancelled_up_to_seq)
-            {
-                state.active_goal = None;
-            }
+    match with_timeout(grace_delay, &mut requested).await {
+        Some(Some(goal_client)) => GoalAcceptance::Accepted(goal_client),
+        Some(None) => GoalAcceptance::Rejected,
+        None => {
+            warn!(
+                "{} SendGoal response lost for {:?} (rclrs TOCTOU race); recovering via /_action/status ({:?}).",
+                action_label, goal_id, observed_status.code
+            );
+            GoalAcceptance::RecoveredFromStatus(observed_status)
         }
     }
-    if let Ok(mut cancelling) = cancelling_inner.get_mut(agent) {
-        cancelling.success = true;
+}
+
+struct RecoveredGoalCancelHandle<A: ActionIDL> {
+    client: Arc<RosActionClient<A>>,
+    goal_id: GoalUuid,
+    status: StatusWatcher<A>,
+}
+
+impl<A: ActionIDL> NavActionStrategy for RecoveredGoalCancelHandle<A> {
+    fn cancel_and_wait<'a>(&'a self) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let accepted = self.client.cancel_goal(self.goal_id).await.is_accepted();
+            if accepted {
+                let _ = wait_for_terminal_status(self.status.clone()).await;
+            }
+            accepted
+        })
     }
 }
 
-#[derive(Clone)]
-struct PreparedGoalContext {
-    seq: u64,
-    target: InnerNavigationTarget,
-    state: Arc<Mutex<AgentGoalState>>,
-    prior_to_cancel: Option<Arc<dyn NavActionStrategy>>,
-    cancel_all_nav: Option<Arc<RosActionClient<NavigateToPose>>>,
+struct AcceptedActionGoal<A: ActionIDL> {
+    goal_id: GoalUuid,
+    cancel_handle: Arc<dyn NavActionStrategy>,
+    feedback: FeedbackClient<A>,
+    status: StatusWatcher<A>,
+    initial_result: Pin<Box<dyn Future<Output = GoalOutcomeStatus> + Send>>,
 }
 
-#[derive(Clone)]
-struct PreparedDockGoal {
-    ctx: PreparedGoalContext,
-    client: Arc<RosActionClient<DockRobot>>,
-    goal: DockRobot_Goal,
+async fn request_goal_with_recovery<A: ActionIDL>(
+    action_label: &'static str,
+    client: &Arc<RosActionClient<A>>,
+    goal: A::Goal,
+    map_res: fn((GoalStatusCode, A::Result)) -> GoalOutcomeStatus,
+) -> Option<AcceptedActionGoal<A>> {
+    let requested = client.request_goal(goal);
+    let goal_id = *requested.goal_id();
+    let mut status_watcher = client.watch_status(goal_id);
+
+    match await_goal_acceptance_with_status_recovery(
+        action_label,
+        goal_id,
+        requested,
+        &mut *status_watcher,
+        SEND_GOAL_RECOVERY_GRACE_DELAY,
+    )
+    .await
+    {
+        GoalAcceptance::Accepted(goal_client) => {
+            let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
+            let GoalClient {
+                feedback,
+                status,
+                result,
+                ..
+            } = goal_client;
+            Some(AcceptedActionGoal {
+                goal_id,
+                cancel_handle,
+                feedback,
+                status,
+                initial_result: Box::pin(result.map(map_res)),
+            })
+        }
+        GoalAcceptance::Rejected => None,
+        GoalAcceptance::RecoveredFromStatus(_) => {
+            let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(RecoveredGoalCancelHandle {
+                client: Arc::clone(client),
+                goal_id,
+                status: status_watcher.clone(),
+            });
+            let feedback = client.receive_feedback(goal_id);
+            let initial_result: Pin<Box<dyn Future<Output = GoalOutcomeStatus> + Send>> =
+                match client.try_receive_result(goal_id) {
+                    Ok(res) => Box::pin(res.map(map_res)),
+                    Err(err) => {
+                        warn!(
+                            "{} try_receive_result during SendGoal recovery failed for {:?}: {}",
+                            action_label, goal_id, err
+                        );
+                        Box::pin(std::future::pending())
+                    }
+                };
+            Some(AcceptedActionGoal {
+                goal_id,
+                cancel_handle,
+                feedback,
+                status: status_watcher,
+                initial_result,
+            })
+        }
+    }
 }
 
-#[derive(Clone)]
-struct PreparedUndockGoal {
-    ctx: PreparedGoalContext,
-    client: Arc<RosActionClient<UndockRobot>>,
-    goal: UndockRobot_Goal,
-}
-
-#[derive(Clone)]
-struct PreparedNavGoal {
-    ctx: PreparedGoalContext,
-    client: Arc<RosActionClient<NavigateToPose>>,
-    goal: NavigateToPose_Goal,
-}
-
-type PreparedBranch = Result<PreparedDockGoal, Result<PreparedUndockGoal, PreparedNavGoal>>;
-
-fn target_to_pose_stamped(x: f64, y: f64, yaw: f64) -> PoseStamped {
-    let quat = UnitQuaternion::from_euler_angles(0.0, 0.0, yaw);
-    let [qx, qy, qz, qw] = quat.coords.into();
-    PoseStamped {
-        header: Header {
-            stamp: RosTime { sec: 0, nanosec: 0 },
-            frame_id: "map".to_string(),
-        },
-        pose: Pose {
-            position: Point { x, y, z: 0.0 },
-            orientation: Quaternion {
-                x: qx,
-                y: qy,
-                z: qz,
-                w: qw,
-            },
-        },
+impl InnerNavBackend for RosInnerNavBackend {
+    fn start_goal<'a>(
+        &'a self,
+        target: &'a InnerNavigationTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<RunningInnerGoal, GoalOutcomeStatus>> + Send + 'a>>
+    {
+        let pose = target_to_pose_stamped(target.x, target.y, target.yaw);
+        let action = target.action.clone();
+        Box::pin(async move {
+            match action {
+                InnerNavigationAction::DockRobot {
+                    navigate_to_staging_pose,
+                } => {
+                    let goal = DockRobot_Goal {
+                        use_dock_id: false,
+                        dock_id: String::new(),
+                        dock_pose: pose,
+                        dock_type: String::new(),
+                        max_staging_time: 1000.0,
+                        navigate_to_staging_pose,
+                    };
+                    info!(
+                        "Requesting DockRobot goal for SafeZone {:?}...",
+                        target.safe_zone_id
+                    );
+                    let Some(accepted) = request_goal_with_recovery(
+                        "DockRobot",
+                        &self.dock_client,
+                        goal,
+                        map_dock_result,
+                    )
+                    .await
+                    else {
+                        warn!(
+                            "DockRobot goal rejected/failed to send for SafeZone {:?}.",
+                            target.safe_zone_id
+                        );
+                        return Err(GoalOutcomeStatus::DockingFailed {
+                            error_code: 0,
+                            msg: "Failed to request DockRobot goal".to_string(),
+                        });
+                    };
+                    info!(
+                        "DockRobot goal accepted (goal_id={:?}) for SafeZone {:?}; awaiting result.",
+                        accepted.goal_id, target.safe_zone_id
+                    );
+                    let retry = make_retry_result(
+                        "DockRobot",
+                        Arc::clone(&self.dock_client),
+                        map_dock_result,
+                    );
+                    let AcceptedActionGoal {
+                        cancel_handle,
+                        status,
+                        initial_result,
+                        ..
+                    } = accepted;
+                    let events = futures::stream::once(async move {
+                        let outcome = resolve_goal_outcome_with_status_fallback(
+                            ResultFallbackConfig::default_for("DockRobot"),
+                            initial_result,
+                            status,
+                            retry,
+                            map_dock_fallback,
+                        )
+                        .await;
+                        InnerGoalStreamEvent::Finished(outcome)
+                    });
+                    Ok(RunningInnerGoal {
+                        cancel_handle,
+                        events: Box::pin(events),
+                    })
+                }
+                InnerNavigationAction::UndockRobot => {
+                    let goal = UndockRobot_Goal {
+                        dock_type: String::new(),
+                        max_undocking_time: 30.0,
+                    };
+                    info!(
+                        "Requesting UndockRobot goal for SafeZone {:?}...",
+                        target.safe_zone_id
+                    );
+                    let Some(accepted) = request_goal_with_recovery(
+                        "UndockRobot",
+                        &self.undock_client,
+                        goal,
+                        map_undock_result,
+                    )
+                    .await
+                    else {
+                        warn!(
+                            "UndockRobot goal rejected/failed to send for SafeZone {:?}.",
+                            target.safe_zone_id
+                        );
+                        return Err(GoalOutcomeStatus::UndockingFailed {
+                            error_code: 0,
+                            msg: "Failed to request UndockRobot goal".to_string(),
+                        });
+                    };
+                    info!(
+                        "UndockRobot goal accepted (goal_id={:?}) for SafeZone {:?}; awaiting result.",
+                        accepted.goal_id, target.safe_zone_id
+                    );
+                    let retry = make_retry_result(
+                        "UndockRobot",
+                        Arc::clone(&self.undock_client),
+                        map_undock_result,
+                    );
+                    let AcceptedActionGoal {
+                        cancel_handle,
+                        status,
+                        initial_result,
+                        ..
+                    } = accepted;
+                    let events = futures::stream::once(async move {
+                        let outcome = resolve_goal_outcome_with_status_fallback(
+                            ResultFallbackConfig::default_for("UndockRobot"),
+                            initial_result,
+                            status,
+                            retry,
+                            map_undock_fallback,
+                        )
+                        .await;
+                        InnerGoalStreamEvent::Finished(outcome)
+                    });
+                    Ok(RunningInnerGoal {
+                        cancel_handle,
+                        events: Box::pin(events),
+                    })
+                }
+                InnerNavigationAction::NavigateToPose => {
+                    let goal = NavigateToPose_Goal {
+                        pose,
+                        behavior_tree: String::new(),
+                    };
+                    let Some(accepted) = request_goal_with_recovery(
+                        "NavigateToPose",
+                        &self.nav_client,
+                        goal,
+                        map_nav_result,
+                    )
+                    .await
+                    else {
+                        return Err(GoalOutcomeStatus::Aborted);
+                    };
+                    let retry = make_retry_result(
+                        "NavigateToPose",
+                        Arc::clone(&self.nav_client),
+                        map_nav_result,
+                    );
+                    let AcceptedActionGoal {
+                        cancel_handle,
+                        feedback,
+                        status,
+                        initial_result,
+                        ..
+                    } = accepted;
+                    let feedback_stream = futures::stream::unfold(feedback, |mut fb| async move {
+                        fb.recv()
+                            .await
+                            .map(|msg| (InnerGoalStreamEvent::Feedback(msg), fb))
+                    });
+                    let result_stream = futures::stream::once(async move {
+                        let outcome = resolve_goal_outcome_with_status_fallback(
+                            ResultFallbackConfig::default_for("NavigateToPose"),
+                            initial_result,
+                            status,
+                            retry,
+                            map_nav_status,
+                        )
+                        .await;
+                        InnerGoalStreamEvent::Finished(outcome)
+                    });
+                    let events =
+                        futures::stream::select(Box::pin(feedback_stream), Box::pin(result_stream));
+                    Ok(RunningInnerGoal {
+                        cancel_handle,
+                        events: Box::pin(events),
+                    })
+                }
+            }
+        })
     }
 }
 
@@ -544,619 +843,752 @@ pub fn should_preempt_goal(
             && !matches!(candidate_action, InnerNavigationAction::NavigateToPose))
 }
 
-/// Step 1 (Blocking): Preempts any older active goal and routes the target into
-/// the Dock, Undock, or NavigateToPose branch.
-fn preempt_and_prepare_goal(
-    Blocking {
-        request: target, ..
-    }: Blocking<InnerNavigationTarget>,
-    clients: Query<&InnerNavigationClient>,
-    cancelled_sessions: Query<&CancelledNavigationSessions>,
-) -> Option<PreparedBranch> {
-    if cancelled_sessions
-        .get(target.agent)
-        .is_ok_and(|cancelled| cancelled.contains(&target.safe_zone_id.plan_id.destination_session))
-    {
-        return None;
-    }
-
-    let Ok(client) = clients.get(target.agent) else {
-        return None;
-    };
-    let mut state = client.state.lock().ok()?;
-
-    let mut prior_to_cancel: Option<Arc<dyn NavActionStrategy>> = None;
-    let mut cancel_all_nav: Option<Arc<RosActionClient<NavigateToPose>>> = None;
-    let current_seq = state.next_seq;
-    let mut mark_cancelled_up_to = false;
-
-    if let Some(active) = state.active_goal.as_mut() {
-        if !should_preempt_goal(
-            &target.safe_zone_id,
-            &target.action,
-            &active.safe_zone_id,
-            &active.action,
-        ) {
-            return None;
-        }
-        active.superseded = true;
-        let existing_is_nav = matches!(active.action, InnerNavigationAction::NavigateToPose);
-        let next_is_nav = matches!(target.action, InnerNavigationAction::NavigateToPose);
-
-        // Consecutive NavigateToPose goals preempt seamlessly inside Nav2's bt_navigator;
-        // switching between Dock/Undock/Navigate requires cancelling the previous action first.
-        if !(existing_is_nav && next_is_nav) {
-            mark_cancelled_up_to = true;
-            prior_to_cancel = active.goal_client.take();
-            if prior_to_cancel.is_none() && existing_is_nav {
-                cancel_all_nav = Some(Arc::clone(&client.action_client));
-            }
-        }
-    } else if state
-        .last_action
-        .as_ref()
-        .is_some_and(|last| last != &target.action)
-    {
-        mark_cancelled_up_to = true;
-    }
-
-    if mark_cancelled_up_to {
-        state.cancelled_up_to_seq = current_seq;
-    }
-
-    state.next_seq = current_seq + 1;
-    let seq = state.next_seq;
-    state.last_action = Some(target.action.clone());
-    state.active_goal = Some(ActiveInnerGoal {
-        seq,
-        safe_zone_id: target.safe_zone_id.clone(),
-        action: target.action.clone(),
-        superseded: false,
-        goal_client: None,
-    });
-
-    let pose = target_to_pose_stamped(target.x, target.y, target.yaw);
-    let ctx = PreparedGoalContext {
-        seq,
-        target: target.clone(),
-        state: Arc::clone(&client.state),
-        prior_to_cancel,
-        cancel_all_nav,
-    };
-
-    match &target.action {
-        InnerNavigationAction::DockRobot {
-            navigate_to_staging_pose,
-        } => {
-            let goal = DockRobot_Goal {
-                use_dock_id: false,
-                dock_id: String::new(),
-                dock_pose: pose,
-                dock_type: String::new(),
-                max_staging_time: 1000.0,
-                navigate_to_staging_pose: *navigate_to_staging_pose,
-            };
-            Some(Ok(PreparedDockGoal {
-                ctx,
-                client: Arc::clone(&client.dock_client),
-                goal,
-            }))
-        }
-        InnerNavigationAction::UndockRobot => {
-            let goal = UndockRobot_Goal {
-                dock_type: String::new(),
-                max_undocking_time: 30.0,
-            };
-            Some(Err(Ok(PreparedUndockGoal {
-                ctx,
-                client: Arc::clone(&client.undock_client),
-                goal,
-            })))
-        }
-        InnerNavigationAction::NavigateToPose => {
-            let goal = NavigateToPose_Goal {
-                pose,
-                behavior_tree: String::new(),
-            };
-            Some(Err(Err(PreparedNavGoal {
-                ctx,
-                client: Arc::clone(&client.action_client),
-                goal,
-            })))
-        }
+fn target_to_pose_stamped(x: f64, y: f64, yaw: f64) -> PoseStamped {
+    let quat = UnitQuaternion::from_euler_angles(0.0, 0.0, yaw);
+    let [qx, qy, qz, qw] = quat.coords.into();
+    PoseStamped {
+        header: Header {
+            stamp: RosTime { sec: 0, nanosec: 0 },
+            frame_id: "map".to_string(),
+        },
+        pose: Pose {
+            position: Point { x, y, z: 0.0 },
+            orientation: Quaternion {
+                x: qx,
+                y: qy,
+                z: qz,
+                w: qw,
+            },
+        },
     }
 }
 
-async fn cancel_prior_if_needed(ctx: &PreparedGoalContext) {
-    if let Some(prior) = &ctx.prior_to_cancel {
-        let _ = prior.is_cancellation_accepted().await;
-    } else if let Some(nav_client) = &ctx.cancel_all_nav {
-        let mut cancel_req = nav_client.cancel_all_goals();
-        let _ = (&mut *cancel_req).await;
-    }
+#[derive(Clone, Debug)]
+struct CoalescedCommands {
+    /// `true` if any `InnerNavCommand::Cancel` appeared in the drained batch.
+    cancelled: bool,
+    /// Highest-priority `Dispatch` that arrived after the last `Cancel` (if any).
+    dispatch: Option<InnerNavigationTarget>,
 }
 
-fn register_or_cancel_handle(
-    state_arc: &Arc<Mutex<AgentGoalState>>,
-    seq: u64,
-    handle: Arc<dyn NavActionStrategy>,
-) -> Option<Arc<dyn NavActionStrategy>> {
-    let Ok(mut state) = state_arc.lock() else {
-        return Some(handle);
-    };
-    if seq <= state.cancelled_up_to_seq {
-        return Some(handle);
-    }
-    if let Some(active) = state.active_goal.as_mut() {
-        if active.seq == seq {
-            active.goal_client = Some(handle);
-            return None;
+impl CoalescedCommands {
+    fn from_first(first: InnerNavCommand, cmd_rx: &mut UnboundedReceiver<InnerNavCommand>) -> Self {
+        let mut out = Self {
+            cancelled: false,
+            dispatch: None,
+        };
+        out.apply(first);
+        while let Ok(next) = cmd_rx.try_recv() {
+            out.apply(next);
         }
+        out
     }
-    // Goal was superseded or cleared before its handle arrived; cancel it.
-    Some(handle)
-}
 
-/// Branch A (Async): Executes `DockRobot` on `/<robot>/inner/dock_robot`.
-fn execute_dock_robot(
-    Async {
-        request: prepared, ..
-    }: Async<PreparedDockGoal>,
-    executor_commands: Res<RclrsExecutorCommands>,
-) -> impl Future<Output = GoalExecutionOutcome> {
-    let fallback_seq = prepared.ctx.seq;
-    let fallback_target = prepared.ctx.target.clone();
-    executor_commands
-        .run(async move {
-            let PreparedDockGoal { ctx, client, goal } = prepared;
-            cancel_prior_if_needed(&ctx).await;
-
-            let Some(goal_client) = client.request_goal(goal).await else {
-                return GoalExecutionOutcome {
-                    seq: ctx.seq,
-                    target: ctx.target,
-                    status: GoalOutcomeStatus::DockingFailed {
-                        error_code: 0,
-                        msg: "Failed to request DockRobot goal".to_string(),
-                    },
-                };
-            };
-
-            let strategy_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
-            if let Some(to_cancel) = register_or_cancel_handle(&ctx.state, ctx.seq, strategy_handle)
-            {
-                let _ = to_cancel.is_cancellation_accepted().await;
-                return GoalExecutionOutcome {
-                    seq: ctx.seq,
-                    target: ctx.target,
-                    status: GoalOutcomeStatus::Cancelled,
-                };
+    fn apply(&mut self, cmd: InnerNavCommand) {
+        match cmd {
+            InnerNavCommand::Cancel => {
+                self.cancelled = true;
+                self.dispatch = None;
             }
-
-            let (status, response) = goal_client.result.await;
-            let outcome_status = match status {
-                GoalStatusCode::Succeeded if response.success => GoalOutcomeStatus::Succeeded,
-                GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
-                _ => GoalOutcomeStatus::DockingFailed {
-                    error_code: response.error_code,
-                    msg: response.error_msg,
-                },
-            };
-
-            GoalExecutionOutcome {
-                seq: ctx.seq,
-                target: ctx.target,
-                status: outcome_status,
-            }
-        })
-        .map(move |res| {
-            res.unwrap_or(GoalExecutionOutcome {
-                seq: fallback_seq,
-                target: fallback_target,
-                status: GoalOutcomeStatus::DockingFailed {
-                    error_code: 0,
-                    msg: "Executor cancelled DockRobot future".to_string(),
-                },
-            })
-        })
-}
-
-/// Branch B (Async): Executes `UndockRobot` on `/<robot>/inner/undock_robot`.
-fn execute_undock_robot(
-    Async {
-        request: prepared, ..
-    }: Async<PreparedUndockGoal>,
-    executor_commands: Res<RclrsExecutorCommands>,
-) -> impl Future<Output = GoalExecutionOutcome> {
-    let fallback_seq = prepared.ctx.seq;
-    let fallback_target = prepared.ctx.target.clone();
-    executor_commands
-        .run(async move {
-            let PreparedUndockGoal { ctx, client, goal } = prepared;
-            cancel_prior_if_needed(&ctx).await;
-
-            let Some(goal_client) = client.request_goal(goal).await else {
-                return GoalExecutionOutcome {
-                    seq: ctx.seq,
-                    target: ctx.target,
-                    status: GoalOutcomeStatus::UndockingFailed {
-                        error_code: 0,
-                        msg: "Failed to request UndockRobot goal".to_string(),
-                    },
+            InnerNavCommand::Dispatch(target) => {
+                let should_replace = match &self.dispatch {
+                    None => true,
+                    Some(cur) => should_preempt_goal(
+                        &target.safe_zone_id,
+                        &target.action,
+                        &cur.safe_zone_id,
+                        &cur.action,
+                    ),
                 };
-            };
-
-            let strategy_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
-            if let Some(to_cancel) = register_or_cancel_handle(&ctx.state, ctx.seq, strategy_handle)
-            {
-                let _ = to_cancel.is_cancellation_accepted().await;
-                return GoalExecutionOutcome {
-                    seq: ctx.seq,
-                    target: ctx.target,
-                    status: GoalOutcomeStatus::Cancelled,
-                };
-            }
-
-            let (status, response) = goal_client.result.await;
-            let outcome_status = match status {
-                GoalStatusCode::Succeeded if response.success => GoalOutcomeStatus::Succeeded,
-                GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
-                _ => GoalOutcomeStatus::UndockingFailed {
-                    error_code: response.error_code,
-                    msg: response.error_msg,
-                },
-            };
-
-            GoalExecutionOutcome {
-                seq: ctx.seq,
-                target: ctx.target,
-                status: outcome_status,
-            }
-        })
-        .map(move |res| {
-            res.unwrap_or(GoalExecutionOutcome {
-                seq: fallback_seq,
-                target: fallback_target,
-                status: GoalOutcomeStatus::UndockingFailed {
-                    error_code: 0,
-                    msg: "Executor cancelled UndockRobot future".to_string(),
-                },
-            })
-        })
-}
-
-/// Branch C (Async): Executes `NavigateToPose` on `/<robot>/inner/navigate_to_pose`.
-fn execute_navigate_to_pose(
-    Async {
-        request: prepared,
-        channel,
-        ..
-    }: Async<PreparedNavGoal>,
-    executor_commands: Res<RclrsExecutorCommands>,
-) -> impl Future<Output = GoalExecutionOutcome> {
-    let fallback_seq = prepared.ctx.seq;
-    let fallback_target = prepared.ctx.target.clone();
-    executor_commands
-        .run(async move {
-            let PreparedNavGoal { ctx, client, goal } = prepared;
-            cancel_prior_if_needed(&ctx).await;
-
-            let Some(goal_client) = client.request_goal(goal).await else {
-                return GoalExecutionOutcome {
-                    seq: ctx.seq,
-                    target: ctx.target,
-                    status: GoalOutcomeStatus::Aborted,
-                };
-            };
-
-            let strategy_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
-            if let Some(to_cancel) = register_or_cancel_handle(&ctx.state, ctx.seq, strategy_handle)
-            {
-                let _ = to_cancel.is_cancellation_accepted().await;
-                return GoalExecutionOutcome {
-                    seq: ctx.seq,
-                    target: ctx.target,
-                    status: GoalOutcomeStatus::Cancelled,
-                };
-            }
-
-            let agent = ctx.target.agent;
-            let safe_zone_id = ctx.target.safe_zone_id.clone();
-            let mut stream = goal_client.stream();
-            let mut final_status = GoalOutcomeStatus::Aborted;
-
-            while let Some(event) = stream.next().await {
-                match event {
-                    GoalEvent::Feedback(fb) => {
-                        let sz_id = safe_zone_id.clone();
-                        channel.commands(move |commands| {
-                            commands.trigger(InnerNavigationFeedback::new(agent, sz_id, fb));
-                        });
-                    }
-                    GoalEvent::Status(_) => {}
-                    GoalEvent::Result((status, _)) => {
-                        final_status = match status {
-                            GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
-                            GoalStatusCode::Cancelled => GoalOutcomeStatus::Cancelled,
-                            _ => GoalOutcomeStatus::Aborted,
-                        };
-                        break;
-                    }
+                if should_replace {
+                    self.dispatch = Some(target);
                 }
             }
-
-            GoalExecutionOutcome {
-                seq: ctx.seq,
-                target: ctx.target,
-                status: final_status,
-            }
-        })
-        .map(move |res| {
-            res.unwrap_or(GoalExecutionOutcome {
-                seq: fallback_seq,
-                target: fallback_target,
-                status: GoalOutcomeStatus::Aborted,
-            })
-        })
-}
-
-/// Clears `active_goal` if it matches `outcome_seq` and returns whether this
-/// outcome belongs to a superseded (or no-longer-active) goal.
-fn consume_active_goal_outcome(state: &mut AgentGoalState, outcome_seq: u64) -> bool {
-    if let Some(active) = state.active_goal.as_ref() {
-        if active.seq == outcome_seq {
-            let was_superseded = active.superseded;
-            state.active_goal = None;
-            return was_superseded;
         }
     }
-    true
 }
 
-/// Step 3 (Blocking): Reconciles the finished goal outcome with `ProgressTracker`,
-/// re-dispatching if orientation is not yet satisfied or releasing holds and
-/// publishing `PlanError` on abort / docking failure.
-fn reconcile_goal_outcome(
-    Blocking {
-        request: outcome, ..
-    }: Blocking<GoalExecutionOutcome>,
-    mut commands: Commands,
-    nav_services: Res<InnerNavigationServices>,
-    clients: Query<&InnerNavigationClient>,
-    mut cancelling_inner: Query<&mut CancellingInnerNavigation>,
-    current_nav_requests: Query<&CurrentNavigationRequest>,
-    mut cancelled_sessions: Query<&mut CancelledNavigationSessions>,
-    error_publishers: Query<&PlanErrorPublisher>,
-    mut progress_query: Query<(
-        &Nav2Agent,
-        &mut ProgressTracker,
-        &ProgressPublisher,
-        &mut LatestProgress,
-        Option<&CurrentSafeZone>,
-        Option<&AmclPose>,
-        Option<&AgentPose>,
-        Option<&LatestInnerFeedbackPose>,
-    )>,
+async fn cancel_handle_bounded(handle: &Arc<dyn NavActionStrategy>, context: &str) {
+    if with_timeout(INNER_CANCEL_TIMEOUT, handle.cancel_and_wait())
+        .await
+        .is_none()
+    {
+        warn!(
+            "Timed out after {:?} waiting for inner Nav2 cancellation ({})",
+            INNER_CANCEL_TIMEOUT, context
+        );
+    }
+}
+
+/// Single serialized async actor per robot owning all inner Nav2 RPCs.
+///
+/// Guarantees:
+/// - At most one inner RPC (`start_goal` or `cancel_and_wait`) is ever in flight.
+/// - Cancelling an active or mid-request goal always cancels its exact goal handle
+///   (with a bounded timeout) before starting any subsequent goal (no `cancel_all_goals()` race).
+/// - Consecutive `NavigateToPose` goals preempt in-place inside Nav2's `bt_navigator`,
+///   retaining the previous cancel handle as a fallback if the next `start_goal` fails;
+///   switching between `NavigateToPose`, `DockRobot`, and `UndockRobot` cancels the
+///   previous handle and awaits termination before dispatching the next goal.
+pub async fn run_inner_nav_actor<B: InnerNavBackend>(
+    backend: B,
+    mut cmd_rx: UnboundedReceiver<InnerNavCommand>,
+    event_tx: Sender<InnerNavEvent>,
 ) {
-    let agent = outcome.target.agent;
-    let was_superseded = clients
-        .get(agent)
-        .ok()
-        .and_then(|client| client.state.lock().ok())
-        .map(|mut state| consume_active_goal_outcome(&mut state, outcome.seq))
-        .unwrap_or(true);
+    let mut pending_dispatch: Option<InnerNavigationTarget> = None;
+    let mut previous_nav_handle: Option<Arc<dyn NavActionStrategy>> = None;
+    let mut cmd_closed = false;
 
-    if was_superseded {
+    loop {
+        let coalesced = match pending_dispatch.take() {
+            Some(target) => {
+                CoalescedCommands::from_first(InnerNavCommand::Dispatch(target), &mut cmd_rx)
+            }
+            None => {
+                if cmd_closed {
+                    break;
+                }
+                match cmd_rx.recv().await {
+                    Some(c) => CoalescedCommands::from_first(c, &mut cmd_rx),
+                    None => break,
+                }
+            }
+        };
+
+        let next_is_nav = matches!(
+            coalesced.dispatch.as_ref().map(|t| &t.action),
+            Some(InnerNavigationAction::NavigateToPose)
+        );
+        if coalesced.cancelled || !next_is_nav {
+            if let Some(prev) = previous_nav_handle.take() {
+                cancel_handle_bounded(&prev, "previous nav goal cancelled or switched action")
+                    .await;
+            }
+        }
+
+        let Some(target) = coalesced.dispatch else {
+            continue;
+        };
+
+        // Phase 1: Request goal acceptance while watching for incoming Cancel/Dispatch.
+        let mut interrupted: Option<CoalescedCommands> = None;
+        let started = {
+            let mut start_fut = backend.start_goal(&target).fuse();
+            let result = loop {
+                tokio::select! {
+                    res = &mut start_fut => break Some(res),
+                    maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
+                        match maybe_cmd {
+                            Some(next_cmd) => {
+                                let batch = CoalescedCommands::from_first(next_cmd, &mut cmd_rx);
+                                let should_interrupt = batch.cancelled
+                                    || batch.dispatch.as_ref().is_some_and(|next_target| {
+                                        should_preempt_goal(
+                                            &next_target.safe_zone_id,
+                                            &next_target.action,
+                                            &target.safe_zone_id,
+                                            &target.action,
+                                        )
+                                    });
+                                if should_interrupt {
+                                    interrupted = Some(batch);
+                                    break None;
+                                }
+                            }
+                            None => cmd_closed = true,
+                        }
+                    }
+                }
+            };
+            if result.is_none() {
+                // Interrupted while start_goal was in flight: await acceptance (bounded) so we
+                // can cancel the exact handle if Nav2 accepted it, preventing orphan goals.
+                match with_timeout(INNER_CANCEL_TIMEOUT, start_fut).await {
+                    Some(Ok(running)) => {
+                        cancel_handle_bounded(&running.cancel_handle, "mid-request interrupt")
+                            .await;
+                    }
+                    Some(Err(_)) => {}
+                    None => {
+                        warn!(
+                            "Timed out after {:?} waiting for interrupted start_goal to resolve",
+                            INNER_CANCEL_TIMEOUT
+                        );
+                    }
+                }
+                if let Some(prev) = previous_nav_handle.take() {
+                    cancel_handle_bounded(&prev, "interrupted after in-place nav preemption").await;
+                }
+            }
+            result
+        };
+
+        let mut running = match started {
+            Some(Ok(running)) => {
+                // New goal accepted by Nav2; any prior in-place NavigateToPose is now superseded.
+                previous_nav_handle = None;
+                running
+            }
+            Some(Err(status)) => {
+                // New goal failed/rejected: cancel any prior in-place NavigateToPose handle so
+                // the robot does not keep driving to a stale target.
+                if let Some(prev) = previous_nav_handle.take() {
+                    cancel_handle_bounded(&prev, "replacement NavigateToPose failed to start")
+                        .await;
+                }
+                let _ = event_tx.send(InnerNavEvent::Finished {
+                    target,
+                    status,
+                    requested_by_us: false,
+                });
+                continue;
+            }
+            None => {
+                let _ = event_tx.send(InnerNavEvent::Finished {
+                    target,
+                    status: GoalOutcomeStatus::Cancelled,
+                    requested_by_us: true,
+                });
+                pending_dispatch = interrupted.and_then(|b| b.dispatch);
+                continue;
+            }
+        };
+
+        // Phase 2: Stream feedback and await completion while watching for Cancel/Dispatch.
+        loop {
+            tokio::select! {
+                maybe_ev = running.events.next() => {
+                    match maybe_ev {
+                        Some(InnerGoalStreamEvent::Feedback(fb)) => {
+                            let _ = event_tx.send(InnerNavEvent::Feedback {
+                                safe_zone_id: target.safe_zone_id.clone(),
+                                feedback: fb,
+                            });
+                        }
+                        Some(InnerGoalStreamEvent::Finished(status)) => {
+                            if target.action.holds_pre_waypoint_progress() {
+                                info!(
+                                    "Inner actor received terminal outcome {:?} for {:?} (SafeZone {:?}).",
+                                    status, target.action, target.safe_zone_id
+                                );
+                            }
+                            let _ = event_tx.send(InnerNavEvent::Finished {
+                                target,
+                                status,
+                                requested_by_us: false,
+                            });
+                            break;
+                        }
+                        None => {
+                            let fallback = match target.action {
+                                InnerNavigationAction::DockRobot { .. } => {
+                                    GoalOutcomeStatus::DockingFailed {
+                                        error_code: 0,
+                                        msg: "DockRobot stream ended unexpectedly".to_string(),
+                                    }
+                                }
+                                InnerNavigationAction::UndockRobot => {
+                                    GoalOutcomeStatus::UndockingFailed {
+                                        error_code: 0,
+                                        msg: "UndockRobot stream ended unexpectedly".to_string(),
+                                    }
+                                }
+                                InnerNavigationAction::NavigateToPose => GoalOutcomeStatus::Aborted,
+                            };
+                            let _ = event_tx.send(InnerNavEvent::Finished {
+                                target,
+                                status: fallback,
+                                requested_by_us: false,
+                            });
+                            break;
+                        }
+                    }
+                }
+                maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
+                    match maybe_cmd {
+                        Some(next_cmd) => {
+                            let batch = CoalescedCommands::from_first(next_cmd, &mut cmd_rx);
+                            if batch.cancelled {
+                                cancel_handle_bounded(&running.cancel_handle, "external cancel")
+                                    .await;
+                                let _ = event_tx.send(InnerNavEvent::Finished {
+                                    target,
+                                    status: GoalOutcomeStatus::Cancelled,
+                                    requested_by_us: true,
+                                });
+                                pending_dispatch = batch.dispatch;
+                                break;
+                            }
+                            if let Some(next_target) = batch.dispatch {
+                                if !should_preempt_goal(
+                                    &next_target.safe_zone_id,
+                                    &next_target.action,
+                                    &target.safe_zone_id,
+                                    &target.action,
+                                ) {
+                                    continue;
+                                }
+                                let both_nav = matches!(
+                                    (&target.action, &next_target.action),
+                                    (
+                                        InnerNavigationAction::NavigateToPose,
+                                        InnerNavigationAction::NavigateToPose
+                                    )
+                                );
+                                if both_nav {
+                                    previous_nav_handle = Some(Arc::clone(&running.cancel_handle));
+                                } else {
+                                    cancel_handle_bounded(
+                                        &running.cancel_handle,
+                                        "action-type preemption",
+                                    )
+                                    .await;
+                                }
+                                let _ = event_tx.send(InnerNavEvent::Finished {
+                                    target,
+                                    status: GoalOutcomeStatus::Cancelled,
+                                    requested_by_us: true,
+                                });
+                                pending_dispatch = Some(next_target);
+                                break;
+                            }
+                        }
+                        None => cmd_closed = true,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct InnerNavigationClientPlugin {}
+
+impl Plugin for InnerNavigationClientPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_event::<InnerNavigationTarget>()
+            .add_event::<CancelInnerForAgent>()
+            .add_observer(create_inner_navigation_client);
+    }
+}
+
+fn create_inner_navigation_client(
+    trigger: Trigger<OnAdd, Nav2Agent>,
+    mut commands: Commands,
+    agents: Query<&Nav2Agent>,
+    node: Res<RclrsNode>,
+    executor_commands: Res<RclrsExecutorCommands>,
+) {
+    let e = trigger.target();
+    let Ok(agent_name) = agents.get(e).map(|agent| agent.name.clone()) else {
         return;
+    };
+    let nav_action = format!("{}/inner/navigate_to_pose", agent_name);
+    let dock_action = format!("{}/inner/dock_robot", agent_name);
+    let undock_action = format!("{}/inner/undock_robot", agent_name);
+
+    let backend = RosInnerNavBackend {
+        nav_client: Arc::new(RosActionClient::<NavigateToPose>::new(&node, nav_action)),
+        dock_client: Arc::new(RosActionClient::<DockRobot>::new(&node, dock_action)),
+        undock_client: Arc::new(RosActionClient::<UndockRobot>::new(&node, undock_action)),
+    };
+
+    let (cmd_tx, cmd_rx) = unbounded_channel::<InnerNavCommand>();
+    let (event_tx, event_rx) = unbounded::<InnerNavEvent>();
+
+    let _ = executor_commands.run(run_inner_nav_actor(backend, cmd_rx, event_tx));
+
+    commands
+        .entity(e)
+        .insert(InnerNavigationClient::from_channels(cmd_tx, event_rx));
+}
+
+/// Releases any pre-waypoint holds on `ProgressTracker`, publishes `MODE_IDLE`
+/// progress if a publisher is present, fails the active session on `AgentNavState`,
+/// and publishes a `PlanError` with `CODE_UNSPECIFIED_ERROR`.
+fn handle_terminal_inner_failure(
+    agent: Entity,
+    safe_zone_id: &SafeZoneId,
+    error_message: String,
+    nav_state: &mut AgentNavState,
+    error_pub: Option<&PlanErrorPublisher>,
+    agent_comp: &Nav2Agent,
+    tracker: Option<&mut ProgressTracker>,
+    progress_pub: Option<&ProgressPublisher>,
+    latest_progress: Option<&mut LatestProgress>,
+    amcl_pose: Option<&AmclPose>,
+    agent_pose: Option<&AgentPose>,
+    latest_fb_pose: Option<&LatestInnerFeedbackPose>,
+) {
+    let current_sz_id = nav_state.current_safe_zone().map(|sz| sz.id.clone());
+
+    if let Some(tracker) = tracker {
+        tracker.force_release_holds();
+        if tracker.plan_id.is_some() {
+            if let (Some(progress_pub), Some(latest_progress)) = (progress_pub, latest_progress) {
+                let fb_pose = latest_fb_pose.and_then(|p| p.0.as_ref());
+                let current_pose = amcl_pose
+                    .filter(|_| agent_comp.localized)
+                    .map(|p| p.xy_yaw())
+                    .or_else(|| fb_pose.map(|p| AgentPose(p.clone()).xy_yaw()))
+                    .or_else(|| agent_pose.map(|p| p.xy_yaw()));
+                let updated_prog =
+                    tracker.compute_progress(current_pose, latest_progress.0.as_ref());
+                let pose = amcl_pose
+                    .filter(|_| agent_comp.localized)
+                    .map(|p| PoseStamped {
+                        header: p.0.header.clone(),
+                        pose: p.0.pose.pose.clone(),
+                    })
+                    .or_else(|| fb_pose.cloned())
+                    .or_else(|| agent_pose.map(|p| p.0.clone()))
+                    .unwrap_or_default();
+                let sz_id = current_sz_id.as_ref().or(Some(safe_zone_id));
+                let mode = tracker.execution_mode(false);
+                let progress_msg = build_progress_status(pose, mode, Some(&updated_prog), sz_id);
+                let _ = progress_pub.publisher.publish(progress_msg.clone());
+                latest_progress.0 = Some(progress_msg);
+            }
+        }
     }
 
-    match outcome.status {
-        GoalOutcomeStatus::Cancelled => {
-            if let Ok(mut cancelling) = cancelling_inner.get_mut(agent) {
-                info!(
-                    "[{:?}] Goal cancelled. Marking cancellation as success.",
-                    agent.index()
-                );
-                cancelling.success = true;
-            }
+    nav_state.fail_session(&safe_zone_id.plan_id.destination_session);
+
+    if let Some(publisher) = error_pub {
+        let plan_error = PlanError {
+            error: RmfError {
+                code: RmfError::CODE_UNSPECIFIED_ERROR,
+                message: error_message.clone(),
+                parameters: String::new(),
+            },
+            plan_id: safe_zone_id.plan_id.clone(),
+        };
+        if let Err(e) = publisher.publisher.publish(plan_error) {
+            error!(
+                "Failed to publish PlanError for agent {:?}: {:?}",
+                agent.index(),
+                e
+            );
+        } else {
+            warn!(
+                "[{:?}] {}; published PlanError (CODE_UNSPECIFIED_ERROR).",
+                agent.index(),
+                error_message
+            );
         }
-        GoalOutcomeStatus::Succeeded => {
-            if let Ok((
-                agent_comp,
-                mut tracker,
-                progress_pub,
-                mut latest_progress,
-                current_safe_zone,
-                amcl_pose,
-                agent_pose,
-                latest_fb_pose,
-            )) = progress_query.get_mut(agent)
-            {
-                let matches_sz = current_safe_zone
-                    .and_then(|csz| csz.0.as_ref())
-                    .map(|sz| sz.id == outcome.target.safe_zone_id)
-                    .unwrap_or(true);
-                if matches_sz
-                    && tracker.plan_id.as_ref() == Some(&outcome.target.safe_zone_id.plan_id)
-                {
-                    if outcome.target.action.holds_pre_waypoint_progress() {
-                        tracker.mark_action_completed();
-                    }
-                    let fb_pose = latest_fb_pose.and_then(|p| p.0.as_ref());
-                    let current_pose = amcl_pose
-                        .filter(|_| agent_comp.localized)
-                        .map(|p| p.xy_yaw())
-                        .or_else(|| fb_pose.map(|p| AgentPose(p.clone()).xy_yaw()))
-                        .or_else(|| agent_pose.map(|p| p.xy_yaw()));
-                    if !tracker.is_target_pose_satisfied(current_pose) {
-                        warn!(
-                            "[{:?}] Nav2 reported goal succeeded before target pose was satisfied (current={:?}); retrying goal {:?}.",
-                            agent.index(),
-                            current_pose,
-                            outcome.target.safe_zone_id,
-                        );
-                        let _ = commands
-                            .request(outcome.target, nav_services.dispatch_target.clone())
-                            .detach();
-                        return;
-                    }
-                    if let Some(reached_prog) =
-                        tracker.mark_target_reached(latest_progress.0.as_ref())
-                    {
-                        let pose = amcl_pose
-                            .filter(|_| agent_comp.localized)
-                            .map(|p| PoseStamped {
-                                header: p.0.header.clone(),
-                                pose: p.0.pose.pose.clone(),
-                            })
-                            .or_else(|| fb_pose.cloned())
-                            .or_else(|| agent_pose.map(|p| p.0.clone()))
-                            .unwrap_or_default();
-                        let sz_id = current_safe_zone
-                            .and_then(|csz| csz.0.as_ref().map(|sz| &sz.id))
-                            .or(Some(&outcome.target.safe_zone_id));
-                        let mode = tracker.execution_mode(true);
-                        let progress_msg =
-                            build_progress_status(pose, mode, Some(&reached_prog), sz_id);
-                        if latest_progress.0.as_ref() != Some(&progress_msg) {
-                            let _ = progress_pub.publisher.publish(progress_msg.clone());
-                            latest_progress.0 = Some(progress_msg);
-                        }
-                    }
+    }
+}
+
+/// Applies a single [`InnerNavEvent`] to an agent's unified [`AgentNavState`].
+///
+/// Returns `Some(retry_target)` when a `Succeeded` outcome arrived before target pose
+/// satisfaction and should be re-dispatched, and `Some(pose)` when feedback updated
+/// the agent's pose.
+pub(crate) fn apply_inner_nav_event(
+    agent: Entity,
+    event: InnerNavEvent,
+    nav_state: &mut AgentNavState,
+    inner_client: &InnerNavigationClient,
+    agent_comp: &Nav2Agent,
+    error_pub: Option<&PlanErrorPublisher>,
+    tracker: Option<&mut ProgressTracker>,
+    progress_pub: Option<&ProgressPublisher>,
+    latest_progress: Option<&mut LatestProgress>,
+    amcl_pose: Option<&AmclPose>,
+    agent_pose: Option<&AgentPose>,
+    latest_fb_pose: Option<&mut LatestInnerFeedbackPose>,
+) -> Option<PoseStamped> {
+    match event {
+        InnerNavEvent::Feedback {
+            safe_zone_id,
+            feedback,
+        } => {
+            if !nav_state.is_executing_safe_zone(&safe_zone_id) {
+                return None;
+            }
+            let current_pose = feedback.current_pose.clone();
+            if let Some(fb_pose) = latest_fb_pose {
+                fb_pose.0 = Some(current_pose.clone());
+            }
+            if let Some(req) = nav_state.active_request() {
+                if &safe_zone_id.plan_id.destination_session == req.session() {
+                    req.send_feedback(feedback);
                 }
             }
+            Some(current_pose)
         }
-        GoalOutcomeStatus::DockingFailed { error_code, msg }
-        | GoalOutcomeStatus::UndockingFailed { error_code, msg } => {
-            if let Ok((
-                agent_comp,
-                mut tracker,
-                progress_pub,
-                mut latest_progress,
-                current_safe_zone,
-                amcl_pose,
-                agent_pose,
-                latest_fb_pose,
-            )) = progress_query.get_mut(agent)
-            {
-                tracker.force_release_holds();
-                if tracker.plan_id.is_some() {
-                    let fb_pose = latest_fb_pose.and_then(|p| p.0.as_ref());
-                    let current_pose = amcl_pose
-                        .filter(|_| agent_comp.localized)
-                        .map(|p| p.xy_yaw())
-                        .or_else(|| fb_pose.map(|p| AgentPose(p.clone()).xy_yaw()))
-                        .or_else(|| agent_pose.map(|p| p.xy_yaw()));
-                    let updated_prog =
-                        tracker.compute_progress(current_pose, latest_progress.0.as_ref());
-                    let pose = amcl_pose
-                        .filter(|_| agent_comp.localized)
-                        .map(|p| PoseStamped {
-                            header: p.0.header.clone(),
-                            pose: p.0.pose.pose.clone(),
-                        })
-                        .or_else(|| fb_pose.cloned())
-                        .or_else(|| agent_pose.map(|p| p.0.clone()))
-                        .unwrap_or_default();
-                    let sz_id = current_safe_zone
-                        .and_then(|csz| csz.0.as_ref().map(|sz| &sz.id))
-                        .or(Some(&outcome.target.safe_zone_id));
-                    let mode = tracker.execution_mode(false);
-                    let progress_msg =
-                        build_progress_status(pose, mode, Some(&updated_prog), sz_id);
-                    let _ = progress_pub.publisher.publish(progress_msg.clone());
-                    latest_progress.0 = Some(progress_msg);
+        InnerNavEvent::Finished {
+            target,
+            status,
+            requested_by_us,
+        } => {
+            if requested_by_us || !nav_state.is_executing_safe_zone(&target.safe_zone_id) {
+                if !requested_by_us && target.action.holds_pre_waypoint_progress() {
+                    warn!(
+                        "[{:?}] Dropping InnerNavEvent::Finished ({:?}) for {:?} (SafeZone {:?}): not executing this safe zone (current_sz={:?}).",
+                        agent_comp.name,
+                        status,
+                        target.action,
+                        target.safe_zone_id,
+                        nav_state.current_safe_zone().map(|sz| &sz.id)
+                    );
                 }
+                return None;
+            }
+            if tracker.as_deref().is_some_and(|t| {
+                t.plan_id.as_ref() == Some(&target.safe_zone_id.plan_id)
+                    && t.active_action != target.action
+            }) {
+                if target.action.holds_pre_waypoint_progress() {
+                    warn!(
+                        "[{:?}] Dropping InnerNavEvent::Finished ({:?}) for {:?} (SafeZone {:?}): tracker active_action mismatch ({:?}).",
+                        agent_comp.name,
+                        status,
+                        target.action,
+                        target.safe_zone_id,
+                        tracker.as_deref().map(|t| &t.active_action)
+                    );
+                }
+                return None;
             }
 
-            if let Ok(current_nav_req) = current_nav_requests.get(agent) {
-                if current_nav_req.session()
-                    == &outcome.target.safe_zone_id.plan_id.destination_session
-                {
-                    if let Ok(mut cancelled) = cancelled_sessions.get_mut(agent) {
-                        for session in current_nav_req.superseded_sessions() {
-                            cancelled.insert(session.clone());
-                        }
-                        cancelled.insert(current_nav_req.session().clone());
-                    }
-                    current_nav_req.cancel();
-                    commands.entity(agent).remove::<CurrentNavigationRequest>();
+            match status {
+                GoalOutcomeStatus::Cancelled => {
+                    handle_terminal_inner_failure(
+                        agent,
+                        &target.safe_zone_id,
+                        format!(
+                            "Inner navigation goal ({:?}) cancelled externally by Nav2 for agent {:?}",
+                            target.action,
+                            agent.index()
+                        ),
+                        nav_state,
+                        error_pub,
+                        agent_comp,
+                        tracker,
+                        progress_pub,
+                        latest_progress,
+                        amcl_pose,
+                        agent_pose,
+                        latest_fb_pose.as_deref(),
+                    );
                 }
-            }
+                GoalOutcomeStatus::Succeeded => {
+                    let session_inactive = nav_state
+                        .is_session_inactive(&target.safe_zone_id.plan_id.destination_session);
+                    let current_sz_id = nav_state.current_safe_zone().map(|sz| sz.id.clone());
 
-            if let Ok(publisher) = error_publishers.get(agent) {
-                let plan_error = PlanError {
-                    error: RmfError {
-                        code: RmfError::CODE_UNSPECIFIED_ERROR,
-                        message: format!(
+                    if let Some(tracker) = tracker {
+                        let matches_sz = current_sz_id
+                            .as_ref()
+                            .map(|id| id == &target.safe_zone_id)
+                            .unwrap_or(true);
+                        if matches_sz
+                            && tracker.plan_id.as_ref() == Some(&target.safe_zone_id.plan_id)
+                        {
+                            if target.action.holds_pre_waypoint_progress() {
+                                info!(
+                                    "[{:?}] Inner action {:?} succeeded for SafeZone {:?}.",
+                                    agent_comp.name, target.action, target.safe_zone_id
+                                );
+                                tracker.mark_action_completed();
+                            }
+                            let fb_pose = latest_fb_pose.as_deref().and_then(|p| p.0.as_ref());
+                            let current_pose = amcl_pose
+                                .filter(|_| agent_comp.localized)
+                                .map(|p| p.xy_yaw())
+                                .or_else(|| fb_pose.map(|p| AgentPose(p.clone()).xy_yaw()))
+                                .or_else(|| agent_pose.map(|p| p.xy_yaw()));
+                            if !tracker.is_target_pose_satisfied(current_pose) {
+                                if session_inactive {
+                                    return None;
+                                }
+                                if target.retry_count < MAX_TARGET_POSE_RETRIES {
+                                    let mut retry_target = target;
+                                    retry_target.retry_count += 1;
+                                    warn!(
+                                        "[{:?}] Nav2 reported goal succeeded before target pose was satisfied (current={:?}); retrying goal {:?} ({}/{}).",
+                                        agent.index(),
+                                        current_pose,
+                                        retry_target.safe_zone_id,
+                                        retry_target.retry_count,
+                                        MAX_TARGET_POSE_RETRIES,
+                                    );
+                                    inner_client.dispatch(retry_target);
+                                    return None;
+                                }
+                                warn!(
+                                    "[{:?}] Nav2 target pose still unsatisfied after {} retries (current={:?}); accepting goal {:?}.",
+                                    agent.index(),
+                                    MAX_TARGET_POSE_RETRIES,
+                                    current_pose,
+                                    target.safe_zone_id,
+                                );
+                            }
+                            let prev_progress =
+                                latest_progress.as_deref().and_then(|lp| lp.0.as_ref());
+                            if let Some(reached_prog) = tracker.mark_target_reached(prev_progress) {
+                                if let (Some(progress_pub), Some(latest_progress)) =
+                                    (progress_pub, latest_progress)
+                                {
+                                    let pose = amcl_pose
+                                        .filter(|_| agent_comp.localized)
+                                        .map(|p| PoseStamped {
+                                            header: p.0.header.clone(),
+                                            pose: p.0.pose.pose.clone(),
+                                        })
+                                        .or_else(|| fb_pose.cloned())
+                                        .or_else(|| agent_pose.map(|p| p.0.clone()))
+                                        .unwrap_or_default();
+                                    let sz_id =
+                                        current_sz_id.as_ref().or(Some(&target.safe_zone_id));
+                                    let mode = tracker.execution_mode(true);
+                                    let progress_msg = build_progress_status(
+                                        pose,
+                                        mode,
+                                        Some(&reached_prog),
+                                        sz_id,
+                                    );
+                                    if latest_progress.0.as_ref() != Some(&progress_msg) {
+                                        let _ =
+                                            progress_pub.publisher.publish(progress_msg.clone());
+                                        latest_progress.0 = Some(progress_msg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    nav_state.mark_inner_goal_completed(&target.safe_zone_id);
+                }
+                GoalOutcomeStatus::DockingFailed { error_code, msg }
+                | GoalOutcomeStatus::UndockingFailed { error_code, msg } => {
+                    handle_terminal_inner_failure(
+                        agent,
+                        &target.safe_zone_id,
+                        format!(
                             "Docking/undocking action failed for agent {:?} (code={}): {}",
                             agent.index(),
                             error_code,
                             msg
                         ),
-                        parameters: String::new(),
-                    },
-                    plan_id: outcome.target.safe_zone_id.plan_id.clone(),
-                };
-                if let Err(e) = publisher.publisher.publish(plan_error) {
-                    error!(
-                        "Failed to publish PlanError for agent {:?}: {:?}",
-                        agent.index(),
-                        e
-                    );
-                } else {
-                    warn!(
-                        "[{:?}] Docking action failed (code={}, msg='{}'); gave up and published PlanError (CODE_UNSPECIFIED_ERROR).",
-                        agent.index(),
-                        error_code,
-                        msg
+                        nav_state,
+                        error_pub,
+                        agent_comp,
+                        tracker,
+                        progress_pub,
+                        latest_progress,
+                        amcl_pose,
+                        agent_pose,
+                        latest_fb_pose.as_deref(),
                     );
                 }
+                GoalOutcomeStatus::Aborted => {
+                    if let Some(publisher) = error_pub {
+                        let plan_error = PlanError {
+                            error: RmfError {
+                                code: PlanError::CODE_PATH_BLOCKED,
+                                message: format!(
+                                    "Nav2 goal aborted for agent {:?}: path blocked within safe zone",
+                                    agent.index()
+                                ),
+                                parameters: String::new(),
+                            },
+                            plan_id: target.safe_zone_id.plan_id.clone(),
+                        };
+                        if let Err(e) = publisher.publisher.publish(plan_error) {
+                            error!(
+                                "Failed to publish PlanError for agent {:?}: {:?}",
+                                agent.index(),
+                                e
+                            );
+                        } else {
+                            warn!(
+                                "[{:?}] Goal aborted by Nav2! Published PlanError CODE_PATH_BLOCKED to ~/plan/error.",
+                                agent.index()
+                            );
+                        }
+                    }
+                }
             }
+            None
         }
-        GoalOutcomeStatus::Aborted => {
-            if let Ok(publisher) = error_publishers.get(agent) {
-                let plan_error = PlanError {
-                    error: RmfError {
-                        code: PlanError::CODE_PATH_BLOCKED,
-                        message: format!(
-                            "Nav2 goal aborted for agent {:?}: path blocked within safe zone",
-                            agent.index()
-                        ),
-                        parameters: String::new(),
-                    },
-                    plan_id: outcome.target.safe_zone_id.plan_id.clone(),
-                };
-                if let Err(e) = publisher.publisher.publish(plan_error) {
-                    error!(
-                        "Failed to publish PlanError for agent {:?}: {:?}",
-                        agent.index(),
-                        e
-                    );
-                } else {
-                    warn!(
-                        "[{:?}] Goal aborted by Nav2! Published PlanError CODE_PATH_BLOCKED to ~/plan/error.",
-                        agent.index()
-                    );
+    }
+}
+
+/// Crossflow tick step: drains feedback and terminal outcomes emitted by each agent's
+/// serialized inner-navigation actor and applies them synchronously to `AgentNavState`.
+pub(crate) fn process_inner_nav_events_service(
+    _: Blocking<()>,
+    mut commands: Commands,
+    mut agents: Query<(
+        Entity,
+        &Nav2Agent,
+        &InnerNavigationClient,
+        &mut AgentNavState,
+        Option<&PlanErrorPublisher>,
+        Option<&mut ProgressTracker>,
+        Option<&ProgressPublisher>,
+        Option<&mut LatestProgress>,
+        Option<&AmclPose>,
+        Option<&AgentPose>,
+        Option<&mut LatestInnerFeedbackPose>,
+    )>,
+) {
+    for (
+        entity,
+        agent_comp,
+        inner_client,
+        mut nav_state,
+        error_pub,
+        mut tracker,
+        progress_pub,
+        mut latest_progress,
+        amcl_pose,
+        agent_pose,
+        mut latest_fb_pose,
+    ) in agents.iter_mut()
+    {
+        while let Some(event) = inner_client.try_recv_event() {
+            if let Some(pose) = apply_inner_nav_event(
+                entity,
+                event,
+                &mut nav_state,
+                inner_client,
+                agent_comp,
+                error_pub,
+                tracker.as_deref_mut(),
+                progress_pub,
+                latest_progress.as_deref_mut(),
+                amcl_pose,
+                agent_pose,
+                latest_fb_pose.as_deref_mut(),
+            ) {
+                commands.entity(entity).insert(AgentPose(pose.clone()));
+                if latest_fb_pose.is_none() {
+                    commands
+                        .entity(entity)
+                        .insert(LatestInnerFeedbackPose(Some(pose)));
                 }
             }
         }
     }
 }
 
-pub fn should_publish_path_blocked(
-    completed_goal_id: &SafeZoneId,
-    active_goal: Option<(&SafeZoneId, bool)>,
-) -> bool {
-    matches!(
-        active_goal,
-        Some((active_goal_id, false)) if active_goal_id == completed_goal_id
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        navigation_server::{NavigationActionUpdate, NavigationRequest},
+        safe_zone::{seq_to_stamp, PendingNavigationTarget},
+        state::{ActiveNavRequest, AgentNavPhase},
+    };
+    use ros_env::{nav2_msgs::msg::Costmap, rmf_prototype_msgs::msg::SafeZone};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    use tokio::sync::{mpsc, oneshot};
 
     fn safe_zone_id(session: u8, plan_version: u64, safe_zone_version: u64) -> SafeZoneId {
         let mut id = SafeZoneId::default();
@@ -1166,53 +1598,49 @@ mod tests {
         id
     }
 
-    #[test]
-    fn current_abort_publishes_path_blocked() {
-        let completed = safe_zone_id(1, 3, 7);
+    fn make_executing_nav_state(
+        sz_id: &SafeZoneId,
+    ) -> (
+        AgentNavState,
+        mpsc::UnboundedReceiver<NavigationActionUpdate>,
+    ) {
+        let mut req = NavigationRequest::new(Entity::PLACEHOLDER, PoseStamped::default());
+        req.plan_id = sz_id.plan_id.clone();
+        let (fb_tx, fb_rx) = mpsc::unbounded_channel::<NavigationActionUpdate>();
+        let (_cancel_tx, cancel_rx) = mpsc::unbounded_channel();
 
-        assert!(should_publish_path_blocked(
-            &completed,
-            Some((&completed, false)),
-        ));
+        let mut state = AgentNavState::default();
+        state.accept_new_request(ActiveNavRequest::new(req, fb_tx, cancel_rx));
+
+        let mut sz = SafeZone::default();
+        sz.id = sz_id.clone();
+        let mut cm = Costmap::default();
+        cm.header.stamp = seq_to_stamp(1);
+        let pending = PendingNavigationTarget {
+            required_seq: 1,
+            target: InnerNavigationTarget::new(Entity::PLACEHOLDER, sz_id.clone(), 5.0, 5.0, 0.0),
+            target_xy_yaw: (5.0, 5.0, 0.0),
+            costmap: cm,
+            last_published: std::time::Instant::now(),
+        };
+        state.queue_safe_zone_target(sz, pending);
+        state.handshake.acked_seq = 1;
+        assert!(state.try_promote_pending_target().is_some());
+        (state, fb_rx)
     }
 
-    #[test]
-    fn intentionally_superseded_abort_is_ignored() {
-        let completed = safe_zone_id(1, 3, 7);
-
-        assert!(!should_publish_path_blocked(
-            &completed,
-            Some((&completed, true)),
-        ));
-    }
-
-    #[test]
-    fn abort_from_older_plan_is_ignored() {
-        let completed = safe_zone_id(1, 3, 7);
-        let active = safe_zone_id(1, 4, 1);
-
-        assert!(!should_publish_path_blocked(
-            &completed,
-            Some((&active, false)),
-        ));
-    }
-
-    #[test]
-    fn abort_from_older_safe_zone_is_ignored() {
-        let completed = safe_zone_id(1, 3, 7);
-        let active = safe_zone_id(1, 3, 8);
-
-        assert!(!should_publish_path_blocked(
-            &completed,
-            Some((&active, false)),
-        ));
-    }
-
-    #[test]
-    fn abort_without_an_active_goal_is_ignored() {
-        let completed = safe_zone_id(1, 3, 7);
-
-        assert!(!should_publish_path_blocked(&completed, None));
+    fn make_test_client() -> (
+        InnerNavigationClient,
+        UnboundedReceiver<InnerNavCommand>,
+        Sender<InnerNavEvent>,
+    ) {
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (event_tx, event_rx) = unbounded();
+        (
+            InnerNavigationClient::from_channels(cmd_tx, event_rx),
+            cmd_rx,
+            event_tx,
+        )
     }
 
     #[test]
@@ -1228,162 +1656,6 @@ mod tests {
         assert!(is_safe_zone_newer(&sz_new_session, &sz_next_plan));
     }
 
-    struct MockNavActionStrategy;
-
-    impl NavActionStrategy for MockNavActionStrategy {
-        fn is_cancellation_accepted<'a>(
-            &'a self,
-        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-            Box::pin(async { true })
-        }
-    }
-
-    fn active_goal(seq: u64, superseded: bool) -> ActiveInnerGoal {
-        ActiveInnerGoal {
-            seq,
-            safe_zone_id: safe_zone_id(1, 1, seq),
-            action: InnerNavigationAction::NavigateToPose,
-            superseded,
-            goal_client: None,
-        }
-    }
-
-    #[test]
-    fn register_or_cancel_handle_cancels_stale_goal_when_newer_goal_is_active() {
-        let state = Arc::new(Mutex::new(AgentGoalState {
-            next_seq: 2,
-            cancelled_up_to_seq: 0,
-            last_action: Some(InnerNavigationAction::NavigateToPose),
-            active_goal: Some(active_goal(2, false)),
-        }));
-
-        let stale_handle: Arc<dyn NavActionStrategy> = Arc::new(MockNavActionStrategy);
-        let to_cancel = register_or_cancel_handle(&state, 1, stale_handle);
-
-        assert!(
-            to_cancel.is_some(),
-            "stale goal handle must be cancelled when a newer goal is already active"
-        );
-        let guard = state.lock().unwrap();
-        let active = guard.active_goal.as_ref().unwrap();
-        assert_eq!(active.seq, 2);
-        assert!(active.goal_client.is_none());
-    }
-
-    #[test]
-    fn register_or_cancel_handle_cancels_stale_goal_when_no_active_goal() {
-        let state = Arc::new(Mutex::new(AgentGoalState {
-            next_seq: 1,
-            cancelled_up_to_seq: 0,
-            last_action: Some(InnerNavigationAction::NavigateToPose),
-            active_goal: None,
-        }));
-
-        let stale_handle: Arc<dyn NavActionStrategy> = Arc::new(MockNavActionStrategy);
-        let to_cancel = register_or_cancel_handle(&state, 1, stale_handle);
-
-        assert!(
-            to_cancel.is_some(),
-            "handle must be cancelled when active_goal has already been cleared"
-        );
-    }
-
-    #[test]
-    fn register_or_cancel_handle_registers_matching_active_goal() {
-        let state = Arc::new(Mutex::new(AgentGoalState {
-            next_seq: 2,
-            cancelled_up_to_seq: 0,
-            last_action: Some(InnerNavigationAction::NavigateToPose),
-            active_goal: Some(active_goal(2, false)),
-        }));
-
-        let handle: Arc<dyn NavActionStrategy> = Arc::new(MockNavActionStrategy);
-        let to_cancel = register_or_cancel_handle(&state, 2, handle);
-
-        assert!(to_cancel.is_none());
-        let guard = state.lock().unwrap();
-        assert!(guard.active_goal.as_ref().unwrap().goal_client.is_some());
-    }
-
-    #[test]
-    fn register_or_cancel_handle_cancels_goal_at_or_below_cancelled_seq() {
-        let state = Arc::new(Mutex::new(AgentGoalState {
-            next_seq: 2,
-            cancelled_up_to_seq: 2,
-            last_action: Some(InnerNavigationAction::NavigateToPose),
-            active_goal: Some(active_goal(2, true)),
-        }));
-
-        let handle: Arc<dyn NavActionStrategy> = Arc::new(MockNavActionStrategy);
-        let to_cancel = register_or_cancel_handle(&state, 2, handle);
-
-        assert!(to_cancel.is_some());
-        let guard = state.lock().unwrap();
-        assert!(guard.active_goal.as_ref().unwrap().goal_client.is_none());
-    }
-
-    #[test]
-    fn consume_active_goal_outcome_marks_older_seq_superseded_without_clearing_newer_goal() {
-        let mut state = AgentGoalState {
-            next_seq: 2,
-            cancelled_up_to_seq: 0,
-            last_action: Some(InnerNavigationAction::NavigateToPose),
-            active_goal: Some(active_goal(2, false)),
-        };
-
-        assert!(consume_active_goal_outcome(&mut state, 1));
-        assert_eq!(state.active_goal.as_ref().map(|g| g.seq), Some(2));
-    }
-
-    #[test]
-    fn reconcile_goal_outcome_ignores_superseded_cancelled_goal_during_active_cancellation() {
-        let mut app = App::new();
-        app.add_plugins((TaskPoolPlugin::default(), CrossflowPlugin::default()));
-
-        let dispatch_target = app.spawn_service(|_: Blocking<InnerNavigationTarget>| {});
-        let cancel_agent = app.spawn_service(|_: Blocking<Entity>| {});
-        app.insert_resource(InnerNavigationServices {
-            dispatch_target,
-            cancel_agent,
-        });
-
-        let reconcile = app.spawn_service(reconcile_goal_outcome);
-        let agent = app
-            .world_mut()
-            .spawn(CancellingInnerNavigation { success: false })
-            .id();
-
-        let outcome = GoalExecutionOutcome {
-            seq: 1,
-            target: InnerNavigationTarget::new(agent, safe_zone_id(1, 1, 1), 0.0, 0.0, 0.0),
-            status: GoalOutcomeStatus::Cancelled,
-        };
-
-        let mut result = app
-            .world_mut()
-            .command(|commands| commands.request(outcome, reconcile).outcome());
-
-        let mut completed = false;
-        for _ in 0..5 {
-            app.update();
-            if let Some(res) = result.try_recv() {
-                assert!(res.is_ok());
-                completed = true;
-                break;
-            }
-        }
-        assert!(completed);
-
-        let cancelling = app
-            .world()
-            .get::<CancellingInnerNavigation>(agent)
-            .expect("CancellingInnerNavigation component should still exist");
-        assert!(
-            !cancelling.success,
-            "superseded cancelled goal must not mark an active cancellation as succeeded"
-        );
-    }
-
     #[test]
     fn preemption_triggers_on_action_upgrade_for_same_safe_zone() {
         let sz = safe_zone_id(1, 2, 3);
@@ -1393,21 +1665,1180 @@ mod tests {
         };
         let undock = InnerNavigationAction::UndockRobot;
 
-        // Same action on same SafeZoneId does not preempt.
         assert!(!should_preempt_goal(&sz, &nav, &sz, &nav));
         assert!(!should_preempt_goal(&sz, &dock, &sz, &dock));
         assert!(!should_preempt_goal(&sz, &undock, &sz, &undock));
 
-        // Action upgrades (NavigateToPose -> DockRobot / UndockRobot) preempt on the same SafeZoneId.
         assert!(should_preempt_goal(&sz, &dock, &sz, &nav));
         assert!(should_preempt_goal(&sz, &undock, &sz, &nav));
 
-        // Action downgrades (DockRobot / UndockRobot -> NavigateToPose) do NOT preempt on the same SafeZoneId.
         assert!(!should_preempt_goal(&sz, &nav, &sz, &dock));
         assert!(!should_preempt_goal(&sz, &nav, &sz, &undock));
 
-        // Newer SafeZoneId always preempts, even from DockRobot -> NavigateToPose.
         let newer_sz = safe_zone_id(1, 2, 4);
         assert!(should_preempt_goal(&newer_sz, &nav, &sz, &dock));
+    }
+
+    #[test]
+    fn unsolicited_inner_cancel_on_navigate_dock_and_undock_fails_session_and_releases_holds() {
+        for action in [
+            InnerNavigationAction::NavigateToPose,
+            InnerNavigationAction::DockRobot {
+                navigate_to_staging_pose: false,
+            },
+            InnerNavigationAction::UndockRobot,
+        ] {
+            let sz_id = safe_zone_id(7, 1, 1);
+            let (mut nav_state, mut fb_rx) = make_executing_nav_state(&sz_id);
+            let (client, _cmd_rx, _ev_tx) = make_test_client();
+            let agent_comp = Nav2Agent::new("robot0".to_string());
+
+            let mut tracker = ProgressTracker::default();
+            tracker.plan_id = Some(sz_id.plan_id.clone());
+            tracker.active_action = action.clone();
+
+            let event = InnerNavEvent::Finished {
+                target: InnerNavigationTarget::with_action(
+                    Entity::PLACEHOLDER,
+                    sz_id.clone(),
+                    5.0,
+                    5.0,
+                    0.0,
+                    action,
+                ),
+                status: GoalOutcomeStatus::Cancelled,
+                requested_by_us: false,
+            };
+
+            apply_inner_nav_event(
+                Entity::PLACEHOLDER,
+                event,
+                &mut nav_state,
+                &client,
+                &agent_comp,
+                None,
+                Some(&mut tracker),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+
+            assert!(matches!(nav_state.phase, AgentNavPhase::Idle));
+            assert!(nav_state.is_session_inactive(&sz_id.plan_id.destination_session));
+            assert!(matches!(
+                fb_rx.try_recv(),
+                Ok(NavigationActionUpdate::Cancelled)
+            ));
+            assert!(!tracker.is_holding_at_pre_waypoint());
+        }
+    }
+
+    #[test]
+    fn requested_by_us_cancel_and_stale_safe_zone_outcomes_are_ignored() {
+        let sz_id = safe_zone_id(12, 1, 2);
+        let (mut nav_state, mut fb_rx) = make_executing_nav_state(&sz_id);
+        let (client, _cmd_rx, _ev_tx) = make_test_client();
+        let agent_comp = Nav2Agent::new("robot0".to_string());
+        let mut tracker = ProgressTracker::default();
+
+        // 1. Cancellation requested by us for the active SafeZone is ignored (no double-fail).
+        apply_inner_nav_event(
+            Entity::PLACEHOLDER,
+            InnerNavEvent::Finished {
+                target: InnerNavigationTarget::new(
+                    Entity::PLACEHOLDER,
+                    sz_id.clone(),
+                    5.0,
+                    5.0,
+                    0.0,
+                ),
+                status: GoalOutcomeStatus::Cancelled,
+                requested_by_us: true,
+            },
+            &mut nav_state,
+            &client,
+            &agent_comp,
+            None,
+            Some(&mut tracker),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(nav_state.phase, AgentNavPhase::Executing { .. }));
+        assert!(fb_rx.try_recv().is_err());
+
+        // 2. Stale Abort or DockingFailed from an older SafeZoneId is ignored.
+        let older_sz = safe_zone_id(12, 1, 1);
+        for status in [
+            GoalOutcomeStatus::Aborted,
+            GoalOutcomeStatus::DockingFailed {
+                error_code: 901,
+                msg: "stale".to_string(),
+            },
+        ] {
+            apply_inner_nav_event(
+                Entity::PLACEHOLDER,
+                InnerNavEvent::Finished {
+                    target: InnerNavigationTarget::new(
+                        Entity::PLACEHOLDER,
+                        older_sz.clone(),
+                        5.0,
+                        5.0,
+                        0.0,
+                    ),
+                    status,
+                    requested_by_us: false,
+                },
+                &mut nav_state,
+                &client,
+                &agent_comp,
+                None,
+                Some(&mut tracker),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        assert!(matches!(nav_state.phase, AgentNavPhase::Executing { .. }));
+        assert!(fb_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn docking_and_undocking_failure_releases_holds_and_fails_session() {
+        for (action, status) in [
+            (
+                InnerNavigationAction::DockRobot {
+                    navigate_to_staging_pose: true,
+                },
+                GoalOutcomeStatus::DockingFailed {
+                    error_code: 901,
+                    msg: "dock failed".to_string(),
+                },
+            ),
+            (
+                InnerNavigationAction::UndockRobot,
+                GoalOutcomeStatus::UndockingFailed {
+                    error_code: 902,
+                    msg: "undock failed".to_string(),
+                },
+            ),
+        ] {
+            let sz_id = safe_zone_id(9, 1, 1);
+            let (mut nav_state, mut fb_rx) = make_executing_nav_state(&sz_id);
+            let (client, _cmd_rx, _ev_tx) = make_test_client();
+            let agent_comp = Nav2Agent::new("robot0".to_string());
+
+            let mut tracker = ProgressTracker::default();
+            tracker.plan_id = Some(sz_id.plan_id.clone());
+            tracker.active_action = action.clone();
+
+            apply_inner_nav_event(
+                Entity::PLACEHOLDER,
+                InnerNavEvent::Finished {
+                    target: InnerNavigationTarget::with_action(
+                        Entity::PLACEHOLDER,
+                        sz_id,
+                        5.0,
+                        5.0,
+                        0.0,
+                        action,
+                    ),
+                    status,
+                    requested_by_us: false,
+                },
+                &mut nav_state,
+                &client,
+                &agent_comp,
+                None,
+                Some(&mut tracker),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+
+            assert!(matches!(nav_state.phase, AgentNavPhase::Idle));
+            assert!(matches!(
+                fb_rx.try_recv(),
+                Ok(NavigationActionUpdate::Cancelled)
+            ));
+            assert!(!tracker.is_holding_at_pre_waypoint());
+        }
+    }
+
+    #[test]
+    fn current_navigate_abort_keeps_executing_waiting_for_replan() {
+        let sz_id = safe_zone_id(10, 1, 1);
+        let (mut nav_state, mut fb_rx) = make_executing_nav_state(&sz_id);
+        let (client, _cmd_rx, _ev_tx) = make_test_client();
+        let agent_comp = Nav2Agent::new("robot0".to_string());
+
+        apply_inner_nav_event(
+            Entity::PLACEHOLDER,
+            InnerNavEvent::Finished {
+                target: InnerNavigationTarget::new(Entity::PLACEHOLDER, sz_id, 5.0, 5.0, 0.0),
+                status: GoalOutcomeStatus::Aborted,
+                requested_by_us: false,
+            },
+            &mut nav_state,
+            &client,
+            &agent_comp,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        assert!(matches!(
+            nav_state.phase,
+            AgentNavPhase::Executing {
+                inner_goal_completed: false,
+                ..
+            }
+        ));
+        assert!(fb_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pose_unsatisfied_retries_until_exhausted_and_skips_when_session_inactive() {
+        // 1. Active session retries 0 -> 1 -> 2 -> 3, then marks completed at retry 3.
+        let sz_id = safe_zone_id(14, 1, 1);
+        let (mut nav_state, _fb_rx) = make_executing_nav_state(&sz_id);
+        let (client, mut cmd_rx, _ev_tx) = make_test_client();
+        let agent_comp = Nav2Agent::new("robot0".to_string());
+
+        let mut tracker = ProgressTracker::default();
+        tracker.plan_id = Some(sz_id.plan_id.clone());
+        tracker.target_xy = (5.0, 5.0);
+        tracker.target_tolerance = 0.25;
+        let far_pose = AgentPose(PoseStamped::default());
+
+        for retry in 0..MAX_TARGET_POSE_RETRIES {
+            let mut target =
+                InnerNavigationTarget::new(Entity::PLACEHOLDER, sz_id.clone(), 5.0, 5.0, 0.0);
+            target.retry_count = retry;
+            apply_inner_nav_event(
+                Entity::PLACEHOLDER,
+                InnerNavEvent::Finished {
+                    target,
+                    status: GoalOutcomeStatus::Succeeded,
+                    requested_by_us: false,
+                },
+                &mut nav_state,
+                &client,
+                &agent_comp,
+                None,
+                Some(&mut tracker),
+                None,
+                None,
+                None,
+                Some(&far_pose),
+                None,
+            );
+
+            match cmd_rx.try_recv() {
+                Ok(InnerNavCommand::Dispatch(requeued)) => {
+                    assert_eq!(requeued.retry_count, retry + 1);
+                }
+                other => panic!("expected retry Dispatch, got {other:?}"),
+            }
+            assert!(!nav_state.is_ready_to_complete());
+        }
+
+        let mut final_target =
+            InnerNavigationTarget::new(Entity::PLACEHOLDER, sz_id.clone(), 5.0, 5.0, 0.0);
+        final_target.retry_count = MAX_TARGET_POSE_RETRIES;
+        apply_inner_nav_event(
+            Entity::PLACEHOLDER,
+            InnerNavEvent::Finished {
+                target: final_target,
+                status: GoalOutcomeStatus::Succeeded,
+                requested_by_us: false,
+            },
+            &mut nav_state,
+            &client,
+            &agent_comp,
+            None,
+            Some(&mut tracker),
+            None,
+            None,
+            None,
+            Some(&far_pose),
+            None,
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(nav_state.is_ready_to_complete());
+
+        // 2. Inactive session skips retry completely.
+        let sz2 = safe_zone_id(15, 1, 1);
+        let (mut nav_state2, _fb_rx2) = make_executing_nav_state(&sz2);
+        nav_state2.record_inactive_session(&sz2.plan_id.destination_session);
+        let (client2, mut cmd_rx2, _ev_tx2) = make_test_client();
+        let mut tracker2 = ProgressTracker::default();
+        tracker2.plan_id = Some(sz2.plan_id.clone());
+        tracker2.target_xy = (5.0, 5.0);
+        tracker2.target_tolerance = 0.25;
+
+        apply_inner_nav_event(
+            Entity::PLACEHOLDER,
+            InnerNavEvent::Finished {
+                target: InnerNavigationTarget::new(Entity::PLACEHOLDER, sz2, 5.0, 5.0, 0.0),
+                status: GoalOutcomeStatus::Succeeded,
+                requested_by_us: false,
+            },
+            &mut nav_state2,
+            &client2,
+            &agent_comp,
+            None,
+            Some(&mut tracker2),
+            None,
+            None,
+            None,
+            Some(&far_pose),
+            None,
+        );
+        assert!(cmd_rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn feedback_event_drops_wrong_safe_zone_and_forwards_matching_session() {
+        let sz_id = safe_zone_id(1, 1, 1);
+        let (mut nav_state, mut fb_rx) = make_executing_nav_state(&sz_id);
+        let (client, _cmd_rx, _ev_tx) = make_test_client();
+        let agent_comp = Nav2Agent::new("robot0".to_string());
+        let mut latest_fb = LatestInnerFeedbackPose::default();
+
+        // Wrong session feedback is dropped.
+        let wrong_sz = safe_zone_id(2, 1, 1);
+        let mut wrong_fb = NavigateToPose_Feedback::default();
+        wrong_fb.current_pose.pose.position.x = 1.0;
+        let pose_out = apply_inner_nav_event(
+            Entity::PLACEHOLDER,
+            InnerNavEvent::Feedback {
+                safe_zone_id: wrong_sz,
+                feedback: wrong_fb,
+            },
+            &mut nav_state,
+            &client,
+            &agent_comp,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut latest_fb),
+        );
+        assert!(pose_out.is_none());
+        assert!(fb_rx.try_recv().is_err());
+        assert!(latest_fb.0.is_none());
+
+        // Matching SafeZone feedback is forwarded and updates pose.
+        let mut good_fb = NavigateToPose_Feedback::default();
+        good_fb.current_pose.pose.position.x = 2.5;
+        let pose_out = apply_inner_nav_event(
+            Entity::PLACEHOLDER,
+            InnerNavEvent::Feedback {
+                safe_zone_id: sz_id,
+                feedback: good_fb,
+            },
+            &mut nav_state,
+            &client,
+            &agent_comp,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut latest_fb),
+        );
+        assert!((pose_out.unwrap().pose.position.x - 2.5).abs() < 1e-6);
+        assert!(matches!(
+            fb_rx.try_recv(),
+            Ok(NavigationActionUpdate::Feedback(_))
+        ));
+    }
+
+    // --- Serialized Per-Agent Actor Async Tests ---
+
+    struct CountingCancelStrategy {
+        cancels: Arc<AtomicUsize>,
+        label: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl NavActionStrategy for CountingCancelStrategy {
+        fn cancel_and_wait<'a>(&'a self) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            let cancels = Arc::clone(&self.cancels);
+            let log = Arc::clone(&self.log);
+            let label = self.label;
+            Box::pin(async move {
+                cancels.fetch_add(1, Ordering::SeqCst);
+                log.lock().unwrap().push(format!("cancel:{label}"));
+                true
+            })
+        }
+    }
+
+    type MockGoalScript = Box<
+        dyn Fn(
+                &InnerNavigationTarget,
+            )
+                -> Pin<Box<dyn Future<Output = Result<RunningInnerGoal, GoalOutcomeStatus>> + Send>>
+            + Send
+            + Sync,
+    >;
+
+    struct ScriptedBackend {
+        script: MockGoalScript,
+    }
+
+    impl InnerNavBackend for ScriptedBackend {
+        fn start_goal<'a>(
+            &'a self,
+            target: &'a InnerNavigationTarget,
+        ) -> Pin<Box<dyn Future<Output = Result<RunningInnerGoal, GoalOutcomeStatus>> + Send + 'a>>
+        {
+            (self.script)(target)
+        }
+    }
+
+    #[test]
+    fn actor_cancels_exact_handle_mid_request_before_starting_stage2() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let log = Arc::new(Mutex::new(Vec::<String>::new()));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (stage1_gate_tx, stage1_gate_rx) = oneshot::channel::<()>();
+            let stage1_gate_rx = Arc::new(Mutex::new(Some(stage1_gate_rx)));
+
+            let log_c = Arc::clone(&log);
+            let cancels_c = Arc::clone(&cancels);
+            let backend = ScriptedBackend {
+                script: Box::new(move |target| {
+                    let session = target.safe_zone_id.plan_id.destination_session.uuid[0];
+                    let log = Arc::clone(&log_c);
+                    let cancels = Arc::clone(&cancels_c);
+                    let gate = Arc::clone(&stage1_gate_rx);
+                    Box::pin(async move {
+                        if session == 1 {
+                            log.lock().unwrap().push("start:s1".to_string());
+                            let rx = gate.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            Ok(RunningInnerGoal {
+                                cancel_handle: Arc::new(CountingCancelStrategy {
+                                    cancels,
+                                    label: "s1",
+                                    log,
+                                }),
+                                events: Box::pin(futures::stream::pending()),
+                            })
+                        } else {
+                            log.lock().unwrap().push("start:s2".to_string());
+                            Ok(RunningInnerGoal {
+                                cancel_handle: Arc::new(CountingCancelStrategy {
+                                    cancels,
+                                    label: "s2",
+                                    log,
+                                }),
+                                events: Box::pin(futures::stream::once(async {
+                                    InnerGoalStreamEvent::Finished(GoalOutcomeStatus::Succeeded)
+                                })),
+                            })
+                        }
+                    })
+                }),
+            };
+
+            let (cmd_tx, cmd_rx) = unbounded_channel();
+            let (event_tx, event_rx) = unbounded();
+            let actor = tokio::spawn(run_inner_nav_actor(backend, cmd_rx, event_tx));
+
+            // 1. Dispatch Stage 1 (blocks mid-request_goal).
+            cmd_tx
+                .send(InnerNavCommand::Dispatch(InnerNavigationTarget::new(
+                    Entity::PLACEHOLDER,
+                    safe_zone_id(1, 0, 1),
+                    5.0,
+                    5.0,
+                    0.0,
+                )))
+                .unwrap();
+            tokio::task::yield_now().await;
+
+            // 2. Immediately send Cancel followed by Stage 2 while Stage 1 is still mid-request,
+            //    and yield so the actor deterministically observes the interrupt before release.
+            cmd_tx.send(InnerNavCommand::Cancel).unwrap();
+            cmd_tx
+                .send(InnerNavCommand::Dispatch(InnerNavigationTarget::new(
+                    Entity::PLACEHOLDER,
+                    safe_zone_id(2, 0, 1),
+                    9.0,
+                    3.0,
+                    0.0,
+                )))
+                .unwrap();
+            tokio::task::yield_now().await;
+
+            // 3. Release Stage 1's request_goal; actor must cancel Stage 1's exact handle FIRST,
+            //    then start Stage 2 and let Stage 2 succeed without ever cancelling Stage 2!
+            let _ = stage1_gate_tx.send(());
+            drop(cmd_tx);
+            actor.await.unwrap();
+
+            assert_eq!(cancels.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["start:s1", "cancel:s1", "start:s2"]
+            );
+
+            let events: Vec<InnerNavEvent> = event_rx.try_iter().collect();
+            assert_eq!(events.len(), 2);
+            match &events[0] {
+                InnerNavEvent::Finished {
+                    target,
+                    status,
+                    requested_by_us,
+                } => {
+                    assert_eq!(target.safe_zone_id.plan_id.destination_session.uuid[0], 1);
+                    assert_eq!(*status, GoalOutcomeStatus::Cancelled);
+                    assert!(*requested_by_us);
+                }
+                _ => panic!("expected Stage 1 Cancelled"),
+            }
+            match &events[1] {
+                InnerNavEvent::Finished {
+                    target,
+                    status,
+                    requested_by_us,
+                } => {
+                    assert_eq!(target.safe_zone_id.plan_id.destination_session.uuid[0], 2);
+                    assert_eq!(*status, GoalOutcomeStatus::Succeeded);
+                    assert!(!*requested_by_us);
+                }
+                _ => panic!("expected Stage 2 Succeeded"),
+            }
+        });
+    }
+
+    #[test]
+    fn actor_distinguishes_unsolicited_inner_cancel_from_our_cancel_and_serializes_dock_switch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let log = Arc::new(Mutex::new(Vec::<String>::new()));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let log_c = Arc::clone(&log);
+            let cancels_c = Arc::clone(&cancels);
+
+            let backend = ScriptedBackend {
+                script: Box::new(move |target| {
+                    let action = target.action.clone();
+                    let szv = target.safe_zone_id.safe_zone_version;
+                    let log = Arc::clone(&log_c);
+                    let cancels = Arc::clone(&cancels_c);
+                    Box::pin(async move {
+                        match action {
+                            InnerNavigationAction::NavigateToPose if szv == 1 => {
+                                log.lock().unwrap().push("start:nav1".to_string());
+                                Ok(RunningInnerGoal {
+                                    cancel_handle: Arc::new(CountingCancelStrategy {
+                                        cancels,
+                                        label: "nav1",
+                                        log,
+                                    }),
+                                    events: Box::pin(futures::stream::pending()),
+                                })
+                            }
+                            InnerNavigationAction::DockRobot { .. } => {
+                                log.lock().unwrap().push("start:dock".to_string());
+                                // Unsolicited inner Nav2 cancellation on dock!
+                                Ok(RunningInnerGoal {
+                                    cancel_handle: Arc::new(CountingCancelStrategy {
+                                        cancels,
+                                        label: "dock",
+                                        log,
+                                    }),
+                                    events: Box::pin(futures::stream::once(async {
+                                        InnerGoalStreamEvent::Finished(GoalOutcomeStatus::Cancelled)
+                                    })),
+                                })
+                            }
+                            _ => Err(GoalOutcomeStatus::Aborted),
+                        }
+                    })
+                }),
+            };
+
+            let (cmd_tx, cmd_rx) = unbounded_channel();
+            let (event_tx, event_rx) = unbounded();
+            let actor = tokio::spawn(run_inner_nav_actor(backend, cmd_rx, event_tx));
+
+            // 1. Start NavigateToPose on sz v1.
+            cmd_tx
+                .send(InnerNavCommand::Dispatch(InnerNavigationTarget::new(
+                    Entity::PLACEHOLDER,
+                    safe_zone_id(1, 0, 1),
+                    2.0,
+                    2.0,
+                    0.0,
+                )))
+                .unwrap();
+            tokio::task::yield_now().await;
+
+            // 2. Upgrade to DockRobot on same SafeZoneId -> must cancel nav1 BEFORE starting dock.
+            cmd_tx
+                .send(InnerNavCommand::Dispatch(
+                    InnerNavigationTarget::with_action(
+                        Entity::PLACEHOLDER,
+                        safe_zone_id(1, 0, 1),
+                        2.0,
+                        2.0,
+                        0.0,
+                        InnerNavigationAction::DockRobot {
+                            navigate_to_staging_pose: false,
+                        },
+                    ),
+                ))
+                .unwrap();
+
+            drop(cmd_tx);
+            actor.await.unwrap();
+
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["start:nav1", "cancel:nav1", "start:dock"]
+            );
+
+            let events: Vec<InnerNavEvent> = event_rx.try_iter().collect();
+            assert_eq!(events.len(), 2);
+            // First: nav1 cancelled BY US during action switch.
+            assert!(matches!(
+                events[0],
+                InnerNavEvent::Finished {
+                    status: GoalOutcomeStatus::Cancelled,
+                    requested_by_us: true,
+                    ..
+                }
+            ));
+            // Second: dock cancelled BY INNER NAV2 (unsolicited -> requested_by_us: false).
+            assert!(matches!(
+                events[1],
+                InnerNavEvent::Finished {
+                    status: GoalOutcomeStatus::Cancelled,
+                    requested_by_us: false,
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[test]
+    fn actor_sticky_cancel_coalescing_and_in_place_preemption_failure_fallback() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let log = Arc::new(Mutex::new(Vec::<String>::new()));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let log_c = Arc::clone(&log);
+            let cancels_c = Arc::clone(&cancels);
+
+            let backend = ScriptedBackend {
+                script: Box::new(move |target| {
+                    let szv = target.safe_zone_id.safe_zone_version;
+                    let log = Arc::clone(&log_c);
+                    let cancels = Arc::clone(&cancels_c);
+                    Box::pin(async move {
+                        if szv == 1 {
+                            log.lock().unwrap().push("start:nav1".to_string());
+                            Ok(RunningInnerGoal {
+                                cancel_handle: Arc::new(CountingCancelStrategy {
+                                    cancels,
+                                    label: "nav1",
+                                    log,
+                                }),
+                                events: Box::pin(futures::stream::pending()),
+                            })
+                        } else if szv == 2 {
+                            log.lock().unwrap().push("fail:nav2".to_string());
+                            Err(GoalOutcomeStatus::Aborted)
+                        } else {
+                            log.lock().unwrap().push("start:nav3".to_string());
+                            Ok(RunningInnerGoal {
+                                cancel_handle: Arc::new(CountingCancelStrategy {
+                                    cancels,
+                                    label: "nav3",
+                                    log,
+                                }),
+                                events: Box::pin(futures::stream::pending()),
+                            })
+                        }
+                    })
+                }),
+            };
+
+            let (cmd_tx, cmd_rx) = unbounded_channel();
+            let (event_tx, event_rx) = unbounded();
+            let actor = tokio::spawn(run_inner_nav_actor(backend, cmd_rx, event_tx));
+
+            // 1. Start nav1 (szv=1).
+            cmd_tx
+                .send(InnerNavCommand::Dispatch(InnerNavigationTarget::new(
+                    Entity::PLACEHOLDER,
+                    safe_zone_id(1, 0, 1),
+                    1.0,
+                    0.0,
+                    0.0,
+                )))
+                .unwrap();
+            tokio::task::yield_now().await;
+
+            // 2. Preempt in-place with nav2 (szv=2) which FAILS to start -> must cancel nav1!
+            cmd_tx
+                .send(InnerNavCommand::Dispatch(InnerNavigationTarget::new(
+                    Entity::PLACEHOLDER,
+                    safe_zone_id(1, 0, 2),
+                    2.0,
+                    0.0,
+                    0.0,
+                )))
+                .unwrap();
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+
+            // 3. Start nav3 (szv=3), then send [Cancel, Dispatch(same szv=3)] in one batch.
+            //    Sticky Cancel must still cancel nav3 even though Dispatch has same SafeZoneId!
+            cmd_tx
+                .send(InnerNavCommand::Dispatch(InnerNavigationTarget::new(
+                    Entity::PLACEHOLDER,
+                    safe_zone_id(1, 0, 3),
+                    3.0,
+                    0.0,
+                    0.0,
+                )))
+                .unwrap();
+            tokio::task::yield_now().await;
+            cmd_tx.send(InnerNavCommand::Cancel).unwrap();
+            cmd_tx
+                .send(InnerNavCommand::Dispatch(InnerNavigationTarget::new(
+                    Entity::PLACEHOLDER,
+                    safe_zone_id(1, 0, 3),
+                    3.0,
+                    0.0,
+                    0.0,
+                )))
+                .unwrap();
+            tokio::task::yield_now().await;
+            // Final standalone Cancel so nav3's re-dispatched pending stream terminates cleanly.
+            cmd_tx.send(InnerNavCommand::Cancel).unwrap();
+            tokio::task::yield_now().await;
+            drop(cmd_tx);
+            actor.await.unwrap();
+
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec![
+                    "start:nav1",
+                    "fail:nav2",
+                    "cancel:nav1",
+                    "start:nav3",
+                    "cancel:nav3",
+                    "start:nav3",
+                    "cancel:nav3",
+                ]
+            );
+            assert_eq!(cancels.load(Ordering::SeqCst), 3);
+            let events: Vec<InnerNavEvent> = event_rx.try_iter().collect();
+            assert!(events.iter().any(|e| matches!(
+                e,
+                InnerNavEvent::Finished {
+                    status: GoalOutcomeStatus::Aborted,
+                    requested_by_us: false,
+                    ..
+                }
+            )));
+        });
+    }
+
+    fn make_goal_status(code: GoalStatusCode) -> GoalStatus {
+        GoalStatus {
+            code,
+            goal_id: GoalUuid::default(),
+            stamp: RosTime { sec: 0, nanosec: 0 },
+        }
+    }
+
+    fn make_test_fallback_config(retry_ms: u64, fallback_ms: u64) -> ResultFallbackConfig {
+        ResultFallbackConfig {
+            action_label: "DockRobot",
+            retry_delay: Duration::from_millis(retry_ms),
+            fallback_delay: Duration::from_millis(fallback_ms),
+        }
+    }
+
+    #[test]
+    fn result_fallback_returns_initial_result_immediately_without_retry() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let retried = Arc::new(AtomicUsize::new(0));
+            let retried_clone = Arc::clone(&retried);
+
+            let outcome = resolve_goal_outcome_with_status_fallback(
+                make_test_fallback_config(50, 50),
+                async { GoalOutcomeStatus::Succeeded },
+                &mut rx,
+                move |_| {
+                    retried_clone.fetch_add(1, Ordering::SeqCst);
+                    None
+                },
+                |_| GoalOutcomeStatus::Aborted,
+            )
+            .await;
+
+            assert_eq!(outcome, GoalOutcomeStatus::Succeeded);
+            assert_eq!(retried.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn result_fallback_waits_for_initial_result_within_grace_after_terminal_status() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let (res_tx, res_rx) = oneshot::channel::<GoalOutcomeStatus>();
+            let retried = Arc::new(AtomicUsize::new(0));
+            let retried_clone = Arc::clone(&retried);
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(200, 200),
+                    async move { res_rx.await.unwrap() },
+                    &mut rx,
+                    move |_| {
+                        retried_clone.fetch_add(1, Ordering::SeqCst);
+                        None
+                    },
+                    |_| GoalOutcomeStatus::Aborted,
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Succeeded))
+                .unwrap();
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            let expected = GoalOutcomeStatus::DockingFailed {
+                error_code: 7,
+                msg: "charge contact failed".to_string(),
+            };
+            res_tx.send(expected.clone()).unwrap();
+
+            assert_eq!(handle.await.unwrap(), expected);
+            assert_eq!(retried.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn result_fallback_retries_get_result_and_preserves_retry_response() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let retried = Arc::new(AtomicUsize::new(0));
+            let retried_clone = Arc::clone(&retried);
+            let expected = GoalOutcomeStatus::DockingFailed {
+                error_code: 42,
+                msg: "from retry".to_string(),
+            };
+            let expected_clone = expected.clone();
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(20, 200),
+                    std::future::pending::<GoalOutcomeStatus>(),
+                    &mut rx,
+                    move |_| {
+                        retried_clone.fetch_add(1, Ordering::SeqCst);
+                        Some(Box::pin(async move { expected_clone }))
+                    },
+                    |_| GoalOutcomeStatus::Succeeded,
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Succeeded))
+                .unwrap();
+            assert_eq!(handle.await.unwrap(), expected);
+            assert_eq!(retried.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn result_fallback_uses_terminal_status_when_initial_and_retry_both_hang() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let retried = Arc::new(AtomicUsize::new(0));
+            let retried_clone = Arc::clone(&retried);
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(20, 20),
+                    std::future::pending::<GoalOutcomeStatus>(),
+                    &mut rx,
+                    move |_| {
+                        retried_clone.fetch_add(1, Ordering::SeqCst);
+                        Some(Box::pin(std::future::pending::<GoalOutcomeStatus>()))
+                    },
+                    |code| match code {
+                        GoalStatusCode::Succeeded => GoalOutcomeStatus::Succeeded,
+                        _ => GoalOutcomeStatus::Aborted,
+                    },
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Succeeded))
+                .unwrap();
+            assert_eq!(handle.await.unwrap(), GoalOutcomeStatus::Succeeded);
+            assert_eq!(retried.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn result_fallback_keeps_waiting_when_status_channel_closes_non_terminal() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let (res_tx, res_rx) = oneshot::channel::<GoalOutcomeStatus>();
+            drop(tx);
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(20, 20),
+                    async move { res_rx.await.unwrap() },
+                    &mut rx,
+                    |_| None,
+                    |_| GoalOutcomeStatus::Aborted,
+                )
+                .await
+            });
+
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert!(!handle.is_finished());
+            res_tx.send(GoalOutcomeStatus::Succeeded).unwrap();
+            assert_eq!(handle.await.unwrap(), GoalOutcomeStatus::Succeeded);
+        });
+    }
+
+    #[test]
+    fn result_fallback_waits_fallback_delay_for_initial_result_when_retry_returns_none() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Executing));
+            let (res_tx, res_rx) = oneshot::channel::<GoalOutcomeStatus>();
+            let (retry_called_tx, retry_called_rx) = oneshot::channel::<()>();
+
+            let handle = tokio::spawn(async move {
+                resolve_goal_outcome_with_status_fallback(
+                    make_test_fallback_config(15, 250),
+                    async move { res_rx.await.unwrap() },
+                    &mut rx,
+                    move |_| {
+                        let _ = retry_called_tx.send(());
+                        None
+                    },
+                    |_| GoalOutcomeStatus::Succeeded,
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Succeeded))
+                .unwrap();
+            // Wait deterministically until retry_result has been invoked and returned None.
+            retry_called_rx.await.unwrap();
+            let expected = GoalOutcomeStatus::DockingFailed {
+                error_code: 19,
+                msg: "late initial result after retry returned None".to_string(),
+            };
+            res_tx.send(expected.clone()).unwrap();
+
+            assert_eq!(handle.await.unwrap(), expected);
+        });
+    }
+
+    #[test]
+    fn goal_acceptance_returns_accepted_and_rejected_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Unknown));
+            let accepted = await_goal_acceptance_with_status_recovery(
+                "DockRobot",
+                GoalUuid::default(),
+                async { Some(7u32) },
+                &mut rx,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert_eq!(accepted, GoalAcceptance::Accepted(7u32));
+
+            let rejected = await_goal_acceptance_with_status_recovery::<u32, _>(
+                "DockRobot",
+                GoalUuid::default(),
+                async { None },
+                &mut rx,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert_eq!(rejected, GoalAcceptance::Rejected);
+        });
+    }
+
+    #[test]
+    fn goal_acceptance_prefers_send_goal_response_within_grace_after_status() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Unknown));
+            let (req_tx, req_rx) = oneshot::channel::<Option<u32>>();
+
+            let handle = tokio::spawn(async move {
+                await_goal_acceptance_with_status_recovery(
+                    "DockRobot",
+                    GoalUuid::default(),
+                    async move { req_rx.await.unwrap() },
+                    &mut rx,
+                    Duration::from_millis(200),
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Executing))
+                .unwrap();
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            req_tx.send(Some(99)).unwrap();
+
+            assert_eq!(handle.await.unwrap(), GoalAcceptance::Accepted(99));
+        });
+    }
+
+    #[test]
+    fn goal_acceptance_recovers_via_status_when_send_goal_response_is_lost() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Unknown));
+
+            let handle = tokio::spawn(async move {
+                await_goal_acceptance_with_status_recovery::<u32, _>(
+                    "DockRobot",
+                    GoalUuid::default(),
+                    std::future::pending::<Option<u32>>(),
+                    &mut rx,
+                    Duration::from_millis(20),
+                )
+                .await
+            });
+
+            // Park the spawned task on status.changed().await before sending Executing.
+            tokio::task::yield_now().await;
+            let exec_status = make_goal_status(GoalStatusCode::Executing);
+            tx.send(exec_status.clone()).unwrap();
+
+            assert_eq!(
+                handle.await.unwrap(),
+                GoalAcceptance::RecoveredFromStatus(exec_status)
+            );
+        });
+    }
+
+    #[test]
+    fn goal_acceptance_keeps_waiting_when_status_channel_closes_unknown() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Unknown));
+            let (req_tx, req_rx) = oneshot::channel::<Option<u32>>();
+            drop(tx);
+
+            let handle = tokio::spawn(async move {
+                await_goal_acceptance_with_status_recovery(
+                    "DockRobot",
+                    GoalUuid::default(),
+                    async move { req_rx.await.unwrap() },
+                    &mut rx,
+                    Duration::from_millis(20),
+                )
+                .await
+            });
+
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert!(!handle.is_finished());
+            req_tx.send(Some(5)).unwrap();
+            assert_eq!(handle.await.unwrap(), GoalAcceptance::Accepted(5));
+        });
     }
 }

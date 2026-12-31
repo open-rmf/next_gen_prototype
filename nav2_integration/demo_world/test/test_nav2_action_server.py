@@ -32,6 +32,7 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from rmf_prototype_msgs.msg import (
     DestinationConstraints,
     DestinationGoal,
+    Plan,
     Region,
     SafeZone,
     TargetOrientation,
@@ -153,6 +154,15 @@ class TestNav2ActionServer(unittest.TestCase):
         msg.target_progress = 1.0
         return msg
 
+    def make_plan(self, session_uuid, plan_version):
+        msg = Plan()
+        if isinstance(session_uuid, int):
+            msg.plan_id.destination_session.uuid = [session_uuid] * 16
+        else:
+            msg.plan_id.destination_session.uuid = list(session_uuid)
+        msg.plan_id.plan_version = plan_version
+        return msg
+
     def test_outer_navigate_to_pose_completion_and_pre_feedback_cancel(self):
         dest_goals_r0 = []
         dest_goals_r1 = []
@@ -249,6 +259,16 @@ class TestNav2ActionServer(unittest.TestCase):
             callback_group=self.cb_group,
         )
 
+        plan_pub_r0 = self.node.create_publisher(
+            Plan,
+            'robot0/plan',
+            qos_profile=transient_qos,
+        )
+        plan_pub_r1 = self.node.create_publisher(
+            Plan,
+            'robot1/plan',
+            qos_profile=transient_qos,
+        )
         sz_pub_r0 = self.node.create_publisher(
             SafeZone,
             'robot0/plan/safe_zone',
@@ -311,7 +331,8 @@ class TestNav2ActionServer(unittest.TestCase):
             self.assertAlmostEqual(pts[0], 3.0, places=3)
             self.assertAlmostEqual(pts[1], 1.0, places=3)
 
-            # Publish SafeZone matching DestinationGoal.session and initial plan_version=0
+            # Publish Plan + SafeZone matching DestinationGoal.session and initial plan_version=0
+            plan_pub_r0.publish(self.make_plan(dest_goals_r0[-1].session.uuid, 0))
             sz_pub_r0.publish(
                 self.make_safe_zone(dest_goals_r0[-1].session.uuid, 0, 1, 3.0, 1.0)
             )
@@ -346,6 +367,7 @@ class TestNav2ActionServer(unittest.TestCase):
                 time.sleep(0.05)
             self.assertGreater(len(dest_goals_r1), 0, 'Expected DestinationGoal on robot1')
 
+            plan_pub_r1.publish(self.make_plan(dest_goals_r1[-1].session.uuid, 0))
             sz_pub_r1.publish(
                 self.make_safe_zone(dest_goals_r1[-1].session.uuid, 0, 1, 6.0, 2.0)
             )
@@ -393,6 +415,7 @@ class TestNav2ActionServer(unittest.TestCase):
                 time.sleep(0.05)
             self.assertGreater(len(dest_goals_r0), prev_dest_count_r0)
 
+            plan_pub_r0.publish(self.make_plan(dest_goals_r0[-1].session.uuid, 0))
             sz_pub_r0.publish(
                 self.make_safe_zone(dest_goals_r0[-1].session.uuid, 0, 1, 7.0, 4.0)
             )
@@ -403,6 +426,7 @@ class TestNav2ActionServer(unittest.TestCase):
             # A replan for the same destination_session with incremented plan_version
             # (e.g. when a second robot receives a goal) must NOT cancel the outer goal.
             result_future_r0_p = goal_handle_r0_p.get_result_async()
+            plan_pub_r0.publish(self.make_plan(dest_goals_r0[-1].session.uuid, 1))
             sz_pub_r0.publish(
                 self.make_safe_zone(dest_goals_r0[-1].session.uuid, 1, 1, 7.0, 4.0)
             )
@@ -413,8 +437,9 @@ class TestNav2ActionServer(unittest.TestCase):
                 'should not cancel outer goal',
             )
 
-            # Publish an external SafeZone with a different session UUID -> cancels outer goal
+            # Publish an external Plan + SafeZone (different session) -> cancels outer goal
             hold_r0_inner.clear()
+            plan_pub_r0.publish(self.make_plan(99, 0))
             sz_pub_r0.publish(self.make_safe_zone(99, 0, 1, 9.0, 5.0))
 
             deadline = time.time() + 10.0
@@ -460,6 +485,7 @@ class TestNav2ActionServer(unittest.TestCase):
                 time.sleep(0.05)
 
             first_r1_session_uuid = list(dest_goals_r1[-1].session.uuid)
+            plan_pub_r1.publish(self.make_plan(first_r1_session_uuid, 0))
             sz_pub_r1.publish(
                 self.make_safe_zone(first_r1_session_uuid, 0, 1, 8.0, 3.0)
             )
@@ -506,11 +532,13 @@ class TestNav2ActionServer(unittest.TestCase):
             # An in-flight SafeZone for the superseded session with a bumped plan_version
             # (e.g. triggered by another robot's replan before the new session finishes planning)
             # must be ignored and must NOT cancel the new goal.
+            plan_pub_r1.publish(self.make_plan(first_r1_session_uuid, 1))
             sz_pub_r1.publish(
                 self.make_safe_zone(first_r1_session_uuid, 1, 2, 8.0, 3.0)
             )
             time.sleep(0.2)
 
+            plan_pub_r1.publish(self.make_plan(dest_goals_r1[-1].session.uuid, 0))
             sz_pub_r1.publish(
                 self.make_safe_zone(dest_goals_r1[-1].session.uuid, 0, 1, 2.0, 4.0)
             )
@@ -663,6 +691,16 @@ class TestNav2ActionServer(unittest.TestCase):
             callback_group=self.cb_group,
         )
 
+        plan_pub_r0 = self.node.create_publisher(
+            Plan,
+            'robot0/plan',
+            qos_profile=transient_qos,
+        )
+        plan_pub_r1 = self.node.create_publisher(
+            Plan,
+            'robot1/plan',
+            qos_profile=transient_qos,
+        )
         sz_pub_r0 = self.node.create_publisher(
             SafeZone,
             'robot0/plan/safe_zone',
@@ -735,9 +773,11 @@ class TestNav2ActionServer(unittest.TestCase):
                 time.sleep(0.05)
             r0_session = list(dest_goals_r0[-1].session.uuid)
 
-            # Leader (robot1) gets SafeZone to (10.0, 0.0);
+            # Leader (robot1) gets Plan + SafeZone to (10.0, 0.0);
             # Follower (robot0) is initially gated behind robot1 at (2.0, 0.0).
+            plan_pub_r1.publish(self.make_plan(r1_session, 1))
             sz_pub_r1.publish(self.make_safe_zone(r1_session, 1, 1, 10.0, 0.0))
+            plan_pub_r0.publish(self.make_plan(r0_session, 1))
             sz_pub_r0.publish(self.make_safe_zone(r0_session, 1, 1, 2.0, 0.0))
 
             self.assertTrue(
@@ -913,6 +953,16 @@ class TestNav2ActionServer(unittest.TestCase):
             callback_group=self.cb_group,
         )
 
+        plan_pub_r0 = self.node.create_publisher(
+            Plan,
+            'robot0/plan',
+            qos_profile=transient_qos,
+        )
+        plan_pub_r1 = self.node.create_publisher(
+            Plan,
+            'robot1/plan',
+            qos_profile=transient_qos,
+        )
         sz_pub_r0 = self.node.create_publisher(
             SafeZone,
             'robot0/plan/safe_zone',
@@ -988,11 +1038,14 @@ class TestNav2ActionServer(unittest.TestCase):
                 time.sleep(0.05)
             r1_session_s1 = list(dest_goals_r1[-1].session.uuid)
 
-            # Publish initial SafeZone for robot0 (plan_version=0) followed by multi-robot
-            # replanned SafeZones (plan_version=1) when robot1's destination is planned.
+            # Publish initial Plan + SafeZone for robot0 (plan_version=0) followed by multi-robot
+            # replanned Plan + SafeZones (plan_version=1) when robot1's destination is planned.
+            plan_pub_r0.publish(self.make_plan(r0_session_s1, 0))
             sz_pub_r0.publish(self.make_safe_zone(r0_session_s1, 0, 1, 2.0, 5.0))
             time.sleep(0.1)
+            plan_pub_r0.publish(self.make_plan(r0_session_s1, 1))
             sz_pub_r0.publish(self.make_safe_zone(r0_session_s1, 1, 1, 5.0, 5.0))
+            plan_pub_r1.publish(self.make_plan(r1_session_s1, 1))
             sz_pub_r1.publish(self.make_safe_zone(r1_session_s1, 1, 1, 0.0, 3.0))
 
             res_r0_s1 = handle_r0_s1.get_result_async()
@@ -1045,8 +1098,11 @@ class TestNav2ActionServer(unittest.TestCase):
                 time.sleep(0.05)
             r1_session_s2 = list(dest_goals_r1[-1].session.uuid)
 
+            plan_pub_r0.publish(self.make_plan(r0_session_s2, 2))
             sz_pub_r0.publish(self.make_safe_zone(r0_session_s2, 2, 1, 9.0, 3.0))
+            plan_pub_r1.publish(self.make_plan(r1_session_s2, 3))
             sz_pub_r1.publish(self.make_safe_zone(r1_session_s2, 3, 1, 9.0, 6.0))
+            plan_pub_r0.publish(self.make_plan(r0_session_s2, 3))
             sz_pub_r0.publish(self.make_safe_zone(r0_session_s2, 3, 2, 9.0, 3.0))
 
             res_r0_s2 = handle_r0_s2.get_result_async()
