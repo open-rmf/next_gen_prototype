@@ -36,6 +36,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 const MAX_TARGET_POSE_RETRIES: u8 = 3;
 const INNER_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const SEND_GOAL_RECOVERY_GRACE_DELAY: Duration = Duration::from_millis(200);
 const RESULT_AFTER_TERMINAL_STATUS_RETRY_DELAY: Duration = Duration::from_secs(1);
 const RESULT_AFTER_TERMINAL_STATUS_FALLBACK_DELAY: Duration = Duration::from_secs(2);
 
@@ -468,6 +469,173 @@ where
     fallback_from_status(terminal_status.code)
 }
 
+async fn wait_for_accepted_or_later_status(
+    mut status: impl DerefMut<Target = tokio::sync::watch::Receiver<GoalStatus>>,
+) -> Option<GoalStatus> {
+    loop {
+        {
+            let current = status.borrow_and_update();
+            if current.code != GoalStatusCode::Unknown {
+                return Some(current.clone());
+            }
+        }
+        if status.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum GoalAcceptance<G> {
+    Accepted(G),
+    Rejected,
+    RecoveredFromStatus(GoalStatus),
+}
+
+/// Awaits `RequestedGoalClient` while watching `/_action/status` for `goal_id`.
+///
+/// Works around an `rclrs` 0.8.0 TOCTOU race in `ActionClientGoalBoard::request_goal`,
+/// where `rcl_action_send_goal_request` runs before `pending_goal_clients.insert(seq, ...)`,
+/// causing fast loopback `SendGoal` responses to be discarded and `.await` to hang forever.
+/// If `/_action/status` reports a non-`Unknown` status for `goal_id` and `requested` still
+/// has not resolved after `grace_delay`, returns `RecoveredFromStatus`.
+async fn await_goal_acceptance_with_status_recovery<G, FReq>(
+    action_label: &'static str,
+    goal_id: GoalUuid,
+    requested: FReq,
+    status_watcher: impl DerefMut<Target = tokio::sync::watch::Receiver<GoalStatus>>,
+    grace_delay: Duration,
+) -> GoalAcceptance<G>
+where
+    FReq: Future<Output = Option<G>>,
+{
+    tokio::pin!(requested);
+    let status_fut = wait_for_accepted_or_later_status(status_watcher);
+    tokio::pin!(status_fut);
+
+    let observed_status = tokio::select! {
+        biased;
+        res = &mut requested => {
+            return match res {
+                Some(goal_client) => GoalAcceptance::Accepted(goal_client),
+                None => GoalAcceptance::Rejected,
+            };
+        }
+        maybe_status = &mut status_fut => match maybe_status {
+            Some(status) => status,
+            None => {
+                return match requested.await {
+                    Some(goal_client) => GoalAcceptance::Accepted(goal_client),
+                    None => GoalAcceptance::Rejected,
+                };
+            }
+        },
+    };
+
+    match with_timeout(grace_delay, &mut requested).await {
+        Some(Some(goal_client)) => GoalAcceptance::Accepted(goal_client),
+        Some(None) => GoalAcceptance::Rejected,
+        None => {
+            warn!(
+                "{} SendGoal response lost for {:?} (rclrs TOCTOU race); recovering via /_action/status ({:?}).",
+                action_label, goal_id, observed_status.code
+            );
+            GoalAcceptance::RecoveredFromStatus(observed_status)
+        }
+    }
+}
+
+struct RecoveredGoalCancelHandle<A: ActionIDL> {
+    client: Arc<RosActionClient<A>>,
+    goal_id: GoalUuid,
+    status: StatusWatcher<A>,
+}
+
+impl<A: ActionIDL> NavActionStrategy for RecoveredGoalCancelHandle<A> {
+    fn cancel_and_wait<'a>(&'a self) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let accepted = self.client.cancel_goal(self.goal_id).await.is_accepted();
+            if accepted {
+                let _ = wait_for_terminal_status(self.status.clone()).await;
+            }
+            accepted
+        })
+    }
+}
+
+struct AcceptedActionGoal<A: ActionIDL> {
+    goal_id: GoalUuid,
+    cancel_handle: Arc<dyn NavActionStrategy>,
+    feedback: FeedbackClient<A>,
+    status: StatusWatcher<A>,
+    initial_result: Pin<Box<dyn Future<Output = GoalOutcomeStatus> + Send>>,
+}
+
+async fn request_goal_with_recovery<A: ActionIDL>(
+    action_label: &'static str,
+    client: &Arc<RosActionClient<A>>,
+    goal: A::Goal,
+    map_res: fn((GoalStatusCode, A::Result)) -> GoalOutcomeStatus,
+) -> Option<AcceptedActionGoal<A>> {
+    let requested = client.request_goal(goal);
+    let goal_id = *requested.goal_id();
+    let mut status_watcher = client.watch_status(goal_id);
+
+    match await_goal_acceptance_with_status_recovery(
+        action_label,
+        goal_id,
+        requested,
+        &mut *status_watcher,
+        SEND_GOAL_RECOVERY_GRACE_DELAY,
+    )
+    .await
+    {
+        GoalAcceptance::Accepted(goal_client) => {
+            let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
+            let GoalClient {
+                feedback,
+                status,
+                result,
+                ..
+            } = goal_client;
+            Some(AcceptedActionGoal {
+                goal_id,
+                cancel_handle,
+                feedback,
+                status,
+                initial_result: Box::pin(result.map(map_res)),
+            })
+        }
+        GoalAcceptance::Rejected => None,
+        GoalAcceptance::RecoveredFromStatus(_) => {
+            let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(RecoveredGoalCancelHandle {
+                client: Arc::clone(client),
+                goal_id,
+                status: status_watcher.clone(),
+            });
+            let feedback = client.receive_feedback(goal_id);
+            let initial_result: Pin<Box<dyn Future<Output = GoalOutcomeStatus> + Send>> =
+                match client.try_receive_result(goal_id) {
+                    Ok(res) => Box::pin(res.map(map_res)),
+                    Err(err) => {
+                        warn!(
+                            "{} try_receive_result during SendGoal recovery failed for {:?}: {}",
+                            action_label, goal_id, err
+                        );
+                        Box::pin(std::future::pending())
+                    }
+                };
+            Some(AcceptedActionGoal {
+                goal_id,
+                cancel_handle,
+                feedback,
+                status: status_watcher,
+                initial_result,
+            })
+        }
+    }
+}
+
 impl InnerNavBackend for RosInnerNavBackend {
     fn start_goal<'a>(
         &'a self,
@@ -493,7 +661,14 @@ impl InnerNavBackend for RosInnerNavBackend {
                         "Requesting DockRobot goal for SafeZone {:?}...",
                         target.safe_zone_id
                     );
-                    let Some(goal_client) = self.dock_client.request_goal(goal).await else {
+                    let Some(accepted) = request_goal_with_recovery(
+                        "DockRobot",
+                        &self.dock_client,
+                        goal,
+                        map_dock_result,
+                    )
+                    .await
+                    else {
                         warn!(
                             "DockRobot goal rejected/failed to send for SafeZone {:?}.",
                             target.safe_zone_id
@@ -505,20 +680,23 @@ impl InnerNavBackend for RosInnerNavBackend {
                     };
                     info!(
                         "DockRobot goal accepted (goal_id={:?}) for SafeZone {:?}; awaiting result.",
-                        goal_client.status.borrow().goal_id,
-                        target.safe_zone_id
+                        accepted.goal_id, target.safe_zone_id
                     );
-                    let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
                     let retry = make_retry_result(
                         "DockRobot",
                         Arc::clone(&self.dock_client),
                         map_dock_result,
                     );
-                    let GoalClient { result, status, .. } = goal_client;
+                    let AcceptedActionGoal {
+                        cancel_handle,
+                        status,
+                        initial_result,
+                        ..
+                    } = accepted;
                     let events = futures::stream::once(async move {
                         let outcome = resolve_goal_outcome_with_status_fallback(
                             ResultFallbackConfig::default_for("DockRobot"),
-                            result.map(map_dock_result),
+                            initial_result,
                             status,
                             retry,
                             map_dock_fallback,
@@ -540,7 +718,14 @@ impl InnerNavBackend for RosInnerNavBackend {
                         "Requesting UndockRobot goal for SafeZone {:?}...",
                         target.safe_zone_id
                     );
-                    let Some(goal_client) = self.undock_client.request_goal(goal).await else {
+                    let Some(accepted) = request_goal_with_recovery(
+                        "UndockRobot",
+                        &self.undock_client,
+                        goal,
+                        map_undock_result,
+                    )
+                    .await
+                    else {
                         warn!(
                             "UndockRobot goal rejected/failed to send for SafeZone {:?}.",
                             target.safe_zone_id
@@ -552,20 +737,23 @@ impl InnerNavBackend for RosInnerNavBackend {
                     };
                     info!(
                         "UndockRobot goal accepted (goal_id={:?}) for SafeZone {:?}; awaiting result.",
-                        goal_client.status.borrow().goal_id,
-                        target.safe_zone_id
+                        accepted.goal_id, target.safe_zone_id
                     );
-                    let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
                     let retry = make_retry_result(
                         "UndockRobot",
                         Arc::clone(&self.undock_client),
                         map_undock_result,
                     );
-                    let GoalClient { result, status, .. } = goal_client;
+                    let AcceptedActionGoal {
+                        cancel_handle,
+                        status,
+                        initial_result,
+                        ..
+                    } = accepted;
                     let events = futures::stream::once(async move {
                         let outcome = resolve_goal_outcome_with_status_fallback(
                             ResultFallbackConfig::default_for("UndockRobot"),
-                            result.map(map_undock_result),
+                            initial_result,
                             status,
                             retry,
                             map_undock_fallback,
@@ -583,21 +771,28 @@ impl InnerNavBackend for RosInnerNavBackend {
                         pose,
                         behavior_tree: String::new(),
                     };
-                    let Some(goal_client) = self.nav_client.request_goal(goal).await else {
+                    let Some(accepted) = request_goal_with_recovery(
+                        "NavigateToPose",
+                        &self.nav_client,
+                        goal,
+                        map_nav_result,
+                    )
+                    .await
+                    else {
                         return Err(GoalOutcomeStatus::Aborted);
                     };
-                    let cancel_handle: Arc<dyn NavActionStrategy> = Arc::new(goal_client.clone());
                     let retry = make_retry_result(
                         "NavigateToPose",
                         Arc::clone(&self.nav_client),
                         map_nav_result,
                     );
-                    let GoalClient {
+                    let AcceptedActionGoal {
+                        cancel_handle,
                         feedback,
                         status,
-                        result,
+                        initial_result,
                         ..
-                    } = goal_client;
+                    } = accepted;
                     let feedback_stream = futures::stream::unfold(feedback, |mut fb| async move {
                         fb.recv()
                             .await
@@ -606,7 +801,7 @@ impl InnerNavBackend for RosInnerNavBackend {
                     let result_stream = futures::stream::once(async move {
                         let outcome = resolve_goal_outcome_with_status_fallback(
                             ResultFallbackConfig::default_for("NavigateToPose"),
-                            result.map(map_nav_result),
+                            initial_result,
                             status,
                             retry,
                             map_nav_status,
@@ -2517,6 +2712,133 @@ mod tests {
             res_tx.send(expected.clone()).unwrap();
 
             assert_eq!(handle.await.unwrap(), expected);
+        });
+    }
+
+    #[test]
+    fn goal_acceptance_returns_accepted_and_rejected_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Unknown));
+            let accepted = await_goal_acceptance_with_status_recovery(
+                "DockRobot",
+                GoalUuid::default(),
+                async { Some(7u32) },
+                &mut rx,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert_eq!(accepted, GoalAcceptance::Accepted(7u32));
+
+            let rejected = await_goal_acceptance_with_status_recovery::<u32, _>(
+                "DockRobot",
+                GoalUuid::default(),
+                async { None },
+                &mut rx,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert_eq!(rejected, GoalAcceptance::Rejected);
+        });
+    }
+
+    #[test]
+    fn goal_acceptance_prefers_send_goal_response_within_grace_after_status() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Unknown));
+            let (req_tx, req_rx) = oneshot::channel::<Option<u32>>();
+
+            let handle = tokio::spawn(async move {
+                await_goal_acceptance_with_status_recovery(
+                    "DockRobot",
+                    GoalUuid::default(),
+                    async move { req_rx.await.unwrap() },
+                    &mut rx,
+                    Duration::from_millis(200),
+                )
+                .await
+            });
+
+            tx.send(make_goal_status(GoalStatusCode::Executing))
+                .unwrap();
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            req_tx.send(Some(99)).unwrap();
+
+            assert_eq!(handle.await.unwrap(), GoalAcceptance::Accepted(99));
+        });
+    }
+
+    #[test]
+    fn goal_acceptance_recovers_via_status_when_send_goal_response_is_lost() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Unknown));
+
+            let handle = tokio::spawn(async move {
+                await_goal_acceptance_with_status_recovery::<u32, _>(
+                    "DockRobot",
+                    GoalUuid::default(),
+                    std::future::pending::<Option<u32>>(),
+                    &mut rx,
+                    Duration::from_millis(20),
+                )
+                .await
+            });
+
+            // Park the spawned task on status.changed().await before sending Executing.
+            tokio::task::yield_now().await;
+            let exec_status = make_goal_status(GoalStatusCode::Executing);
+            tx.send(exec_status.clone()).unwrap();
+
+            assert_eq!(
+                handle.await.unwrap(),
+                GoalAcceptance::RecoveredFromStatus(exec_status)
+            );
+        });
+    }
+
+    #[test]
+    fn goal_acceptance_keeps_waiting_when_status_channel_closes_unknown() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) =
+                tokio::sync::watch::channel(make_goal_status(GoalStatusCode::Unknown));
+            let (req_tx, req_rx) = oneshot::channel::<Option<u32>>();
+            drop(tx);
+
+            let handle = tokio::spawn(async move {
+                await_goal_acceptance_with_status_recovery(
+                    "DockRobot",
+                    GoalUuid::default(),
+                    async move { req_rx.await.unwrap() },
+                    &mut rx,
+                    Duration::from_millis(20),
+                )
+                .await
+            });
+
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert!(!handle.is_finished());
+            req_tx.send(Some(5)).unwrap();
+            assert_eq!(handle.await.unwrap(), GoalAcceptance::Accepted(5));
         });
     }
 }

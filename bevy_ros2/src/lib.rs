@@ -18,10 +18,11 @@
 use bevy::prelude::*;
 use futures::Future;
 use rclrs::{
-    ActionClientState, ActionIDL, ActionServerState, ClientState, Context, CreateBasicExecutor,
-    ExecutorCommands, GoalUuid, IntoPrimitiveOptions, MessageIDL, MultiCancelResponseClient,
-    NodeState, PublisherState, RclrsError, RequestedGoal, RequestedGoalClient, ResultClient,
-    ServiceIDL, SpinOptions, Subscription, TerminatedGoal,
+    ActionClientState, ActionIDL, ActionServerState, CancelResponseClient, ClientState, Context,
+    CreateBasicExecutor, ExecutorCommands, FeedbackClient, GoalUuid, IntoPrimitiveOptions,
+    MessageIDL, MultiCancelResponseClient, NodeState, PublisherState, RclrsError, RequestedGoal,
+    RequestedGoalClient, ResultClient, ServiceIDL, SpinOptions, StatusWatcher, Subscription,
+    TerminatedGoal,
 };
 use std::{
     fmt::Debug,
@@ -161,6 +162,18 @@ impl<T: ActionIDL> RosActionClient<T> {
 
     pub fn try_receive_result(&self, goal_id: GoalUuid) -> Result<ResultClient<T>, RclrsError> {
         self.action_client.try_receive_result(goal_id)
+    }
+
+    pub fn watch_status(&self, goal_id: GoalUuid) -> StatusWatcher<T> {
+        self.action_client.watch_status(goal_id)
+    }
+
+    pub fn receive_feedback(&self, goal_id: GoalUuid) -> FeedbackClient<T> {
+        self.action_client.receive_feedback(goal_id)
+    }
+
+    pub fn cancel_goal(&self, goal_id: GoalUuid) -> CancelResponseClient<T> {
+        self.action_client.cancel_goal(goal_id)
     }
 
     pub fn cancel_all_goals(&self) -> MultiCancelResponseClient<T> {
