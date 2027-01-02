@@ -248,12 +248,7 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
         require_idle: bool = False,
         step_hook=None,
     ):
-        """Wait until robots reach their target poses.
-
-        Args:
-            require_idle: Also require each robot to report MODE_IDLE.
-                Useful when a completed navigation transition is required.
-        """
+        """Wait for target poses, optionally requiring MODE_IDLE from each robot."""
         start = time.monotonic()
         while time.monotonic() - start < timeout_sec:
             self.executor.spin_once(timeout_sec=0.1)
