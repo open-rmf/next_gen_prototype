@@ -245,9 +245,10 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
         timeout_sec: float = 80.0,
         tolerance: float = 0.35,
         yaw_tolerance: float = 0.30,
+        require_idle: bool = False,
         step_hook=None,
     ):
-        """Spin until all robots in `targets` reach their (x, y[, yaw]) within tolerance."""
+        """Wait for target poses, optionally requiring MODE_IDLE from each robot."""
         start = time.monotonic()
         while time.monotonic() - start < timeout_sec:
             self.executor.spin_once(timeout_sec=0.1)
@@ -260,6 +261,9 @@ class CorridorNav2E2ETestBase(unittest.TestCase):
                     all_reached = False
                     break
                 if self.statuses[r].mode == Progress.MODE_ACTION:
+                    all_reached = False
+                    break
+                if require_idle and self.statuses[r].mode != Progress.MODE_IDLE:
                     all_reached = False
                     break
                 tx, ty = target[0], target[1]
