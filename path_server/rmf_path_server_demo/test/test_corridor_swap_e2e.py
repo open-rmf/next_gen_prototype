@@ -187,6 +187,7 @@ class TestCorridorSwapNav2(CorridorNav2E2ETestBase):
         self._wait_for_targets(
             {'robot0': (-1.0, 1.0, -math.pi / 2.0)},
             timeout_sec=60.0,
+            require_idle=True,
         )
 
         # 1. Stage robot0 at another cell (0.0, 1.0) in the wrong orientation (0.0)
